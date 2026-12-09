@@ -1,4 +1,4 @@
-# DarkForest
+# <a id="darkforest"></a>![DarkForest](docs/images/darkforest-heading.svg)
 
 DarkForest shows agent runs as a live graph. Select a node to see its event history, tool activity, context usage, and relationship to other runs. A Python web service stores events in SQLite and streams updates to the browser. Producers can send events directly or use the included observers for OpenHands Canvas and Claude transcripts.
 
@@ -62,3 +62,7 @@ npm ci
 npx playwright install chromium
 npm test
 ```
+
+## Color themes
+
+Choose a palette in **Settings → Color theme**. [Preview all six color themes](docs/color-themes.md).
