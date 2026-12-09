@@ -6,10 +6,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>DarkForest</title>
     <script>
-      if (location.pathname.endsWith("/dark-forest"))
-        location.replace(
-          location.pathname + "/" + location.search + location.hash,
-        );
+      const pageUrl = new URL(location.href);
+      if (["http:", "https:"].includes(pageUrl.protocol) &&
+          !pageUrl.pathname.endsWith("/") && !pageUrl.pathname.endsWith("/index.html")) {
+        pageUrl.pathname += "/";
+        location.replace(pageUrl.href);
+      }
     </script>
     <link rel="icon" type="image/png" href="./logos/darkforest/forest.png" />
     <link rel="manifest" href="./manifest.webmanifest" />

@@ -38,14 +38,15 @@ def dispatch(action, conversation):
         return False
 
 
-def record_action(db, cid, action, changed):
-    # Source metadata timestamps allow a native restore to supersede the dashboard
-    # archive even if observer batches arrive late or in a different order.
+def record_action(db, cid, action, changed, event_id=None):
+    # Native ties use the node field clock. A confirmed local action wins an
+    # exact timestamp tie, and a confirmed deletion is terminal.
     db.execute(
-        """INSERT INTO managed VALUES (?,?,?)
-           ON CONFLICT(conversation) DO UPDATE SET action=excluded.action, changed=excluded.changed
-           WHERE managed.action!='delete' AND (excluded.action='delete' OR excluded.changed>=managed.changed)""",
-        (cid, action, changed),
+        """INSERT INTO managed(conversation,action,changed,event_id) VALUES (?,?,?,?)
+           ON CONFLICT(conversation) DO UPDATE SET action=excluded.action, changed=excluded.changed, event_id=excluded.event_id
+           WHERE managed.action!='delete' AND (excluded.action='delete' OR excluded.changed>managed.changed
+              OR (excluded.changed=managed.changed AND (excluded.event_id IS NULL OR excluded.event_id>managed.event_id)))""",
+        (cid, action, changed, event_id),
     )
 
 

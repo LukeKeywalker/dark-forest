@@ -12,6 +12,9 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+from darkforest.events.event_replay import merge_replay
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None  # The ingest key belongs only to the configured endpoint.
@@ -74,16 +77,18 @@ class Reporter:
         reference = getattr(self._source, "reference", None)
         if reference and kind not in {"heartbeat", "tool diagnostic", "wait timing"} and "outcome_id" not in data:
             payload["source_ref"] = reference
-        self.db.execute(
-            """INSERT INTO queue VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=json_patch(queue.payload,excluded.payload)
-               WHERE (json_type(queue.payload,'$.transcript') IS NULL AND json_type(excluded.payload,'$.transcript')='object')
-                  OR (json_type(queue.payload,'$.source_ref') IS NULL
-                 AND json_type(excluded.payload,'$.source_ref')='object')
-                  OR (json_type(queue.payload,'$.data.activity_summary') IS NULL
-                      AND json_type(excluded.payload,'$.data.activity_summary')='text')
-                  OR (json_type(queue.payload,'$.data.tool_label') IS NULL
-                      AND json_type(excluded.payload,'$.data.tool_label')='text')""", (eid, json.dumps(payload))
-        )
+        raw = json.dumps(payload)
+        if self.db.execute("INSERT OR IGNORE INTO queue VALUES(?,?)", (eid, raw)).rowcount:
+            return
+        stored = json.loads(self.db.execute("SELECT payload FROM queue WHERE id=?", (eid,)).fetchone()[0])
+        try:
+            merged = merge_replay(stored, payload)
+        except ValueError:
+            # Quarantine this duplicate just as delivery would after an HTTP 400.
+            self.db.execute("INSERT OR REPLACE INTO rejected VALUES(?,?,400)", (eid, raw))
+            return
+        if merged != stored:
+            self.db.execute("UPDATE queue SET payload=? WHERE id=?", (json.dumps(merged), eid))
 
     def failure(self, node, t, outcome_source, evidence_source, details):
         outcome = event_id(node, "outcome", outcome_source)
@@ -142,7 +147,7 @@ class Reporter:
                                 (*rows[0], exc.code),
                             )
                             self.db.execute(
-                                "DELETE FROM queue WHERE id=?", (rows[0][0],)
+                                "DELETE FROM queue WHERE id=? AND payload=?", rows[0]
                             )
                         batch_size = 100
                     continue

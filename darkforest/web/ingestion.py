@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing
 from uuid import UUID
 
+from darkforest.events.event_replay import HISTORY_DETAILS, merge_replay
 from darkforest.events.failure_details import REASONS
 from darkforest.events.source import validate_source, validate_transcript
 from darkforest.events.tool_details import TOOL_NAMES, TOOL_REASONS
@@ -84,10 +85,10 @@ def validate(e):
         raise ValueError()
     d = e["data"]
     if isinstance(d, dict) and e["kind"] in {"activity", "step", "turn", "tool error"}:
-        for field in ("activity_summary", "tool_label"):
+        for field in HISTORY_DETAILS:
             if field in d and (not isinstance(d[field], str) or not 0 < len(d[field]) <= 240):
                 raise ValueError()
-        d = {k: v for k, v in d.items() if k not in {"activity_summary", "tool_label"}}
+        d = {k: v for k, v in d.items() if k not in HISTORY_DETAILS}
     if e["kind"] == "step":
         if (not isinstance(d, dict) or set(d) != {"step"} or
                 d["step"] not in ("user message","agent response","tool action","tool result") or "source_ref" not in e):
@@ -166,36 +167,44 @@ def validate(e):
             raise ValueError()
 
 
+def enrich_replay(db, event):
+    row = db.execute("""SELECT e.node,e.t,e.kind,e.data,s.ref,f.evidence FROM events e
+                        LEFT JOIN event_sources s ON s.event=e.id
+                        LEFT JOIN transcript_failures f ON f.event=e.id WHERE e.id=?""",
+                     (event["id"],)).fetchone()
+    node, t, kind, data, source, transcript = row
+    stored = dict(id=event["id"], node=node, t=t, kind=kind, data=json.loads(data))
+    if source is not None:
+        stored["source_ref"] = json.loads(source)
+    if transcript is not None:
+        stored["transcript"] = json.loads(transcript)
+    merged = merge_replay(stored, event)
+    if merged == stored:
+        return
+    if merged["data"] != stored["data"]:
+        db.execute("UPDATE events SET data=? WHERE id=?", (json.dumps(merged["data"]), event["id"]))
+    if merged.get("source_ref") != stored.get("source_ref"):
+        explanations.record_source(db, merged)
+    if merged.get("transcript") != stored.get("transcript"):
+        explanations.record_transcript(db, merged)
+    db.execute("UPDATE source_revision SET version=version+1 WHERE id=1")
+
+
 def ingest(events):
     for e in events:
         validate(e)
     with closing(sqlite3.connect(settings.DB, timeout=20)) as db, db:
         for e in events:
             key, node, t, kind, d = (e[k] for k in ("id", "node", "t", "kind", "data"))
-            new_source = explanations.record_source(db, e)
-            if explanations.record_transcript(db, e):
-                new_source = True
             raw = json.dumps(d, sort_keys=True)
             if not db.execute(
                 "INSERT OR IGNORE INTO events VALUES(?,?,?,?,?)",
                 (key, node, t, kind, raw),
             ).rowcount:
-                existing_node, existing_t, existing_kind, stored = db.execute(
-                    "SELECT node,t,kind,data FROM events WHERE id=?", (key,)
-                ).fetchone()
-                prior = json.loads(stored)
-                detail_keys = {"activity_summary", "tool_label"}
-                if ((existing_node, existing_t, existing_kind) != (node, t, kind)
-                        or {k:v for k,v in prior.items() if k not in detail_keys} !=
-                           {k:v for k,v in d.items() if k not in detail_keys}):
-                    raise ValueError("conflicting replay")
-                merged = {**d, **prior}
-                if merged != prior:
-                    db.execute("UPDATE events SET data=? WHERE id=?", (json.dumps(merged), key))
-                    new_source = True
-                if new_source:
-                    db.execute("UPDATE source_revision SET version=version+1 WHERE id=1")
+                enrich_replay(db, e)
                 continue
+            explanations.record_source(db, e)
+            explanations.record_transcript(db, e)
             if kind in {"step", "diagnostic", "tool diagnostic", "wait timing"}:
                 continue
             row = db.execute(
@@ -218,8 +227,8 @@ def ingest(events):
                         else None
                     )
             if "archived" in d:
-                record_action(db, node[7:], "archive" if d["archived"] else "active", t)
-            clocks = {k:v for k,v in d.items() if k not in {"tool_label", "activity_summary"}}
+                record_action(db, node[7:], "archive" if d["archived"] else "active", t, key)
+            clocks = {k:v for k,v in d.items() if k not in HISTORY_DETAILS}
             if kind == "coordination":
                 waiting = d["operation"] == "wait" and d["phase"] == "in_progress"
                 current = "subagent wait" if waiting else "thinking" if d["operation"] == "wait" else "tool"
