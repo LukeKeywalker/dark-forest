@@ -1,0 +1,22 @@
+{
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "theme_color": "#181818",
+  "background_color": "#181818",
+  "name": "DarkForest",
+  "short_name": "DarkForest",
+  "icons": [
+    {
+      "src": "forest-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "forest-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

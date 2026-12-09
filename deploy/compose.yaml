@@ -1,0 +1,21 @@
+name: dark-forest
+services:
+  dashboard:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      - CANVAS_ORIGIN
+      - DARKFOREST_PUBLIC_ORIGIN
+      - DARKFOREST_READ_CLIENTS
+      - DARKFOREST_MANAGE_SOCKET
+      - DARKFOREST_ENABLE_PLANT
+      - DARKFOREST_ENABLE_EXPLANATIONS
+      - STALE_SECONDS
+      - STALL_SECONDS
+    ports:
+      - "127.0.0.1:${DARKFOREST_PORT:-8765}:8765"
+    volumes:
+      - state:/data
+volumes:
+  state:

@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="theme-color" content="#181818" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DarkForest</title>
+    <script>
+      if (location.pathname.endsWith("/dark-forest"))
+        location.replace(
+          location.pathname + "/" + location.search + location.hash,
+        );
+    </script>
+    <link rel="icon" type="image/png" href="./logos/darkforest/forest.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="brand">
+        <img class="brand-logo" src="./logos/darkforest/forest.png" width="52" height="52" alt="" />
+        <hgroup>
+          <h1 id="forest-title">DarkForest</h1>
+          <p class="forest-quote">“If a tree falls in a forest and no one is around to hear it, does it make a sound?” — George Berkeley.</p>
+        </hgroup>
+      </div>
+      <div class="masthead-actions">
+        <output id="connection" aria-label="Connection status">Connecting…</output>
+        <button id="theme-settings" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-controls="theme-dialog">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="m9.5 3 .6-1h3.8l.6 2.4 2 .9 2.2-.8 2 3.3-1.6 1.8.2 2.4 1.6 1.7-1.9 3.4-2.3-.5-2 1.2-.5 2.3h-4l-.6-2.3-2-1.1-2.3.6-2-3.4 1.6-1.8v-2.3L3.3 8l2-3.4 2.3.7 1.8-1z"/>
+            <circle cx="12" cy="11.4" r="3.1"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+    <dialog id="theme-dialog" aria-labelledby="theme-title">
+      <form method="dialog">
+        <header class="filter-header"><h2 id="theme-title">Settings</h2></header>
+        <fieldset class="theme-options">
+          <legend>Color theme</legend>
+          <label><input type="radio" name="theme" value="forest"> Dark Forest (default)</label>
+          <label><input type="radio" name="theme" value="gruv-light"> Gruvbox Light</label>
+          <label><input type="radio" name="theme" value="gruv-dark"> Gruvbox Dark</label>
+          <label><input type="radio" name="theme" value="paper"> 2 bit black on white</label>
+          <label><input type="radio" name="theme" value="ink"> 2 bit white on black</label>
+          <label><input type="radio" name="theme" value="crt"> 2 bit CRT green on black</label>
+        </fieldset>
+        <fieldset class="theme-options">
+          <legend>Dashboard font</legend>
+          <label><input type="radio" name="font" value="proportional" checked> Proportional</label>
+          <label><input type="radio" name="font" value="monospace"> Monospace</label>
+        </fieldset>
+        <footer><button class="primary-button">Done</button></footer>
+      </form>
+    </dialog>
+    <main class="details-folded">
+      <section class="forest-panel" aria-labelledby="forest-title">
+        <div class="forest-toolbar">
+          <div class="toolbar-actions" role="group" aria-label="Forest controls">
+            <div class="run-search">
+              <label for="run-search">Find run</label>
+              <input id="run-search" type="search" placeholder="Title, ID, or workspace" aria-keyshortcuts="/" />
+              <button id="clear-search" type="button" aria-label="Clear run search" hidden>Clear</button>
+            </div>
+            <div class="branch-controls">
+              <button id="filters" type="button" aria-haspopup="dialog" aria-controls="filter-dialog">
+                Filters
+              </button>
+              <button id="toggle-branches" type="button" aria-controls="forest" disabled>Collapse all</button>
+            </div>
+            <button id="failed-runs" type="button" aria-pressed="false" aria-live="polite">
+              Failed runs
+            </button>
+            <div class="zoom-controls" role="group" aria-label="Zoom">
+              <button id="minus" type="button" aria-label="Zoom out">−</button>
+              <output id="zoom-level" aria-label="Zoom level">100%</output>
+              <button id="plus" type="button" aria-label="Zoom in">+</button>
+            </div>
+            <button id="toggle-details" type="button" aria-controls="run-panel" aria-expanded="false" aria-label="Show details" title="Show details">
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <rect x="2.5" y="3" width="15" height="14" rx="2.5"/>
+                <path d="M12.5 3.5v13"/>
+              </svg>
+            </button>
+          </div>
+          <div class="forest-status">
+            <div class="filter-status">
+              <span id="filter-summary" role="status">Waiting for runs…</span>
+              <button id="clear-filters" type="button" hidden>Clear filters</button>
+            </div>
+            <details class="forest-help">
+              <summary>Forest help</summary>
+              <div class="help-content">
+                <p id="forest-instructions">
+                  Follow the lines from canvases through sessions to their
+                  agents. The newest canvases appear first. On wide screens,
+                  branches extend to the right. On narrow screens, children
+                  appear below and indented. Scroll,
+                  swipe, or drag with the middle mouse button to explore.
+                  Select a card for run details. Drag a box from the forest background to select top-level canvases. Hold Command or Control to add a box or toggle a canvas with a click or Space. On touchscreens, hold a canvas to toggle it.
+                </p>
+                <p>
+                  Use Find run to search by title, ID, or workspace. Press
+                  <kbd>/</kbd> to focus the search field. In Filters, Canvas
+                  start time also applies to the canvas’s sessions and agents.
+                  Choose Failed runs to focus on failures within that range.
+                </p>
+                <p>
+                  Hide details gives the forest more room. On narrow screens,
+                  Expand opens a larger run inspector. Back to forest returns
+                  to the split view.
+                </p>
+                <p>
+                  Tab to a card, then use Up and Down to move through the cards
+                  in top-to-bottom order. Left moves to its parent and Right
+                  to its first visible child. Home and End go to the first and
+                  last card. Enter or Space selects the focused card.
+                </p>
+                <p>
+                  Outcome is the recorded result. Activity is the last
+                  reported action. The gauge shows how much room remains in
+                  the run's context window. Dimmed cards show the ancestors
+                  of matching runs.
+                </p>
+                <p>
+                  When disconnected, the dashboard retries automatically and
+                  keeps the last received data visible. A stale run has stopped
+                  reporting on time. Its status updates when reporting resumes.
+                </p>
+              </div>
+            </details>
+          </div>
+        </div>
+        <div id="viewport" tabindex="0" role="region" aria-label="Scrollable DarkForest agent graph" aria-describedby="forest-instructions">
+          <svg id="forest" aria-label="Agent hierarchy">
+            <foreignObject id="planner-slot" hidden x="20" y="8" width="300" height="120">
+              <button id="plant-node" type="button" aria-label="Plant new tree" title="Plant new tree" aria-controls="plant-panel" aria-expanded="false">
+                <svg width="84" height="71" viewBox="0 0 84 71" aria-hidden="true"></svg>
+                <span aria-hidden="true">+</span>
+              </button>
+            </foreignObject>
+            <g id="run-nodes"></g>
+          </svg>
+        </div>
+      </section>
+      <div id="resize-details" role="separator" aria-orientation="vertical" aria-label="Run details width" aria-controls="run-panel" aria-valuenow="0" tabindex="0" title="Drag to resize details, or use the arrow keys"></div>
+      <div class="inspector-slot">
+      <aside inert id="run-panel" aria-labelledby="run-title">
+        <div class="run-header">
+          <div class="run-header-title">
+            <h2 id="run-title">Run details</h2>
+            <span id="inspected-run" hidden></span>
+          </div>
+          <button id="jump-history" type="button" aria-controls="run-history" hidden>History</button>
+          <button id="expand-inspector" type="button" aria-controls="details" aria-expanded="false">Expand</button>
+        </div>
+        <div id="conversation-actions" hidden>
+          <button type="button" id="archive-conversations"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v12h14V8M9 12h6"/></svg>Archive</button>
+          <button type="button" id="delete-conversations" class="danger-action"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M6 6l1 14h10l1-14M10 10v6m4-6v6"/></svg>Delete</button>
+        </div>
+        <p id="management-status" role="status"></p>
+        <section id="plant-panel" hidden aria-labelledby="run-title">
+          <label for="plant-workspaces">Workspace</label>
+          <select id="plant-workspaces" size="5" disabled></select>
+          <details><summary>New workspace</summary>
+            <form id="plant-create">
+              <label for="plant-path">New workspace folder</label>
+              <input id="plant-path" placeholder="/absolute/path/to/workspace" required pattern="/.*">
+              <button>Create workspace</button>
+            </form>
+          </details>
+          <label for="plant-profile">Agent profile</label>
+          <select id="plant-profile" disabled></select>
+          <button id="plant-submit" type="button" class="primary-button" disabled>🌲 Plant!</button>
+          <p id="plant-status" role="status"></p>
+          <button id="plant-retry" type="button" hidden>Retry</button>
+        </section>
+        <div id="details">
+          <p class="empty-details">Select a canvas, session, or agent card to see its run details.</p>
+        </div>
+      </aside>
+      </div>
+    </main>
+    <dialog id="filter-dialog" aria-labelledby="filter-title" aria-describedby="filter-help">
+      <form method="dialog">
+        <header class="filter-header">
+          <h2 id="filter-title" tabindex="-1" autofocus>Filter runs</h2>
+          <p id="filter-help">
+            Choose the values to show. Outcome is the recorded result.
+            Activity is the current or last reported action.
+          </p>
+        </header>
+        <div class="filter-options">
+          <fieldset class="canvas-time-filter">
+            <legend id="canvas-time-label">Canvas start time</legend>
+            <select id="canvas-time-range" aria-labelledby="canvas-time-label">
+              <option value="all" selected>All time</option>
+              <option value="900">Last 15 minutes</option>
+              <option value="3600">Last hour</option>
+              <option value="21600">Last 6 hours</option>
+              <option value="86400">Last 24 hours</option>
+              <option value="604800">Last 7 days</option>
+              <option value="2592000">Last 30 days</option>
+              <option value="custom">Custom range</option>
+            </select>
+            <div id="canvas-time-custom" hidden>
+              <label for="canvas-time-from">From</label>
+              <input id="canvas-time-from" type="datetime-local" step="1" aria-describedby="canvas-time-zone" required disabled />
+              <label for="canvas-time-to">To</label>
+              <input id="canvas-time-to" type="datetime-local" step="1" aria-describedby="canvas-time-zone" required disabled />
+              <p id="canvas-time-zone">Use your local time zone.</p>
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend>Workspace</legend>
+            <div id="workspaces"></div>
+          </fieldset>
+          <fieldset>
+            <legend>Outcome</legend>
+            <div id="outcomes"></div>
+          </fieldset>
+          <fieldset>
+            <legend>Activity</legend>
+            <div id="actions"></div>
+          </fieldset>
+        </div>
+        <footer>
+          <button type="button" id="reset-filters">Show all</button>
+          <button class="primary-button" value="done">Done</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
+      <form method="dialog">
+        <header class="filter-header"><h2 id="delete-title">Delete conversations?</h2>
+          <p id="delete-description">This permanently deletes the conversations and their messages.</p>
+        </header>
+        <ul id="delete-targets"></ul>
+        <footer><button type="button" id="cancel-delete" autofocus>Cancel</button>
+          <button type="button" id="confirm-delete" class="danger-action">Delete</button></footer>
+      </form>
+    </dialog>
+    <dialog id="explanation-dialog" aria-labelledby="explanation-title">
+      <header class="explanation-header">
+        <h2 id="explanation-title">Event explanation</h2>
+        <button type="button" id="close-explanation">Close</button>
+      </header>
+      <div class="explanation-scroll" role="region" aria-label="Explanation details" tabindex="0" autofocus>
+        <p id="explanation-event"></p>
+        <p id="explanation-status" role="status" aria-atomic="true"></p>
+        <div id="explanation-body"></div>
+      </div>
+    </dialog>
+    <script defer src="./js/state.js"></script>
+    <script defer src="./js/preferences.js"></script>
+    <script defer src="./js/history-events.js"></script>
+    <script defer src="./js/inspector.js"></script>
+    <script defer src="./js/forest.js"></script>
+    <script defer src="./js/filters.js"></script>
+    <script defer src="./js/history.js"></script>
+    <script defer src="./js/explanations.js"></script>
+    <script defer src="./js/management.js"></script>
+    <script defer src="./app.js"></script>
+  </body>
+</html>
