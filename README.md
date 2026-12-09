@@ -2,6 +2,8 @@
 
 DarkForest shows agent runs as a live graph. Select a node to see its event history, tool activity, context usage, and relationship to other runs. A Python web service stores events in SQLite and streams updates to the browser. Producers can send events directly or use the included observers for OpenHands Canvas and Claude transcripts.
 
+![DarkForest run graph and event history in the Dark Forest theme](docs/images/themes/forest.png)
+
 ## Run locally
 
 From the repository root, start the server with Python 3.11 or newer.
