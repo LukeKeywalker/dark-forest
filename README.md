@@ -68,3 +68,7 @@ npm test
 ## Color themes
 
 Choose a palette in **Settings → Color theme**. [Preview all six color themes](docs/color-themes.md).
+
+## Development
+
+Follow the [development runbook](docs/development.md) to start a task in a separate worktree, verify the change and open a pull request.
