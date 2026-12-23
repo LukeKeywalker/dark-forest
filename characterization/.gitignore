@@ -1,0 +1,5 @@
+# Generated characterization output never lives in the repository.
+# run.sh prints a sanitized summary to stdout only; set DARKFOREST_CHAR_LOG to a
+# path outside the repo for the verbose log.
+results/
+*.log

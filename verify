@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# DarkForest verification dispatcher. Owned by Worker A (engine/build).
+#
+#   ./verify laws    Isolated PostgreSQL lifecycle + the full M1 verification gate:
+#                      1. Stainless on the EXACT production decision sources (fresh report; any of
+#                         the 6 named proofs missing/invalid/unknown fails the run).
+#                      2. Scratch-source mutation negative controls (tools/engine/mutation-controls.sh).
+#                      3. The UNFILTERED root aggregate test (`sbt test`; gate-compatible, NOT a
+#                         partial target), under the run-owned PostgreSQL fixture.
+#                      4. A fresh-result name check: the interpreter / discipline / scenario suites
+#                         must actually appear in the just-produced results (not merely Reply kinds).
+#   ./verify e2e     Forwards to ./e2e/run            (fails if that prerequisite is absent).
+#   ./verify reload  Forwards to ./tools/reload/run   (fails if that prerequisite is absent).
+#
+# Any extra arguments are forwarded to the underlying sbt command. Only the `laws` verb invokes sbt.
+# The toolchain is pinned and bounded here (coordinator directive): Java 21, Node v24.22.3, and a
+# bounded sbt/test footprint; the PostgreSQL fixture is additionally bounded inside pg-lifecycle.sh.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
+
+# --- explicit, bounded toolchain (contract.md §1) -----------------------------------------------
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
+NODE_HOME="${NODE_HOME:-$HOME/.nvm/versions/node/v24.22.3}"
+export PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$HOME/.sdkman/candidates/sbt/current/bin:$PATH"
+# Bounded cpu/mem for the sbt driver JVM (test-fork opts live in build.sbt; the PG fixture is
+# bounded in pg-lifecycle.sh).
+export SBT_OPTS="-Xmx1536m -XX:ActiveProcessorCount=2 ${SBT_OPTS:-}"
+
+LIFECYCLE="$ROOT/tools/engine/pg-lifecycle.sh"
+MUTATION="$ROOT/tools/engine/mutation-controls.sh"
+STAINLESS="$ROOT/tools/engine/run-stainless.sh"
+ENV_FILE="$ROOT/target/verification/pg.env"
+REPORT_DIR="$ROOT/target/verification"
+STAINLESS_REPORT="$REPORT_DIR/stainless-report.txt"
+ROOT_TEST_LOG="$REPORT_DIR/root-test.log"
+
+die() { echo "verify: $*" >&2; exit 1; }
+
+# Stainless must prove the EXACT production decision, freshly, and every named proof must be valid.
+verify_stainless() {
+  [[ -x "$STAINLESS" ]] || die "run-stainless.sh is absent or not executable"
+  rm -f "$STAINLESS_REPORT" # require a FRESH report for this run
+  "$STAINLESS" || { echo "verify: Stainless verification failed" >&2; return 1; }
+  [[ -f "$STAINLESS_REPORT" ]] || { echo "verify: Stainless report was not produced" >&2; return 1; }
+  local clean; clean="$(sed 's/\x1b\[[0-9;]*m//g' "$STAINLESS_REPORT")"
+  local proofs=(
+    freshEligibleAcquisitionSucceeds
+    onlyOwnerCanRelease
+    realChangeIncrementsExactlyOnce
+    releaseEffectRequiresOwnership
+    staleRequestsPreserveState
+    twoSerializedClaimsCannotBothWin
+  )
+  local p
+  for p in "${proofs[@]}"; do
+    grep -qF "$p" <<<"$clean" \
+      || { echo "verify: Stainless proof '$p' is MISSING from the fresh report" >&2; return 1; }
+  done
+  grep -qE "invalid: 0" <<<"$clean" || { echo "verify: Stainless summary reports invalid != 0" >&2; return 1; }
+  grep -qE "unknown: 0" <<<"$clean" || { echo "verify: Stainless summary reports unknown != 0" >&2; return 1; }
+  echo "verify: Stainless — all 6 named proofs present and valid (fresh report)"
+}
+
+# The fresh root-test results must show the REAL suites and discipline laws executed, with the
+# fixed seed, the expected counts and zero discards/skips (coordinator review). This is a coverage
+# check on the just-produced results — not merely the Reply kinds.
+verify_names() {
+  local log="$1"
+  [[ -s "$log" ]] || { echo "verify: root-test log is empty" >&2; return 1; }
+  local clean; clean="$(sed 's/\x1b\[[0-9;]*m//g' "$log")"
+
+  # (a) Real suites executed in THIS fresh, unfiltered run (a filtered/partial target would miss
+  #     these; the run is `sbt test` over the full aggregate, never a testOnly).
+  local -a suites=(
+    MemoryStoreSpec          # memory interpreter
+    PgStoreSpec              # postgres interpreter
+    ConformanceLawsSpec      # discipline rule set (both interpreters)
+    ScenarioConformanceSpec  # named scenario matrix (both interpreters)
+    NegativeControlsSpec     # supplementary decision-level controls
+    CoverageInventorySpec    # reply-kind / effect coverage inventory
+  )
+  local s
+  for s in "${suites[@]}"; do
+    grep -qF "$s" <<<"$clean" \
+      || { echo "verify: fresh root-test results do not show suite '$s' (coverage check)" >&2; return 1; }
+  done
+
+  # (b) Discipline laws executed BY NAME on the fresh results (not merely Reply kinds).
+  # discipline qualifies each law with its rule-set name, so the fresh run reports e.g.
+  # property='forest-claim-invariants.propHead'; match that exact qualified string.
+  local -a laws=( propHead propJournal propOwnership propAudit )
+  local l
+  for l in "${laws[@]}"; do
+    grep -qF "property='forest-claim-invariants.$l'" <<<"$clean" \
+      || { echo "verify: fresh results do not show discipline law '$l'" >&2; return 1; }
+  done
+
+  # (c) Fixed seed + expected counts + zero discards, as reported by ConformanceLawsSpec on BOTH
+  #     interpreters: 4 properties, all succeeded, >= 30 examples each, 0 discards.
+  grep -qF "seed=20250101" <<<"$clean" \
+    || { echo "verify: discipline run did not report the fixed seed 20250101" >&2; return 1; }
+  local agg; agg="$(grep -cF "properties=4 succeeded=4 discarded=0" <<<"$clean")"
+  [[ "$agg" -ge 2 ]] \
+    || { echo "verify: expected the 4/4/0 discipline aggregate for BOTH interpreters, found $agg" >&2; return 1; }
+  if grep -qE "discarded=[1-9]" <<<"$clean"; then
+    echo "verify: discipline run reported a nonzero discard count" >&2; return 1
+  fi
+  if grep -qF "passed=false" <<<"$clean"; then
+    echo "verify: a discipline law reported passed=false" >&2; return 1
+  fi
+  local minsucc
+  minsucc="$(grep -oE "property='[^']+' passed=true succeeded=[0-9]+" <<<"$clean" \
+             | grep -oE "succeeded=[0-9]+" | cut -d= -f2 | sort -n | head -1)"
+  [[ -n "$minsucc" && "$minsucc" -ge 30 ]] \
+    || { echo "verify: a discipline law ran fewer than 30 examples (min succeeded=$minsucc)" >&2; return 1; }
+
+  # (d) No skipped/ignored tests in the fresh results (offending lines are printed for diagnosis).
+  local skips; skips="$(grep -inE "ignored|skipped" <<<"$clean" || true)"
+  if [[ -n "$skips" ]]; then
+    echo "verify: fresh root-test results contain ignored/skipped markers:" >&2
+    echo "$skips" >&2
+    return 1
+  fi
+
+  echo "verify: fresh results executed the interpreter/discipline/scenario/control suites with the fixed seed, 4/4 laws (>=30 examples) and zero discards/skips"
+}
+
+run_laws() {
+  [[ -x "$LIFECYCLE" ]] || die "pg-lifecycle.sh is absent or not executable"
+  [[ -x "$MUTATION" ]]  || die "mutation-controls.sh is absent or not executable"
+  mkdir -p "$REPORT_DIR"
+
+  # Serialization guard (coordinator directive): hold the shared build lock (fd 9 over
+  # project/build.properties) for the whole gate — PG lifecycle, mutation controls and the
+  # unfiltered sbt test. mutation-controls.sh inherits fd 9 and reuses it (no nested deadlock).
+  exec 9<"$ROOT/project/build.properties"
+  flock -w 600 9 || { echo "verify: could not acquire build lock on project/build.properties" >&2; exit 1; }
+
+  "$LIFECYCLE" start
+  # Guarantee teardown of the run-owned fixture even on failure.
+  trap "\"$LIFECYCLE\" stop || true" EXIT
+  [[ -f "$ENV_FILE" ]] || die "pg-lifecycle start did not produce $ENV_FILE"
+  set -a; # shellcheck disable=SC1090
+  source "$ENV_FILE"; set +a
+
+  # 1. Stainless on the exact production decision (fresh; named proofs must be valid).
+  verify_stainless || exit 1
+
+  # 2. Scratch-source mutation negative controls (repo sources untouched).
+  "$MUTATION" || exit 1
+
+  # 3. UNFILTERED root aggregate test (gate-compatible; not a partial target). Extra args forwarded.
+  local rc=0
+  set +e
+  sbt test "$@" 2>&1 | tee "$ROOT_TEST_LOG"
+  rc=${PIPESTATUS[0]}
+  set -e
+  if [[ $rc -ne 0 ]]; then
+    echo "verify: unfiltered root test FAILED (rc=$rc); see $ROOT_TEST_LOG" >&2
+    exit 1
+  fi
+
+  # 4. Fresh-result name check (interpreters / discipline / scenarios actually ran).
+  verify_names "$ROOT_TEST_LOG" || exit 1
+  echo "verify: laws gate complete"
+}
+
+dispatch() {
+  local target="$1"; shift || true
+  [[ -e "$target" ]] || die "prerequisite '$target' is absent"
+  [[ -x "$target" ]] || die "prerequisite '$target' is not executable"
+  exec "$target" "$@"
+}
+
+case "${1:-}" in
+  laws)   shift; run_laws "$@" ;;
+  e2e)    shift; dispatch "$ROOT/e2e/run" "$@" ;;
+  reload) shift; dispatch "$ROOT/tools/reload/run" "$@" ;;
+  *) echo "usage: ./verify {laws|e2e|reload} [args...]" >&2; exit 2 ;;
+esac

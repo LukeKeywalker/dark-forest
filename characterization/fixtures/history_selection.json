@@ -1,0 +1,54 @@
+{
+  "rows": [
+    [
+      65.0,
+      "tool error",
+      {
+        "progress": 65,
+        "tool_name": "Bash",
+        "exit_code": 2
+      }
+    ],
+    [
+      50.0,
+      "outcome",
+      {
+        "state": "failed",
+        "failure_code": "rate_limit",
+        "failure_reason": "The provider rate-limited the request."
+      }
+    ],
+    [
+      40.0,
+      "coordination",
+      {
+        "operation": "wait",
+        "phase": "in_progress",
+        "target": "worker",
+        "timeout_ms": 5000
+      }
+    ],
+    [
+      20.0,
+      "activity",
+      {
+        "activity": "tool",
+        "progress": 20
+      }
+    ],
+    [
+      10.0,
+      "outcome",
+      {
+        "state": "finished"
+      }
+    ]
+  ],
+  "expectations": {
+    "ordering": "rows are newest first (t DESC, id DESC)",
+    "failed outcome": "the failed outcome row (id ffff...) carries the merged rate_limit diagnostic fields",
+    "tool error": "the tool error row (id aaaa...) carries the merged Bash tool detail with exit code 2",
+    "coordination": "the coordination row (id bbbb...) carries timeout_ms 5000 from the related wait timing event",
+    "selection": "usage/heartbeat kinds excluded; bounded 100-row window plus failure/diagnostic anchors; diagnostic-only kinds never render as rows"
+  }
+}

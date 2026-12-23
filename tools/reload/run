@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# ./verify reload entry point (B-owned; A's ./verify dispatcher forwards here).
+#
+# Runs the REAL reload proof on a disposable copy of the checkout (never the checkout
+# sources): two authenticated browsers on the Vite shell, label-change HMR, automatic
+# server hot-swap with active sockets, structural restart + failed-compile recovery,
+# unique subscriptions, bounded resources, anchor/pin persistence and receipt settling.
+# Fail-closed: any missing prerequisite or skipped check fails the run.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+die() { echo "tools/reload/run: $*" >&2; exit 2; }
+
+# --- explicit, bounded toolchain (coordinator directive) ---------------------------------------
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
+NODE_HOME="${NODE_HOME:-$HOME/.nvm/versions/node/v24.22.3}"
+export PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$PATH"
+export SBT_OPTS="${SBT_OPTS:--Xmx1536m -XX:ActiveProcessorCount=2}"
+
+[ -x "$JAVA_HOME/bin/java" ] || die "JDK 21 not found at $JAVA_HOME"
+[ -x "$NODE_HOME/bin/node" ] || die "pinned Node not found at $NODE_HOME"
+[ -f tools/reload/harness.mjs ] || die "tools/reload/harness.mjs missing"
+[ -x tools/reload/node_modules/.bin/vite ] || die "locked Vite missing: run 'npm install' inside tools/reload/"
+[ -d node_modules/playwright ] || die "playwright missing from root node_modules"
+command -v docker >/dev/null 2>&1 || die "docker missing (disposable PostgreSQL fixture)"
+[ -x tools/engine/pg-lifecycle.sh ] || die "tools/engine/pg-lifecycle.sh missing"
+
+# --- build serialization guard (coordinator directive) ------------------------------------------
+# Hold an flock on THIS checkout's project/build.properties for the entire run: the
+# harness's sbt work (classpath export + the one watch session) runs under this lock,
+# serialized against any other DarkForest build. The disposable copy has its own
+# inode, so nothing nested here can deadlock against this lock.
+exec 9<"$ROOT/project/build.properties"
+flock -x -w 600 9 || die "another DarkForest build holds project/build.properties; retry later"
+
+exec "$NODE_HOME/bin/node" tools/reload/harness.mjs "$@"

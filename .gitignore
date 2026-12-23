@@ -12,3 +12,15 @@ node_modules/
 *.db
 *.db-*
 /state/
+
+# --- DarkForest M1 Scala build (Worker A, additive) ---
+target/
+project/target/
+project/project/
+.bsp/
+.bloop/
+.metals/
+# Fetched pinned user-space tooling (see tools/engine/fetch-stainless.sh); not committed.
+tools/engine/stainless-dist/
+# Isolated PostgreSQL lifecycle state (synthetic credentials, loopback port).
+tools/engine/*.env

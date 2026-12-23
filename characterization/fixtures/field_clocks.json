@@ -1,0 +1,29 @@
+{
+  "born": 10.0,
+  "state": [
+    20,
+    "b",
+    "finished"
+  ],
+  "activity": [
+    30,
+    "d",
+    "tool"
+  ],
+  "summary": [
+    10,
+    "a3",
+    "id-a3"
+  ],
+  "notes": {
+    "state": "outcome@20 beats outcome@10 even though it arrived first in the batch",
+    "activity": "activity@30 (tool) beats thinking@10",
+    "summary": "metadata@10 id a3 beats metadata@10 id a2 on the id tie-break; t decides first",
+    "late_older_t": "finished@50 does not overwrite running@100"
+  },
+  "late_older_t": [
+    100,
+    "x1",
+    "running"
+  ]
+}

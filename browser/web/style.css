@@ -1,0 +1,132 @@
+/* DarkForest M1 screen styling. The production server serves its own compiled
+   bundle under /dark-forest/; this file is the dev-shell stylesheet and the
+   reference for the mounted page's appearance (selectors in browser/contract.md §7). */
+
+:root {
+  color-scheme: dark;
+  --forest-bg: #0a120c;
+  --forest-panel: #101b13;
+  --forest-card: #16241a;
+  --forest-card-selected: #1d3324;
+  --forest-edge: #24382b;
+  --forest-text: #cfe3d4;
+  --forest-muted: #7fa189;
+  --forest-accent: #58c98a;
+  --forest-warn: #d9a441;
+}
+
+body {
+  margin: 0;
+  background: var(--forest-bg);
+  color: var(--forest-text);
+  font: 14px/1.45 system-ui, sans-serif;
+}
+
+.darkforest-screen {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+.connection {
+  font-size: 12px;
+  color: var(--forest-muted);
+}
+.connection[data-connection="connected"] { color: var(--forest-accent); }
+.connection[data-connection="disconnected"] { color: var(--forest-warn); }
+
+.toolbar { display: flex; gap: 8px; min-height: 0; }
+.toolbar .control { color: var(--forest-muted); font-size: 12px; }
+
+.forest {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.forest-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none; /* the accessible list owns interaction */
+}
+
+.node-list { display: flex; flex-direction: column; gap: 6px; }
+
+.card {
+  background: var(--forest-card);
+  border: 1px solid var(--forest-edge);
+  border-radius: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  min-height: 52px;
+}
+.card:hover { border-color: var(--forest-accent); }
+.card:focus-visible { outline: 2px solid var(--forest-accent); outline-offset: 2px; }
+.card[data-selected="true"] {
+  background: var(--forest-card-selected);
+  border-color: var(--forest-accent);
+}
+
+.card-heading { font-weight: 600; overflow-wrap: anywhere; }
+
+.claim-badge {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--forest-muted);
+}
+.claim-badge [data-claim-owner] { color: var(--forest-accent); }
+
+.inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--forest-panel);
+  border: 1px solid var(--forest-edge);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.summary { font-size: 13px; }
+
+.history { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
+.history-row {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--forest-muted);
+  border-left: 2px solid var(--forest-edge);
+  padding-left: 8px;
+  overflow-wrap: anywhere;
+}
+
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.actions button {
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 8px 14px;
+  font: inherit;
+  cursor: pointer;
+}
+.actions button:hover:not(:disabled) { border-color: var(--forest-accent); }
+.actions button:focus-visible { outline: 2px solid var(--forest-accent); outline-offset: 2px; }
+.actions button:disabled { opacity: 0.45; cursor: not-allowed; }
+.actions .claim { border-color: var(--forest-accent); }
+
+.notice {
+  min-height: 20px;
+  font-size: 13px;
+  color: var(--forest-warn);
+}
+
+@media (max-width: 640px) {
+  .darkforest-screen { padding: 10px; }
+  .card { min-height: 48px; }
+}

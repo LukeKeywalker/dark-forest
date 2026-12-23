@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# DarkForest development workflow entry point (owned by B).
+#
+#   ./dev   Human-usable local development session:
+#     * disposable, run-owned PostgreSQL via tools/engine/pg-lifecycle.sh (loopback,
+#       bounded memory; stopped on exit — only the run-owned container is touched),
+#     * synthetic identities only (seed actors ana/ben/rae; no external Canvas,
+#       no real secrets, no user data),
+#     * the dev-only HotSwap agent + server child JVM,
+#     * ONE coordinated sbt watch session (browser fastLinkJS + server classes),
+#     * the locked Vite dev shell on loopback with a same-origin /dark-forest/
+#       proxy including the WebSocket stream.
+#
+# Reload while running (rewrite plan §2):
+#   * browser edit      -> fastLinkJS -> the HMR boundary disposes/mounts the new
+#                          module (no manual refresh; anchors/selection/pending restored);
+#   * compatible server method edit -> Instrumentation.redefineClasses, sockets stay up;
+#   * structural change -> the child JVM restarts automatically (bounded); clients
+#                          reconnect with fresh auth (sessions survive in PG);
+#   * failed compile    -> the healthy app keeps running; nothing is restarted.
+#
+# Production images contain no watchers, agents or debug ports (this file is dev-only).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
+
+die() { echo "./dev: $*" >&2; exit 2; }
+
+# --- explicit, bounded toolchain (coordinator directive) ---------------------------------------
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
+NODE_HOME="${NODE_HOME:-$HOME/.nvm/versions/node/v24.22.3}"
+export PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$PATH"
+export DF_JAVA_BIN="$JAVA_HOME/bin/java"
+export SBT_OPTS="${SBT_OPTS:--Xmx1536m -XX:ActiveProcessorCount=2}"
+
+[ -x "$DF_JAVA_BIN" ] || die "JDK 21 not found at $JAVA_HOME"
+[ -x "$NODE_HOME/bin/node" ] || die "pinned Node not found at $NODE_HOME"
+[ -x tools/engine/pg-lifecycle.sh ] || die "tools/engine/pg-lifecycle.sh missing"
+[ -x tools/reload/node_modules/.bin/vite ] || die "locked Vite missing: run 'npm install' inside tools/reload/"
+[ -f tools/reload/dev.mjs ] || die "tools/reload/dev.mjs missing"
+
+# Refuse to hijack an existing PG run (another session may own it).
+if tools/engine/pg-lifecycle.sh status 2>/dev/null | grep -q "^running"; then
+  die "a pg-lifecycle run is already active; stop it first (tools/engine/pg-lifecycle.sh stop)"
+fi
+
+# --- build serialization guard (coordinator directive) ------------------------------------------
+# Hold an flock on THIS checkout's project/build.properties for the entire run: no sbt
+# may start (direct or indirect) while we hold it, and we never start one while another
+# holder is active. The disposable reload copy has its own inode, so a nested reload run
+# locking the copy's file can never deadlock against this checkout's lock.
+exec 9<"$ROOT/project/build.properties"
+flock -x -w 600 9 || die "another DarkForest build holds project/build.properties; retry later"
+
+echo "./dev: starting disposable PostgreSQL fixture"
+tools/engine/pg-lifecycle.sh start
+
+cleanup() {
+  echo "./dev: stopping run-owned PostgreSQL fixture"
+  tools/engine/pg-lifecycle.sh stop || true
+}
+trap cleanup EXIT INT TERM
+
+"$NODE_HOME/bin/node" tools/reload/dev.mjs "$@"

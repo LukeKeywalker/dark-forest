@@ -1,0 +1,53 @@
+{
+  "version_is_stable_across_identical_reads": true,
+  "nodes": [
+    {
+      "state": "finished",
+      "conversation": "00000000-0000-0000-0000-000000000001",
+      "activity": "tool",
+      "progress": 100,
+      "run_seconds": 100.0,
+      "id": "canvas:00000000-0000-0000-0000-000000000001",
+      "born": 100.0,
+      "badge": "",
+      "topLevelCanvas": true
+    },
+    {
+      "state": "finished",
+      "id": "session:done",
+      "born": 100.0,
+      "badge": ""
+    },
+    {
+      "state": "running",
+      "parent": "canvas:00000000-0000-0000-0000-000000000001",
+      "activity": "tool",
+      "progress": 110,
+      "id": "session:child",
+      "born": 110.0,
+      "badge": "stale"
+    },
+    {
+      "state": "running",
+      "activity": "tool",
+      "progress": 50,
+      "id": "session:stalled",
+      "born": 400.0,
+      "badge": "stale"
+    }
+  ],
+  "capabilities": {
+    "management": false,
+    "explanations": false,
+    "plant": false
+  },
+  "canvas_origin": "",
+  "time": 500,
+  "expectations": {
+    "session:stalled": "stale wins first: last contact is born=400, so now-last = 500-400 = 100 >= STALE 60, before the STALL 300 check",
+    "session:child": "stale (running, last contact 110, now 500: 500-110 = 390 >= 60)",
+    "canvas run_seconds": "100 (running 100..200)",
+    "topLevelCanvas": "true for the canvas node, absent/false for the child",
+    "version": "equals max(event rowid) plus explanation/source counters; stable for identical reads"
+  }
+}

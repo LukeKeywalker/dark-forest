@@ -1,0 +1,53 @@
+{
+  "version": 2,
+  "note": "Mandatory M1 e2e coverage inventory. Every id MUST be executed (recorded) in its case and pass; missing or failed ids fail the run. No skips, no weakening. ids map 1:1 to Recorder.record calls in e2e/harness/main.mjs.",
+  "cases": {
+    "claim-race": [
+      "claim-label-darkforest",
+      "race-baseline-free-rev7",
+      "race-commit-blocking-evidence",
+      "race-commit-single-winner",
+      "race-commit-ben-conflict-visible",
+      "race-commit-ben-authorized-history",
+      "race-commit-both-see-owner-rev8",
+      "race-commit-sql-audit-journal-receipts",
+      "race-commit-unrelated-unchanged",
+      "webgl2-nonblank-card",
+      "race-rollback-blocking-evidence",
+      "race-rollback-abort-evidence",
+      "race-rollback-ben-wins",
+      "race-rollback-ana-reconnects",
+      "race-rollback-sql"
+    ],
+    "claim-lifetime": [
+      "lifetime-owner-persists-restart",
+      "lifetime-reconnect-reauth",
+      "lifetime-foreign-release-denied",
+      "lifetime-release-then-reclaim",
+      "lifetime-both-see-new-owner",
+      "webgl2-nonblank-card"
+    ],
+    "stale-owner": [
+      "stale-pinned-revision",
+      "stale-release-rejected",
+      "stale-historical-receipt-faithful",
+      "stale-delayed-receipt-setup",
+      "stale-owner-receipt-consumed-by-ui",
+      "stale-badge-no-regression",
+      "stale-unrelated-telemetry-inert"
+    ],
+    "access": [
+      "access-foreign-origin-ws-403",
+      "access-foreign-origin-test-session-403",
+      "access-forwarded-header-403",
+      "access-unknown-actor-400",
+      "access-unauthenticated-ws-refused",
+      "access-actor-injection-rejected",
+      "access-setup-ana-claim",
+      "access-rae-reader-view",
+      "access-history-authorized-rae",
+      "access-rae-claim-unavailable-no-leak",
+      "access-maple-forbidden"
+    ]
+  }
+}

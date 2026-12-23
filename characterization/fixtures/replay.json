@@ -1,0 +1,11 @@
+{
+  "exact_duplicate_is_noop": true,
+  "first_seen_label_wins": true,
+  "conflicting_time": "conflicting replay",
+  "conflicting_kind": "conflicting replay",
+  "conflicting_immutable_field": "conflicting replay",
+  "source_fill_in": "tool",
+  "conflicting_source": "conflicting source",
+  "transcript_fills_missing_input": true,
+  "transcript_keeps_first_nonempty": true
+}

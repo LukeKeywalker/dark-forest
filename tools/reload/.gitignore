@@ -1,0 +1,7 @@
+# Dev-reload tooling artifacts (B-owned). Generated material never gets committed.
+node_modules/
+evidence/
+agent/dist/
+*.log
+*.class
+*.sock

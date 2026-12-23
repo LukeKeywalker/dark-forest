@@ -1,0 +1,59 @@
+package darkforest.postgres
+
+import java.sql.Connection
+import scala.io.Source
+
+/**
+ * Versioned migration runner (rewrite plan §7: "Use versioned migrations"). Migrations live in
+ * `postgres/src/main/resources/migrations/V<n>__<name>.sql`, are applied in version order, and are
+ * recorded in `schema_migrations` so each runs at most once. The V1 DDL is additionally written
+ * with `IF NOT EXISTS` so a partially-applied database converges.
+ */
+object Migrations:
+
+  /** Migration versions in apply order. */
+  val Versions: List[String] = List("V1__initial")
+
+  private def resourceStream(name: String) =
+    Option(getClass.getResourceAsStream(s"/migrations/$name.sql"))
+
+  def ensureTable(conn: Connection): Unit =
+    val sql =
+      """CREATE TABLE IF NOT EXISTS schema_migrations (
+        |  version    TEXT PRIMARY KEY,
+        |  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        |)""".stripMargin
+    using(conn.createStatement())(_.execute(sql))
+
+  def applied(conn: Connection): Set[String] =
+    using(conn.createStatement()) { st =>
+      val rs = st.executeQuery("SELECT version FROM schema_migrations")
+      val b = Set.newBuilder[String]
+      while rs.next() do b += rs.getString(1)
+      val out = b.result()
+      rs.close()
+      out
+    }
+
+  /** Apply any pending migrations in order. Idempotent: safe to call on every connect. */
+  def migrate(conn: Connection): Unit =
+    ensureTable(conn)
+    val done = applied(conn)
+    for version <- Versions if !done.contains(version) do
+      val stream = resourceStream(version)
+        .getOrElse(throw new IllegalStateException(s"missing migration resource: $version"))
+      val sql =
+        try Source.fromInputStream(stream, "UTF-8").mkString
+        finally stream.close()
+      using(conn.createStatement())(_.execute(sql))
+      using(conn.prepareStatement("INSERT INTO schema_migrations (version) VALUES (?)")) { ps =>
+        ps.setString(1, version)
+        ps.executeUpdate()
+      }
+      conn.commit()
+
+  private def using[A, B](resource: A)(f: A => B): B =
+    try f(resource)
+    finally resource match
+      case c: AutoCloseable => c.close()
+      case _                => ()

@@ -1,0 +1,13 @@
+{
+  "visible_node_order": [
+    "canvas:00000000-0000-0000-0000-00000000000a",
+    "session:under-a"
+  ],
+  "hidden_history_empty": true,
+  "visible_history_nonempty": true,
+  "expectations": {
+    "order": "ORDER BY born: canvas-a(100) then session-under-a(120); archived canvas-b(90) and its child session-under-b(95) are removed entirely",
+    "descendants": "descendants of a hidden canvas are hidden with it; history() refuses both",
+    "version": "includes one per hidden conversation"
+  }
+}

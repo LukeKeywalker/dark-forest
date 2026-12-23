@@ -1,0 +1,9 @@
+{
+  "name": "darkforest-reload-tools",
+  "private": true,
+  "type": "module",
+  "description": "Locked dev-reload tooling for ./dev and ./verify reload (B-owned). Vite pin is exact; no other dependencies.",
+  "devDependencies": {
+    "vite": "6.3.5"
+  }
+}

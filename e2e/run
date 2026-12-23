@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# DarkForest M1 end-to-end entry. Invoked by ./verify e2e [args...].
+#
+#   ./verify e2e                              default: ALL M1 cases
+#   ./verify e2e --case claim-race --seed 21627   one isolated case
+#
+# Lifecycle per case (docs/dark-forest-e2e.md "Harness lifecycle"):
+#   1. pinned toolchain: Java 21, Node v24.22.3, locked Playwright 1.65.2
+#      (root node_modules) + matching Chromium (SwiftShader software WebGL2);
+#   2. ONE build phase per run (build slots B then C own the sources):
+#        sbt browser/fullLinkJS            -> optimized ES-module bundle
+#        sbt export server/Runtime/fullClasspath
+#   3. per case: fresh run-owned disposable PostgreSQL
+#      (tools/engine/pg-lifecycle.sh start/stop — A's script, never reused),
+#      the real darkforest.server.Main JVM launched from the exported
+#      classpath (random loopback port, DF_ASSET_ROOT=browser/web), the real
+#      browser contexts driven by e2e/harness/main.mjs, SQL evidence, then
+#      teardown of ONLY run-owned processes/containers;
+#   4. sanitized JUnit + coverage inventory under
+#      target/verification/<run-id>/; any missing/failed REQUIRED observation
+#      fails the run. No retries, no skips, no disabled aggregation.
+#
+# Synthetic-only: no production URL, credential or external service is used;
+# the suite refuses to run against anything but the run-owned fixture.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+# --- build-slot serialization guard (coordinator directive, 2026-12-22) ------------
+# e2e/run must NEVER overlap an active sbt build/test (single sbt slot; C owns it).
+# Serialize on a read-only flock of the pinned build properties file, held for the
+# ENTIRE run. ACQUIRING THIS LOCK IS SERIALIZATION ONLY — IT IS NOT BUILD
+# AUTHORIZATION: executor D runs the suite only after an explicit coordinator
+# handoff. A busy slot aborts this run WITHOUT interrupting the active build.
+if [ ! -r "$ROOT/project/build.properties" ]; then
+  echo "e2e/run: project/build.properties missing/unreadable — cannot serialize on the build slot" >&2
+  exit 1
+fi
+exec 9<"$ROOT/project/build.properties"
+if ! flock -w 600 9; then
+  echo "e2e/run: build-slot lock busy for 600s (active build?) — aborting; never interrupting another worker's build" >&2
+  exit 1
+fi
+
+# --- pinned, bounded toolchain (contract.md §1; coordinator directive) ---------
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
+NODE_HOME="${NODE_HOME:-$HOME/.nvm/versions/node/v24.22.3}"
+export PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$HOME/.sdkman/candidates/sbt/current/bin:$PATH"
+export SBT_OPTS="-Xmx1536m -XX:ActiveProcessorCount=2 ${SBT_OPTS:-}"
+
+die() { echo "e2e/run: $*" >&2; exit 1; }
+
+# --- argument parsing ------------------------------------------------------------
+CASES_ALL=(claim-race claim-lifetime stale-owner access)
+CASE=""
+SEED="21627"
+CASE_TIMEOUT="300"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --case)        [[ $# -ge 2 ]] || die "--case needs a value"; CASE="$2"; shift 2 ;;
+    --seed)        [[ $# -ge 2 ]] || die "--seed needs a value"; SEED="$2"; shift 2 ;;
+    --case-timeout) [[ $# -ge 2 ]] || die "--case-timeout needs a value"; CASE_TIMEOUT="$2"; shift 2 ;;
+    *) die "unknown e2e argument: $1 (supported: --case, --seed, --case-timeout)" ;;
+  esac
+done
+if [[ -n "$CASE" ]]; then
+  RUN_CASES=("$CASE")
+else
+  RUN_CASES=("${CASES_ALL[@]}")
+fi
+for c in "${RUN_CASES[@]}"; do
+  ok=0; for a in "${CASES_ALL[@]}"; do [[ "$c" == "$a" ]] && ok=1; done
+  [[ $ok -eq 1 ]] || die "unknown case '$c' (known: ${CASES_ALL[*]})"
+done
+[[ "$SEED" =~ ^[0-9]+$ ]] || die "--seed must be an integer"
+
+# --- prerequisites (fail on missing, never silently skip) --------------------------
+command -v java >/dev/null 2>&1 || die "java not on PATH (Java 21 required)"
+JAVA_MAJOR="$(java -version 2>&1 | head -1 | sed -n 's/.*version "\([0-9]*\).*/\1/p')"
+[[ "$JAVA_MAJOR" == "21" ]] || die "Java 21 required (found major $JAVA_MAJOR)"
+command -v node >/dev/null 2>&1 || die "node not on PATH"
+NODE_VERSION="$(node --version)"
+[[ "$NODE_VERSION" == "v24.22.3" ]] || die "explicit Node v24.22.3 required (found $NODE_VERSION)"
+command -v sbt >/dev/null 2>&1 || die "sbt not on PATH (~/.sdkman/candidates/sbt)"
+command -v docker >/dev/null 2>&1 || die "docker not available (pg-lifecycle prerequisite)"
+docker info >/dev/null 2>&1 || die "docker daemon not reachable"
+[[ -x "$ROOT/tools/engine/pg-lifecycle.sh" ]] || die "tools/engine/pg-lifecycle.sh is absent or not executable"
+[[ -f "$ROOT/e2e/coverage.json" ]] || die "e2e/coverage.json is absent"
+[[ -f "$ROOT/e2e/harness/main.mjs" ]] || die "e2e/harness/main.mjs is absent"
+[[ -d "$ROOT/node_modules/playwright" ]] || die "root-locked Playwright is absent (npm ci at repo root)"
+
+# Matching Chromium for the locked Playwright (install if missing; no GPU needed).
+node -e '
+const { chromium } = require("playwright");
+const fs = require("fs");
+const path = require("path");
+const exe = chromium.executablePath();
+// exe: <cache>/chromium-<rev>/chrome-linux64/chrome — the headless shell the
+// pinned Playwright launches by default lives beside it.
+const revDir = path.basename(path.dirname(path.dirname(exe)));
+const cacheRoot = path.dirname(path.dirname(path.dirname(exe)));
+const headlessShell = path.join(cacheRoot,
+  revDir.replace(/^chromium-/, "chromium_headless_shell-"),
+  "chrome-headless-shell-linux64", "chrome-headless-shell");
+const expected = [exe, headlessShell];
+const missing = expected.filter((p) => !fs.existsSync(p));
+if (missing.length > 0) {
+  console.error("e2e/run: missing Playwright Chromium binaries:\n" + missing.join("\n"));
+  process.exit(3);
+}
+' || die "Playwright Chromium binaries missing — install the matching browsers once with: npx playwright install chromium chromium-headless-shell"
+
+# --- PG fixture exclusivity (never disturb a foreign running fixture) ---------------
+PG_STATE="$ROOT/target/verification/pg.run"
+E2E_LOCK="$ROOT/target/verification/e2e.lock"
+if [[ "$("$ROOT/tools/engine/pg-lifecycle.sh" status 2>/dev/null || echo unknown)" == running* ]] \
+   && [[ ! -d "$E2E_LOCK" ]]; then
+  die "a foreign PostgreSQL fixture is running (tools/engine/pg-lifecycle.sh status); e2e needs exclusive use of the lifecycle state — wait for that run to finish"
+fi
+
+mkdir -p "$ROOT/target/verification"
+if ! mkdir "$E2E_LOCK" 2>/dev/null; then
+  # Our own stale lock from a crashed run is recoverable; a foreign lock is not.
+  die "e2e lock held ($E2E_LOCK); another e2e run is active"
+fi
+RUN_ID="e2e-$(date -u +%Y%m%dT%H%M%SZ)-seed${SEED}-$(IFS=_; echo "${RUN_CASES[*]}")"
+RUN_DIR="$ROOT/target/verification/$RUN_ID"
+mkdir -p "$RUN_DIR"
+PG_STARTED_BY_US=0
+
+cleanup() {
+  if [[ "$PG_STARTED_BY_US" == "1" ]]; then
+    "$ROOT/tools/engine/pg-lifecycle.sh" stop >/dev/null 2>&1 || true
+  fi
+  rmdir "$E2E_LOCK" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# --- one build phase per run (optimized Scala.js + server classpath) ----------------
+CLASSPATH_RAW="$RUN_DIR/server-classpath.raw"
+BUILD_LOG="$RUN_DIR/sbt-build.log"
+echo "e2e/run: build phase — browser/fullLinkJS + server classpath export (log: $BUILD_LOG)"
+if ! sbt --batch 'browser/fullLinkJS' 'export server/Runtime/fullClasspath' \
+     > "$CLASSPATH_RAW" 2> "$BUILD_LOG"; then
+  die "sbt build phase failed (browser/fullLinkJS or server classpath export); see $BUILD_LOG"
+fi
+# Keep only the classpath line; validate shape in the harness too.
+if ! grep -qE '\.jar|/classes' "$CLASSPATH_RAW"; then
+  die "sbt export did not produce a JVM classpath; see $CLASSPATH_RAW and $BUILD_LOG"
+fi
+# Rewrite the raw capture to the single last classpath-looking line.
+CP_LINE="$(grep -E '\.jar|/classes' "$CLASSPATH_RAW" | tail -1)"
+printf '%s\n' "$CP_LINE" > "$CLASSPATH_RAW"
+[[ -f "$ROOT/browser/web/dist/main.js" ]] || die "browser/fullLinkJS did not emit browser/web/dist/main.js"
+
+# --- run each case on its own fresh disposable fixture --------------------------------
+declare -A CASE_RC
+for c in "${RUN_CASES[@]}"; do
+  echo "e2e/run: case $c (seed $SEED) — starting fresh run-owned PostgreSQL"
+  PG_STARTED_BY_US=1
+  "$ROOT/tools/engine/pg-lifecycle.sh" start
+  # Bounded host-side TCP readiness: the lifecycle's pg_isready can pass against
+  # the entrypoint's temporary socket-only init server (which has no TCP
+  # listener); wait until the mapped loopback port actually accepts connections.
+  PG_PORT="$(sed -n 's/^DF_PG_PORT=//p' "$ROOT/target/verification/pg.env")"
+  [[ -n "$PG_PORT" ]] || die "pg.env did not report DF_PG_PORT after start"
+  tcp_ready=0
+  for _ in $(seq 1 60); do
+    if (exec 3<>/dev/tcp/127.0.0.1/$PG_PORT) 2>/dev/null; then tcp_ready=1; break; fi
+    sleep 0.5
+  done
+  [[ $tcp_ready -eq 1 ]] || die "disposable PostgreSQL did not accept TCP connections on 127.0.0.1:$PG_PORT within the bounded wait"
+  set +e
+  node "$ROOT/e2e/harness/main.mjs" \
+    --case "$c" \
+    --seed "$SEED" \
+    --case-timeout "$CASE_TIMEOUT" \
+    --run-dir "$RUN_DIR" \
+    --repo-root "$ROOT" \
+    --classpath-file "$CLASSPATH_RAW" \
+    --pg-env-file "$ROOT/target/verification/pg.env" \
+    --asset-root "$ROOT/browser/web"
+  rc=$?
+  set -e
+  CASE_RC[$c]=$rc
+  "$ROOT/tools/engine/pg-lifecycle.sh" stop
+  PG_STARTED_BY_US=0
+  [[ $rc -eq 0 ]] || echo "e2e/run: case $c FAILED (rc=$rc); evidence under $RUN_DIR" >&2
+done
+
+# --- per-case exit-code gate (no crash masking) -----------------------------------------
+# main.mjs exits non-zero on a crash OR any failed observation. A crash after the
+# required ids were already recorded would otherwise slip past the inventory (the
+# case-execution crash marker lives outside it), so gate on the case rc directly.
+for c in "${RUN_CASES[@]}"; do
+  [[ ${CASE_RC[$c]} -eq 0 ]] || die "case $c exited non-zero (rc=${CASE_RC[$c]}); refusing to mask a case failure"
+done
+
+# --- coverage inventory (mandatory; no skips) ------------------------------------------
+# Coverage is enforced for the REQUESTED cases only (passed explicitly): a
+# single-case run is not penalised for cases it never ran, while every requested
+# case still demands its full required-id set (a missing evidence file is a hard
+# failure, never a silent skip).
+set +e
+node "$ROOT/e2e/harness/aggregate.mjs" "$ROOT" "$RUN_DIR" "${RUN_CASES[@]}"
+coverage_rc=$?
+set -e
+[[ $coverage_rc -eq 0 ]] || die "coverage inventory enforcement failed (see $RUN_DIR/coverage.json)"
+
+# --- run metadata ------------------------------------------------------------------------
+COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+DIRTY="no"
+[[ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null | head -1)" ]] || DIRTY="yes"
+PLAYWRIGHT_VERSION="$(node -e 'console.log(require("playwright/package.json").version)')"
+CHROMIUM_REVISION="$(node -e 'const {chromium}=require("playwright"); const p=require("path"); console.log(p.basename(p.dirname(chromium.executablePath())))' 2>/dev/null || echo unknown)"
+node "$ROOT/e2e/harness/meta.mjs" "$ROOT" "$RUN_DIR" "$COMMIT" "$DIRTY" "$SEED" \
+  "$PLAYWRIGHT_VERSION" "$CHROMIUM_REVISION" "${RUN_CASES[*]}"
+
+echo "e2e/run: ALL REQUESTED M1 CASES PASSED; evidence under $RUN_DIR"
