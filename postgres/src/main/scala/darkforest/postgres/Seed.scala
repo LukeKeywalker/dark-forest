@@ -4,10 +4,11 @@ import darkforest.core.*
 import java.sql.Connection
 
 /**
- * Applies the shared [[SyntheticSeed]] fixture to a migrated PostgreSQL database
- * (contract.md §5). `seed` fully resets the mutable state to the deterministic baseline so every
- * test/run starts from the same fixture: target `conv-oak-target` free at revision 7 in workspace
- * `oak`, workers ana/ben, reader rae, unrelated workspace `maple`, and readable history.
+ * Applies the shared [[SyntheticSeed]] M1 fixture plus the additive [[SyntheticForest]] M2
+ * fixture (tools/engine/m2-reads.md §2) to a migrated PostgreSQL database (contract.md §5).
+ * `seed` fully resets the mutable state to the deterministic baseline so every test/run starts
+ * from the same fixture: target `conv-oak-target` free at revision 7 in workspace `oak`, workers
+ * ana/ben, reader rae, unrelated workspace `maple`, readable history, and the M2 tree.
  */
 object Seed:
 
@@ -38,9 +39,32 @@ object Seed:
   def seed(conn: Connection): Unit =
     conn.setAutoCommit(false)
     try
-      // Reset mutable state to a clean baseline.
+      // Reset mutable state to a clean baseline (M1 + additive M2/M3/M4 tables).
+      // `creations` / `creation_refusals` (V7, M3 ConversationCreation) are cleared FIRST so
+      // the pre-reservation guard trigger never sees a stale pending reservation during the
+      // reset. The V8 ingest tables (M3 ingest storage, m3-store.md) carry no seeded rows and
+      // are cleared with the rest of the mutable state. The V9 management/explanation tables
+      // (m4-management.md / m4-pg.md) carry no seeded rows either: every conversation starts
+      // at the live baseline (no managed_state row), with no jobs, receipts or refusals.
       List(
+        "DELETE FROM creations",
+        "DELETE FROM creation_refusals",
+        "DELETE FROM ingest_events",
+        "DELETE FROM ingest_nodes",
+        "DELETE FROM ingest_managed",
+        "DELETE FROM ingest_meta",
+        "DELETE FROM explanation_report_items",
+        "DELETE FROM explanation_jobs",
+        "DELETE FROM explanation_refusals",
+        "DELETE FROM manage_receipt_results",
+        "DELETE FROM manage_receipts",
+        "DELETE FROM manage_jobs",
+        "DELETE FROM managed_state",
         "DELETE FROM events",
+        "DELETE FROM node_events",
+        "DELETE FROM node_graves",
+        "DELETE FROM node_flat",
+        "DELETE FROM nodes",
         "DELETE FROM receipts",
         "DELETE FROM audit",
         "DELETE FROM journal",
@@ -68,7 +92,7 @@ object Seed:
             st.setString(4, grant.toString)
           })
 
-      for c <- SyntheticSeed.conversations do
+      for c <- SyntheticSeed.conversations ++ SyntheticForest.extraConversations do
         insert(conn,
           """INSERT INTO conversations
             | (conversation_id, forest_id, workspace_id, status, archived, hidden, owner_id, claim_rev)
@@ -95,6 +119,44 @@ object Seed:
             st.setString(3, e.kind)
             st.setString(4, e.data)
           })
+
+      // M2 tree fixture (additive; m2-reads.md §2). Root status/archived are read live from
+      // conversations; the stored values are the fixture baseline.
+      for n <- SyntheticForest.nodes do
+        insert(conn,
+          """INSERT INTO nodes
+            | (node_id, forest_id, workspace_id, conversation_id, kind, parent_id,
+            |  status, archived, hidden, birth, severity)
+            | VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""".stripMargin,
+          st => {
+            st.setString(1, n.id.value)
+            st.setString(2, n.forestId.value)
+            st.setString(3, n.workspaceId.value)
+            st.setString(4, n.conversationId.value)
+            st.setString(5, n.kind.toString)
+            n.parentId match
+              case Some(p) => st.setString(6, p.value)
+              case None    => st.setNull(6, java.sql.Types.VARCHAR)
+            st.setString(7, n.status.toString)
+            st.setBoolean(8, n.archived)
+            st.setBoolean(9, n.hidden)
+            st.setLong(10, n.birth)
+            st.setLong(11, n.severity)
+          })
+
+      for (nodeId, events) <- SyntheticForest.nodeEvents.toList.sortBy(_._1.value); e <- events do
+        insert(conn,
+          "INSERT INTO node_events (node_id, source_time, kind, data) VALUES (?, ?, ?, ?)",
+          st => {
+            st.setString(1, nodeId.value)
+            st.setLong(2, e.sourceTime)
+            st.setString(3, e.kind)
+            st.setString(4, e.data)
+          })
+
+      // Bulk-import projection build: ONE rebuild after all node/event rows exist (the harness
+      // entry point per m2-reads.md amendment §2.2; topology hooks maintain it incrementally).
+      ProjectionOps.rebuild(conn, SyntheticSeed.forestId.value)
 
       conn.commit()
     catch

@@ -21,10 +21,13 @@ export const BROWSER_ARGS = [
   "--disable-lcd-text",
 ];
 
-export async function launchBrowser() {
+export async function launchBrowser(extraArgs = []) {
+  // M2 note (additive, default-preserving): the non-WebGL fallback subtest
+  // launches a second browser with WebGL disabled; the default launch keeps
+  // the exact M1 argument set (SwiftShader software WebGL2).
   let browser;
   try {
-    browser = await chromium.launch({ headless: true, args: BROWSER_ARGS });
+    browser = await chromium.launch({ headless: true, args: [...BROWSER_ARGS, ...extraArgs] });
   } catch (err) {
     throw new Error(`Playwright Chromium launch failed (install the matching browsers with ` +
       `"npx playwright install chromium chromium-headless-shell" for the locked 1.65.2): ${err}`);
@@ -60,12 +63,15 @@ export async function loginCookie(server, actor) {
  * One person = one isolated browser context with its synthetic cookie, fixed
  * viewport/pixel ratio/motion (image-comparison determinism).
  */
-export async function makeContext(browser, server, actor) {
+export async function makeContext(browser, server, actor, { reducedMotion = "reduce" } = {}) {
+  // M2 note (additive, default-preserving): the M2 zoom case exercises the
+  // NORMAL-motion interpolation path in a second context; the default keeps
+  // the exact M1 behavior (prefers-reduced-motion: reduce).
   const cookie = await loginCookie(server, actor);
   const context = await browser.newContext({
     viewport: { width: 1280, height: 900 },
     deviceScaleFactor: 1,
-    reducedMotion: "reduce",
+    reducedMotion,
   });
   await context.addCookies([{
     name: cookie.name,
@@ -79,6 +85,75 @@ export async function makeContext(browser, server, actor) {
   return context;
 }
 
+// M6 navigation: the default full-height WebGL graph renders WITHOUT the row
+// list. The ONLY real UI that brings the accessible row list back is
+// `button[data-action="list-view"]` (aria-pressed="true" while open; the state
+// persists over reload). Drivers must run ensureListViewOpen() BEFORE waiting
+// for visible rows. Real controls only: no script state writes, no forced
+// clicks, no hidden test modes, no assertion changes.
+export const LIST_VIEW_SELECTOR = 'button[data-action="list-view"]';
+
+/**
+ * Ensure the accessible row list is reachable through the REAL UI, then let
+ * the caller's own row waits proceed unchanged.
+ *
+ * Semantics (fail-closed, explicit, no timing changes to existing waits):
+ *  - the list-view control ALWAYS wins when present: early-await its
+ *    VISIBLE state, click it only while aria-pressed !== "true" (persistence
+ *    over reload means a re-open may already be open), then REQUIRE
+ *    aria-pressed="true" — all BEFORE the caller's unmodified waits. A
+ *    missing/disabled control or a pressed state that never lands THROWS
+ *    (never falls through, never fakes the state).
+ *  - fallback with NO control: require a VISIBLE row (non-empty bounding
+ *    rect — count alone conflates mounted-with-hidden), polling within the
+ *    caller's existing budget, and THROW explicitly on timeout.
+ *  - button-only probe mode (`rowSelector: null`, e.g. fault-held opens where
+ *    rows are intentionally absent): decided on the first tick — drive the
+ *    control if present, else return "absent". NEVER times out.
+ */
+export async function ensureListViewOpen(page, { rowSelector = null, timeoutMs = 10000, pollMs = 100 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let probe;
+    try {
+      probe = await page.evaluate(([btnSel, rowSel]) => {
+        const btn = document.querySelector(btnSel);
+        let rowVisible = false;
+        if (rowSel) {
+          for (const el of document.querySelectorAll(rowSel)) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) { rowVisible = true; break; }
+          }
+        }
+        return { button: !!btn, rowVisible };
+      }, [LIST_VIEW_SELECTOR, rowSelector]);
+    } catch {
+      probe = null; // execution context destroyed mid-navigation: keep polling
+    }
+    if (probe) {
+      if (probe.button) {
+        const btn = page.locator(LIST_VIEW_SELECTOR);
+        await btn.waitFor({ state: "visible", timeout: timeoutMs });
+        if ((await btn.getAttribute("aria-pressed")) !== "true") await btn.click();
+        await page.waitForFunction(
+          (sel) => document.querySelector(sel)?.getAttribute("aria-pressed") === "true",
+          LIST_VIEW_SELECTOR, { timeout: timeoutMs });
+        return "open";
+      }
+      if (rowSelector) {
+        if (probe.rowVisible) return "rows-visible";
+      } else {
+        return "absent"; // fault-held / button-less surface: never time out
+      }
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`ensureListViewOpen timed out after ${timeoutMs}ms: no list-view ` +
+        `control (${LIST_VIEW_SELECTOR}) and no VISIBLE rows (${rowSelector})`);
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
 /** Open the mounted production page (real server assets, real WebSocket). */
 export async function openApp(context, server, { timeoutMs = 20000, initScript = null } = {}) {
   const page = await context.newPage();
@@ -89,6 +164,10 @@ export async function openApp(context, server, { timeoutMs = 20000, initScript =
   await page.goto(`${server.origin}/dark-forest/`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector("#dark-forest-root .darkforest-screen", { timeout: timeoutMs });
   await page.waitForSelector('[data-connection="connected"]', { timeout: timeoutMs });
+  // M6 navigation: on the full-height graph surface the row list is hidden by
+  // default — open it through the REAL control BEFORE the row wait (a no-op on
+  // surfaces that render rows directly). The row wait below is unchanged.
+  await ensureListViewOpen(page, { rowSelector: `[data-node="${TARGET}"]`, timeoutMs });
   await page.waitForSelector(`[data-node="${TARGET}"]`, { timeout: timeoutMs });
   return page;
 }
@@ -100,11 +179,23 @@ export async function selectNode(page, nodeId) {
     nodeId, { timeout: 10000 });
 }
 
-export async function clickAction(page, action) {
+export async function clickAction(page, action, { enabledTimeoutMs = 10000 } = {}) {
   const button = page.locator(`[data-action="${action}"]`);
   await button.waitFor({ state: "visible", timeout: 10000 });
-  const disabled = await button.evaluate((el) => el.disabled);
-  if (disabled) throw new Error(`[data-action="${action}"] is disabled when clicked`);
+  // M2-surface adaptation (assertion-preserving): on the progressive surface
+  // claim/release stay disabled until the selection resolve round-trip lands
+  // (browser/m2-contract.md §9.3 — "Claim/release remain disabled until the
+  // selection is resolved"). The M1 flow selects then clicks immediately; the
+  // bounded wait synchronizes with the async resolve without weakening the
+  // assertion: a genuinely disabled button still throws after the grace.
+  const enabled = await page
+    .waitForFunction(
+      (sel) => { const el = document.querySelector(sel); return !!el && !el.disabled; },
+      `[data-action="${action}"]`,
+      { timeout: enabledTimeoutMs },
+    )
+    .then(() => true, () => false);
+  if (!enabled) throw new Error(`[data-action="${action}"] is disabled when clicked`);
   await button.click();
 }
 
@@ -133,7 +224,13 @@ export async function badgeOf(page, nodeId = TARGET) {
 }
 
 export async function noticeText(page) {
-  return (await page.locator(".notice").textContent())?.trim() ?? "";
+  // M2-surface adaptation (semantics-preserving): the progressive M2 notice
+  // area ALSO carries class "notice" (class="notice m2-notice", driven by
+  // m2NoticeVar kinds resnapshot/anchor-lost/resolve/revoked). M1 assertions
+  // read the M1 notice (model.notice: claimed/released/...); the :not() scope
+  // keeps exactly that element on the M2 surface (and survives a future M2
+  // class rename). M2 notice assertions use m2NoticeOf() in m2.mjs instead.
+  return (await page.locator(".notice:not(.m2-notice)").textContent())?.trim() ?? "";
 }
 
 export async function historyRowCount(page) {
@@ -159,27 +256,36 @@ export async function connectionState(page) {
  * A selection must exist first: the card scene draws on demand.
  */
 export async function webglCardCheck(page, { minDistinct = 2 } = {}) {
-  const hasContext = await page.evaluate(() => {
-    const c = document.querySelector("canvas.forest-canvas");
+  // M2-surface adaptation (assertion-preserving): on the progressive surface
+  // canvas.forest-canvas is HIDDEN ([hidden] — the band list is the real
+  // representation) and canvas.progressive-canvas draws the real WebGL2 scene
+  // every frame. The M1 assertion — a real WebGL2 context, a real resized
+  // drawing buffer and >= 2 distinct colors in the composited pixels — is
+  // preserved by targeting whichever canvas actually renders on this surface.
+  const progressive = await page.evaluate(() =>
+    !!document.querySelector('[data-m2="active"] canvas.progressive-canvas'));
+  const canvasSel = progressive ? "canvas.progressive-canvas" : "canvas.forest-canvas";
+  const hasContext = await page.evaluate((sel) => {
+    const c = document.querySelector(sel);
     return !!c && !!c.getContext("webgl2");
-  });
-  if (!hasContext) throw new Error("canvas.forest-canvas has no active WebGL2 context");
-  const size = await page.evaluate(() => {
-    const c = document.querySelector("canvas.forest-canvas");
+  }, canvasSel);
+  if (!hasContext) throw new Error(`${canvasSel} has no active WebGL2 context`);
+  const size = await page.evaluate((sel) => {
+    const c = document.querySelector(sel);
     return { width: c.width, height: c.height, clientWidth: c.clientWidth };
-  });
+  }, canvasSel);
   if (size.width <= 300) {
     throw new Error(`drawing buffer was never resized by the scene (width=${size.width}); ` +
-      "WebGL2 card scene did not initialize");
+      "WebGL2 scene did not initialize");
   }
   await page.waitForTimeout(400); // one animation frame + compositing
-  const shot = await page.locator("canvas.forest-canvas").screenshot();
+  const shot = await page.locator(canvasSel).screenshot();
   const info = decodePng(shot);
   if (info.distinct < minDistinct) {
     throw new Error(`rendered canvas is blank: only ${info.distinct} distinct color(s) ` +
       `in ${info.width}x${info.height} (top: ${JSON.stringify(info.top)})`);
   }
-  return { ...info, contextActive: true };
+  return { ...info, contextActive: true, canvas: canvasSel };
 }
 
 /**

@@ -62,6 +62,7 @@ object ServerTestSupport:
       forest: TestForest,
       sessions: SessionStore,
       hub: Hub,
+      httpClient: HttpClient,
   ):
     def baseUri: String = s"http://127.0.0.1:$port"
 
@@ -83,13 +84,47 @@ object ServerTestSupport:
       peerBuckets <- Resource.eval(PeerBucketRegistry.create(4096))
       deps = ServerDeps(forest, forest, sessions, config, dbPermits, changeSignal, ready, hub, peerBuckets)
       port <- ServerApp.start(deps, hub)
-    yield StartedServer(port, deps, forest, sessions, hub)).use(started => IO(use(started))).unsafeRunSync()
+      httpClient <- httpClientResource // after ServerApp.start ⇒ released BEFORE Ember
+    yield StartedServer(port, deps, forest, sessions, hub, httpClient))
+      // IO.blocking: the test body blocks (queue polls, sleeps, nested unsafeRunSync);
+      // it must NOT occupy compute-pool threads the server's fibers need to make
+      // progress, or the suite can deadlock. Resource lifetime is bounded by `.use`
+      // (hub shutdownAll, Ember shutdown timeout).
+      .use(started => IO.blocking(use(started)))
+      .unsafeRunSync()
 
   // ------------------------------------------------------------------ HTTP client
 
   final case class TestHttpResponse(status: Int, body: String, setCookies: List[String])
 
-  private val httpClient: HttpClient = HttpClient.newHttpClient()
+  // Bounded graceful-shutdown wait for the PER-SERVER HTTP client. NEW bound — does NOT
+  // shorten any existing grace (Ember ShutdownTimeout 5s, request .timeout(Duration.ofSeconds(5)),
+  // TestTimeout 10s are all untouched).
+  private val ClientTeardownBoundSeconds: Long = 5L
+
+  /**
+   * ONE dedicated Java 21 HttpClient per started server (java.net.http.HttpClient is
+   * AutoCloseable since JDK 21: shutdown() / awaitTermination(Duration) / isTerminated() /
+   * shutdownNow() / close()). Acquired via Resource AFTER ServerApp.start — so its finalizer
+   * runs BEFORE the Ember server resource releases — and released with a bounded graceful
+   * shutdown + awaitTermination on IO.blocking, EVEN when the test body failed (Resource
+   * finalization always runs; a finalizer error is attached as suppressed and never masks the
+   * primary failure). On a graceful timeout we signal shutdownNow for THIS dedicated plain-HTTP
+   * client only, confirm the final bounded termination, and FAIL VISIBLY (no masking). Reused by
+   * every plain-HTTP helper for THAT server only. WS clients/transport are NOT touched.
+   */
+  private def httpClientResource: Resource[IO, HttpClient] =
+    Resource.make(IO.blocking(HttpClient.newHttpClient())) { client =>
+      IO.blocking {
+        client.shutdown()
+        if !client.awaitTermination(Duration.ofSeconds(ClientTeardownBoundSeconds)) then
+          client.shutdownNow()
+          val terminated = client.awaitTermination(Duration.ofSeconds(ClientTeardownBoundSeconds))
+          throw new IllegalStateException(
+            "per-server HTTP client graceful shutdown timed out; shutdownNow signalled for this " +
+              s"client only; final bounded termination confirmed=$terminated — failing visibly (no masking)")
+      }
+    }
 
   def httpGet(server: StartedServer, path: String, headers: Map[String, String] = Map.empty): TestHttpResponse =
     send(server, "GET", path, body = None, contentType = None, headers)
@@ -119,7 +154,7 @@ object ServerTestSupport:
     body match
       case Some(text) => builder.POST(HttpRequest.BodyPublishers.ofString(text, StandardCharsets.UTF_8))
       case None => builder.GET()
-    val response = httpClient.send(builder.build(), JHttpResponse.BodyHandlers.ofString())
+    val response = server.httpClient.send(builder.build(), JHttpResponse.BodyHandlers.ofString())
     TestHttpResponse(
       status = response.statusCode(),
       body = response.body(),

@@ -42,6 +42,13 @@ trait SessionStore:
   /** Resolve a raw token to its actor, or None when unknown/expired. */
   def resolve(rawToken: String): IO[Option[String]]
 
+  /**
+   * Expiry of a live session token, or None when unknown/expired. Used by progressive
+   * sockets for bounded re-authentication (reauth session expiry); M1 sockets never call
+   * it, so M1 behaviour is unchanged.
+   */
+  def expiresAt(rawToken: String): IO[Option[Instant]]
+
   /** Current live session count (bounded-store health). */
   def liveCount: IO[Int]
 
@@ -67,6 +74,14 @@ final class InMemorySessionStore(maxSessions: Int = 4096) extends SessionStore:
     else
       Option(entries.get(SessionTokens.sha256Hex(rawToken))).flatMap { case (actor, expiresAt) =>
         if expiresAt.isAfter(Instant.now()) then Some(actor) else None
+      }
+  }
+
+  def expiresAt(rawToken: String): IO[Option[Instant]] = IO {
+    if rawToken.isEmpty || rawToken.length > 256 then None
+    else
+      Option(entries.get(SessionTokens.sha256Hex(rawToken))).flatMap { case (_, expiresAt) =>
+        if expiresAt.isAfter(Instant.now()) then Some(expiresAt) else None
       }
   }
 
@@ -143,6 +158,24 @@ final class JdbcSessionStore(pool: JdbcPool, maxSessions: Int = 4096) extends Se
             statement.setObject(2, java.sql.Timestamp.from(Instant.now()))
             val result = statement.executeQuery()
             try if result.next() then Some(result.getString(1)) else None
+            finally result.close()
+          finally statement.close()
+        }
+      }
+
+  def expiresAt(rawToken: String): IO[Option[Instant]] =
+    if rawToken.isEmpty || rawToken.length > 256 then IO.pure(None)
+    else
+      pool.use { connection =>
+        IO.blocking {
+          val statement = connection.prepareStatement(
+            s"SELECT expires_at FROM $Table WHERE token_hash = ? AND expires_at > ?")
+          try
+            statement.setString(1, SessionTokens.sha256Hex(rawToken))
+            statement.setObject(2, java.sql.Timestamp.from(Instant.now()))
+            val result = statement.executeQuery()
+            try
+              if result.next() then Some(result.getTimestamp(1).toInstant) else None
             finally result.close()
           finally statement.close()
         }

@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- DarkForest PRODUCTION entry — image-only (abacus/image/web/index.html).
+     Replaces the Vite dev shell (browser/web/index.html) inside the image.
+     Explicit PRIVATE SAME-ORIGIN asset URLs under the /dark-forest mount:
+     relative ./ URLs break on the authenticated bare /dark-forest route
+     (ServerApp serves index.html there WITHOUT a trailing slash, so ./style.css
+     would resolve to /style.css). ES module entry, NO HMR, NO external assets,
+     NO source maps. Same UI/markup as the dev shell (#dark-forest-root). -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DarkForest</title>
+    <link rel="stylesheet" href="/dark-forest/style.css" />
+  </head>
+  <body>
+    <div id="dark-forest-root"></div>
+    <script type="module" src="/dark-forest/main.js"></script>
+  </body>
+</html>

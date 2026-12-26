@@ -1,0 +1,886 @@
+#!/usr/bin/env bash
+# tools/release/run — M5 release-candidate gate (worker F; LANDED under F3,
+# 2026-12-24; STATIC-only slot — first REAL execution awaits the assigned M5
+# build/test slot; NO release run / gate / smoke / sbt / flock / PG / Docker
+# was executed during landing).
+#
+# Owned paths: NEW `tools/release/` (this runner, preserve.sh, validate.py,
+# smoke, smoke.md, README.md) and the M5-dispatch ADDITIONS to ./verify
+# (migration/release/smoke verbs; existing verb enforcement untouched).
+#
+# WHAT THIS GATE IS
+#   ONE fail-closed foreground release run over EXACTLY five unfiltered verify
+#   invocations — laws, e2e, reload, scale, migration — in that fixed serial
+#   order, each validated afterwards by an INDEPENDENT fixed minimum coverage
+#   inventory (tools/release/validate.py; frozen names/counts/ids pinned by the
+#   sources, NOT by "whatever ran"). First failure aborts (no retry, no
+#   masking); one faithful exit status.
+#
+#   * NO smoke (strictly separately authorized; DEFAULT BLOCKED; never invoked
+#     from release). NO background jobs. NO outer timeout. NO long-lived lock
+#     over any child (every verb owns lock/teardown/bounds). The ONLY lock is
+#     the SHORT exclusive read-only-fd lock around the one-shot prior-evidence
+#     preservation; the pin file is NEVER opened for writing.
+#   * WORKS ON A CLEAN CHECKOUT: every prior generated artifact is OPTIONAL
+#     (clean checkout / previous failures / partial runs). Artifacts that are
+#     PRESENT are preserved privately with hash verification; symlinks ANYWHERE
+#     (including inside roots) are refused; nothing is ever deleted or
+#     overwritten; logs are never copied (the two generated files are MOVED).
+#   * NO supplied inputs: no arguments; calling-environment DB credentials /
+#     PG / DOCKER / target overrides are refused (names reported only).
+#
+# USAGE
+#   tools/release/run            (NO arguments; dispatched by ./verify release)
+#
+# EXIT CODES
+#   0  all five verbs rc=0 AND every independent validator green AND the
+#      postlude (drift/pin/tracking/idle/lock) clean;
+#   1  any verb/validator/self-test/drift/guard failure;
+#   2  bad invocation or fail-closed preflight.
+#
+# F9 EXPLICIT FINITE CHECKPOINTING (ADDITIVE modes; the DEFAULT no-argument
+# behaviour above is UNCHANGED — same serial single process, same guards,
+# same pins, same failure checks). Rationale: one full `./verify release`
+# takes ~3000 s while a bounded foreground worker session may cap at ~1800 s.
+#   tools/release/run --checkpoint
+#       starts ONE fresh chain id (guards + one-shot preservation + 55
+#       self-controls + 89-test synth preflight + `laws`), then STOPS at a
+#       clean idle checkpoint: writes checkpoint-1.json, prints its SHA-256
+#       seal and exits 75 — PENDING, explicitly NOT green.
+#   tools/release/run --continue <release-basename> <seal64>
+#       advances the SAME chain id (EXACTLY ONE EVID for the whole chain):
+#       verifies the operator-supplied seal against a recomputed seal,
+#       re-validates prior child evidence/markers/invariants + the source
+#       snapshot + the laws XML overwrite table, re-checks guards and the
+#       fixed time window (total <= 2 h; pause gap <= 15 min), claims the
+#       continuation ATOMICALLY (no-clobber — a failed start can NEVER be
+#       retried), re-runs the 55 self-controls + 89-test synth preflight
+#       fresh, then runs the NEXT FIXED section:  first continue = e2e +
+#       reload (exit 75 + new seal);  second continue = scale + migration +
+#       a re-check of ALL FIVE independent validators + the cumulative
+#       summary + ONE final exit (0 only if all five gates are green).
+#   NO argument can select/skip/reorder verbs, alter targets, reuse an old
+#   run, resume an arbitrary failure, or retry within a run. No environment
+#   flags. No manual locks. Prior evidence is IMMUTABLE; nothing is sourced
+#   or executed from evidence; no secrets are surfaced (closed lines only).
+#
+# EXIT CODES (F9 additions)
+#   75  checkpoint PENDING — NOT green (chain incomplete; seal printed);
+#
+# EVIDENCE (fresh, unique, 0700; refuse overwrite/symlinks; nothing deleted)
+#   target/verification/m5-release-<UTC>-<pid>/
+#     meta.txt, summary.json, progress.json, log/<verb>.log (PRIVATE),
+#     validate-<verb>.json, validate-selftest.json,
+#     manifest-pre.sha256 / manifest-post.sha256, prior/ (preservation).
+set -euo pipefail
+umask 077
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"   # every child runs from the repo root; all paths below are absolute
+die()  { echo "release: $*" >&2; exit 2; }
+fail() { echo "release: $*" >&2; RELEASE_FAILED=1; }
+# The wrapper ALWAYS runs children from the repo root (bounded CWD).
+[[ "$PWD" == "$ROOT" ]] || die "CWD check failed — refusing to run outside the repo root"
+
+# --- strict invocation modes (F9 ADDITIVE; default = NO arguments, unchanged) -------
+# default   : tools/release/run                                  (exact prior behaviour)
+# checkpoint: tools/release/run --checkpoint                      (slice 1)
+# continue  : tools/release/run --continue <basename> <seal64>    (slices 2/3)
+MODE="default"; ARG_BASENAME=""; ARG_SEAL=""; SLICE=""
+case "${1:-}" in
+  "")
+    # F10: the DEFAULT mode requires EXACTLY zero arguments (`"" other` is
+    # refused, never silently accepted).
+    (( $# == 0 )) || die "release default mode takes NO arguments (usage: run | run --checkpoint | run --continue <release-basename> <seal64>)"
+    ;;
+  --checkpoint)
+    (( $# == 1 )) || die "usage: run [--checkpoint | --continue <release-basename> <seal64>]"
+    MODE="checkpoint" ;;
+  --continue)
+    (( $# == 3 )) || die "usage: run --continue <release-basename> <seal64>"
+    [[ "$2" =~ ^m5-release-[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] \
+      || die "release --continue basename malformed (strict m5-release-<UTC>-<pid>)"
+    [[ "$3" =~ ^[0-9a-f]{64}$ ]] \
+      || die "release --continue seal malformed (64 lowercase hex)"
+    MODE="continue"; ARG_BASENAME="$2"; ARG_SEAL="$3" ;;
+  *) die "usage: run [--checkpoint | --continue <release-basename> <seal64>]" ;;
+esac
+
+# --- strict invocation + refuse supplied DB/DOCKER/target environment -------------
+REFUSED_ENV=()
+# EXISTENCE-ONLY probes: `${!v+x}` tests whether a name is set; NO value is
+# ever read, echoed or stored. The pattern loop below iterates EXPORTED NAMES
+# only (compgen -e). The runner's OWN variable names are exempt (they belong
+# to THIS script, are set AFTER the guard runs, and are never used as inputs —
+# e.g. PG_IMAGE_PIN is re-assigned to the frozen pin below regardless).
+RUNNER_SELF_VARS=" REFUSED_ENV JAVA_HOME NODE_HOME SBT_OPTS PATH PIN_FILE PIN_INODE \
+PIN_SIZE PIN_SHA VERIF LIFECYCLE PG_IMAGE_PIN RELEASE_FAILED GUARD_PRE GUARD_POST \
+START_UTC STAMP EVID PRESERVE_OK PRESERVE_RC SELFTEST_RC AUX_FAILED POSTLUDE_OK \
+MODE ARG_BASENAME ARG_SEAL SLICE SECTION_VERBS SELFTEST_SCRATCH SELFTEST_SUFFIX \
+PREFLIGHT_EVID PREFLIGHT_LOG_SUFFIX POST_MANIFEST_NAME CKPT_PY PREV_CKPT \
+CHAIN_START PREV_END SEAL SEAL_RECOMPUTED FIELDS_OUT STAGE_NAME "
+for v in DF_PG_URL DF_PG_USER DF_PG_PASSWORD PG_URL PGHOST PGPORT PGUSER \
+         PGPASSWORD PGDATABASE DOCKER_HOST DOCKER_CONTEXT DF_SMOKE_TARGET \
+         DF_SMOKE_APPROVAL DF_SMOKE_RUNNER DF_RELEASE_TARGET; do
+  case "$RUNNER_SELF_VARS" in *" $v "*) ;; *) [[ -z "${!v+x}" ]] || REFUSED_ENV+=("$v") ;; esac
+done
+# Deny-by-default: ANY exported env name matching credential / remote-provider /
+# target-override patterns is refused too (names reported only; values NEVER read).
+while IFS= read -r v; do
+  case "$RUNNER_SELF_VARS" in *" $v "*) continue ;; esac
+  case "$v" in
+    PG*|POSTGRES*|DOCKER*|DATABASE_URL|DB_HOST|DB_PORT|DB_USER|DB_PASSWORD|DB_NAME|DB_URL|\
+    DF_PG_*|DF_SMOKE_*|DF_RELEASE_*|DF_DB_*|SUPABASE*|NEON*|FLY_*|HEROKU_*|AWS_*|AZURE_*)
+      case " ${REFUSED_ENV[*]-} " in *" $v "*) ;; *) REFUSED_ENV+=("$v") ;; esac ;;
+  esac
+done < <(compgen -e)
+(( ${#REFUSED_ENV[@]} == 0 )) \
+  || die "refusing supplied DB/DOCKER/target/credential configuration: ${REFUSED_ENV[*]} (names only; values never read)"
+
+# --- explicit, bounded toolchain pins (identical to ./verify / m4-gate.sh) --------
+export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
+NODE_HOME="$HOME/.nvm/versions/node/v24.22.3"
+export PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$HOME/.sdkman/candidates/sbt/current/bin:$PATH"
+export SBT_OPTS="-Xmx1536m -XX:ActiveProcessorCount=2"
+
+PIN_FILE="$ROOT/project/build.properties"
+PIN_INODE=2936910; PIN_SIZE=18
+PIN_SHA="5c151cfd124dfbc97684cabe1850778140273a2fdbd0a20072a1ab08d59c830e"
+VERIF="$ROOT/target/verification"
+LIFECYCLE="$ROOT/tools/engine/pg-lifecycle.sh"
+PG_IMAGE_PIN="sha256:f67ed0fd71923a18e1e67a6a1a3592056b3b85616fdff9c8dc17ef2ea0ebc729"
+
+RELEASE_FAILED=0
+GUARD_PRE="pending"; GUARD_POST="pending"
+START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+EVID="$VERIF/m5-release-$STAMP-$$"
+
+# --- safety checks (mirror tools/engine/m4-gate.sh; pin NEVER opened for writing) --
+check_pin() {
+  local f="$PIN_FILE" ino sz sha
+  [[ -f "$f" && ! -L "$f" ]] || { echo "release: pin file missing or symlinked" >&2; return 1; }
+  read -r ino sz <<<"$(stat -c '%i %s' "$f")"
+  [[ "$ino" == "$PIN_INODE" && "$sz" == "$PIN_SIZE" ]] || { echo "release: pin changed (inode $ino size $sz)" >&2; return 1; }
+  sha="$(sha256sum "$f")"; sha="${sha%% *}"
+  [[ "$sha" == "$PIN_SHA" ]] || { echo "release: pin SHA256 mismatch" >&2; return 1; }
+}
+check_no_tracking() {
+  local f
+  for f in pg.run pg.env e2e.lock; do
+    [[ ! -e "$VERIF/$f" && ! -L "$VERIF/$f" ]] || {
+      echo "release: pre-existing $VERIF/$f (incl. symlink) — refusing; state left alone" >&2
+      return 1; }
+  done
+}
+check_pg_idle() {
+  local out
+  out="$("$LIFECYCLE" status 2>/dev/null)" || {
+    echo "release: pg-lifecycle status probe failed (read-only)" >&2; return 1; }
+  [[ "$out" == "not running" ]] || { echo "release: pg fixture not idle ('not running' expected)" >&2; return 1; }
+}
+# READ-ONLY lock-free probe: fd 8, non-blocking flock, STRICTLY closed. Never
+# held across a child; never write-mode; never a manual flock elsewhere.
+probe_lock_free() {
+  exec 8<"$PIN_FILE"
+  local ok=0
+  flock -n 8 || ok=1
+  exec 8>&-
+  (( ok == 0 ))
+}
+check_toolchain() {
+  local jv nv sbt_target
+  [[ -x "$JAVA_HOME/bin/java" ]] || { echo "release: pinned JDK 21 absent" >&2; return 1; }
+  jv="$("$JAVA_HOME/bin/java" -version 2>&1 | head -1)"
+  [[ "$jv" == *"21.0.13.1"* ]] || { echo "release: Java is not 21.0.13.1" >&2; return 1; }
+  [[ -x "$NODE_HOME/bin/node" ]] || { echo "release: pinned Node absent" >&2; return 1; }
+  nv="$("$NODE_HOME/bin/node" --version)"
+  [[ "$nv" == "v24.22.3" ]] || { echo "release: Node is $nv, expected v24.22.3" >&2; return 1; }
+  sbt_target="$(readlink -f "$HOME/.sdkman/candidates/sbt/current" 2>/dev/null)" || true
+  [[ "$sbt_target" == *"/1.13.0" ]] || { echo "release: sdkman sbt current is not 1.13.0" >&2; return 1; }
+  # Project launcher pin: READ the pin file ONLY (NEVER write it).
+  [[ "$(cat "$PIN_FILE" | tr -d '\r')" == "sbt.version=1.10.7" ]] \
+    || { echo "release: project sbt pin is not 1.10.7" >&2; return 1; }
+  [[ -d "$HOME/.cache/ms-playwright/chromium-1255" ]] \
+    || { echo "release: pinned Playwright chromium-1255 absent" >&2; return 1; }
+}
+
+# Daemon access ONLY AFTER the local-default context is confirmed (see the
+# preflight order below). ALLOWED this round: `docker image inspect
+# postgres:16-alpine --format '{{.Id}}'` — prints the PIN-MATCH BOOLEAN ONLY,
+# never the digest value.
+check_docker_image() {
+  local img
+  img="$(docker image inspect postgres:16-alpine --format '{{.Id}}' 2>/dev/null)" || {
+    echo "release: cannot inspect local postgres:16-alpine (read-only)" >&2; return 1; }
+  [[ "$img" == "$PG_IMAGE_PIN" ]] || {
+    echo "release: postgres:16-alpine digest pin match ok=false" >&2; return 1; }
+  echo "release: docker-image pin match ok=true"
+  return 0
+}
+
+# --- fresh private evidence dir ----------------------------------------------------
+# Refuse a SYMLINKED target/verification (or any ancestor up to, excluding,
+# ROOT) BEFORE ANY write — evidence dir creation, preservation, markers.
+refuse_symlinked_roots() {
+  local p q
+  for p in "$ROOT/target" "$VERIF"; do
+    q="$p"
+    while [[ "$q" != "$ROOT" && -n "$q" ]]; do
+      [[ -L "$q" ]] && {
+        echo "release: $q is a SYMLINK — refusing before any write" >&2
+        return 1; }
+      q="$(dirname "$q")"
+    done
+  done
+  return 0
+}
+refuse_symlinked_roots || die "symlinked target/verification root — refusing before any write"
+# Per-slice parameters (DEFAULT row keeps the EXACT original values).
+SELFTEST_SCRATCH="$EVID/selftest"; SELFTEST_SUFFIX=""
+PREFLIGHT_EVID="$EVID"; PREFLIGHT_LOG_SUFFIX=""
+POST_MANIFEST_NAME="manifest-post.sha256"
+SECTION_VERBS="laws e2e reload scale migration"
+if [[ "$MODE" == "continue" ]]; then
+  # F9 continue: the chain EVID ALREADY EXISTS (slice 1 created it) — strict
+  # well-formed checks only; NO creation, NO overwrite, EXACTLY ONE EVID.
+  EVID="$VERIF/$ARG_BASENAME"
+  [[ -d "$EVID" && ! -L "$EVID" ]] || { echo "release: continue: evidence dir missing-or-symlink — refusing" >&2; exit 1; }
+  [[ "$(stat -c '%a' "$EVID")" == "700" ]] || { echo "release: continue: evidence dir mode not 0700 — refusing" >&2; exit 1; }
+else
+  mkdir -p "$VERIF"
+  [[ ! -e "$EVID" && ! -L "$EVID" ]] || die "$EVID exists (or is a symlink) — refusing overwrite"
+  mkdir "$EVID" || die "could not create $EVID"
+  mkdir "$EVID/log" "$EVID/prior"
+fi
+
+# --- F9 continue: sealed-state validation + prior-evidence recheck + window ----
+# ALL READ-ONLY (a failed read-only check consumes NOTHING — retryable with the
+# correct operator input). The ATOMIC claim happens later, before any write.
+CKPT_PY="$ROOT/tools/release/checkpoint.py"
+if [[ "$MODE" == "checkpoint" || "$MODE" == "continue" ]]; then
+  [[ -f "$CKPT_PY" && ! -L "$CKPT_PY" ]] || die "tools/release/checkpoint.py absent — refusing"
+fi
+if [[ "$MODE" == "continue" ]]; then
+  if [[ -f "$EVID/checkpoint-1.json" && ! -e "$EVID/checkpoint-2.json" ]]; then
+    SLICE=2; PREV_CKPT="$EVID/checkpoint-1.json"
+  elif [[ -f "$EVID/checkpoint-1.json" && -f "$EVID/checkpoint-2.json" ]]; then
+    SLICE=3; PREV_CKPT="$EVID/checkpoint-2.json"
+  else
+    echo "release: continue: no sealed prior checkpoint found — start a fresh chain with --checkpoint" >&2
+    exit 1
+  fi
+  # The operator supplies the seal (externally observed); the AUTHORITATIVE
+  # check is the RECOMPUTED seal over the sealed checkpoint file bytes.
+  SEAL_RECOMPUTED="$(python3 -B "$CKPT_PY" seal "$PREV_CKPT")" || {
+    echo "release: continue: prior checkpoint unreadable/irregular — refusing" >&2; exit 1; }
+  [[ "$SEAL_RECOMPUTED" == "$ARG_SEAL" ]] || {
+    echo "release: continue: seal mismatch — refusing (wrong chain / state replay / tampered checkpoint)" >&2
+    exit 1; }
+  # Narrow trusted fields (schema-validated KEY=VALUE; closed keys only;
+  # NEVER eval'd / sourced / executed).
+  FIELDS_OUT="$(python3 -B "$CKPT_PY" fields "$PREV_CKPT" \
+                 --run-id "$(basename "$EVID")" --expect-slice "$((SLICE - 1))")" || {
+    echo "release: continue: prior checkpoint state invalid — refusing" >&2; exit 1; }
+  CHAIN_START=""; PREV_END=""
+  while IFS= read -r kv; do
+    case "$kv" in
+      chain_start_utc=*) CHAIN_START="${kv#*=}" ;;
+      prev_end_utc=*)    PREV_END="${kv#*=}" ;;
+      *) : ;;
+    esac
+  done <<< "$FIELDS_OUT"
+  [[ "$CHAIN_START" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+    && [[ "$PREV_END" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+    || { echo "release: continue: checkpoint timestamps malformed — refusing" >&2; exit 1; }
+  # Prior-evidence digests + strict layout + laws XML overwrite table (closed).
+  python3 -B "$CKPT_PY" verify-prior "$EVID" "$SLICE" >/dev/null || {
+    echo "release: continue: prior evidence/layout/XML-table check FAILED — refusing (closed problem ids emitted by checkpoint.py)" >&2
+    exit 1; }
+  # Fixed time window: total <= 2 h from chain start; pause gap <= 15 min.
+  python3 -B "$CKPT_PY" window "$CHAIN_START" "$PREV_END" || {
+    echo "release: continue: time window violated (total <=2 h; pause gap <=15 min) — chain stale; start fresh" >&2
+    exit 1; }
+  case "$SLICE" in
+    2) SECTION_VERBS="e2e reload"; STAGE_NAME="e2e+reload" ;;
+    3) SECTION_VERBS="scale migration"; STAGE_NAME="scale+migration+final" ;;
+  esac
+  SELFTEST_SCRATCH="$EVID/selftest-$SLICE"; SELFTEST_SUFFIX="-$SLICE"
+  PREFLIGHT_EVID="$EVID/preflight-$SLICE"; PREFLIGHT_LOG_SUFFIX="-$SLICE"
+  POST_MANIFEST_NAME="manifest-post-$SLICE.sha256"
+  START_UTC="$CHAIN_START"   # progress reports the CHAIN start, not this slice
+  # F10: the ATOMIC no-clobber claim is the FIRST action after ALL read-only
+  # checks (seal/state/evidence/window) pass — it precedes EVERY write (no
+  # progress write, no directory, no record before it). Once claimed, a
+  # continuation can NEVER be retried (even after a crash): a failed start
+  # closes the chain; start a FRESH chain with --checkpoint. mkdir is the
+  # exclusive no-clobber operation (not a lock; never held over a child).
+  if [[ ! -e "$EVID/claims" && ! -L "$EVID/claims" ]]; then
+    mkdir "$EVID/claims" || { echo "release: cannot create claims dir — refusing" >&2; exit 1; }
+  fi
+  mkdir "$EVID/claims/continue-$SLICE" || {
+    echo "release: continuation continue-$SLICE ALREADY CLAIMED — a failed start can never be retried; start a fresh chain with --checkpoint" >&2
+    exit 1; }
+fi
+if [[ "$MODE" == "checkpoint" ]]; then
+  # F10: slice 1 is EXPLICIT — the fixed section is `laws` ONLY (never all
+  # five). SLICE/SECTION_VERBS/STAGE_NAME are set together here and asserted
+  # again (fixed combinations) before ANY verb runs.
+  SLICE=1; SECTION_VERBS="laws"; STAGE_NAME="laws"
+fi
+
+write_progress() { # $1=stage $2=state [$3=rc]
+  local tmp="$EVID/progress.json.tmp"
+  {
+    printf '{\n  "run_id": "%s",\n  "start_utc": "%s",\n  "stage": "%s",\n  "state": "%s"' \
+      "$(basename "$EVID")" "$START_UTC" "$1" "$2"
+    [[ $# -ge 3 ]] && printf ',\n  "rc": %s' "$3"
+    printf '\n}\n'
+  } > "$tmp"
+  mv -f "$tmp" "$EVID/progress.json"
+}
+
+check_docker_context() {
+  # LOCAL DEFAULT docker context ONLY — read-only CONFIG-level probes (no
+  # daemon, no PG lifecycle). ALLOWED this round: `docker context show` and
+  # `docker context inspect --format '{{.Endpoints.docker.Host}}' default`.
+  # The endpoint field is .Endpoints.docker.Host (NOT .Host.URL — F4 fix).
+  # Prints PIN-MATCH BOOLEANS ONLY — endpoint names/values are never echoed.
+  local ctx url
+  ctx="$(docker context show 2>/dev/null)" || {
+    echo "release: docker context unreadable (read-only probe failed)" >&2; return 1; }
+  [[ "$ctx" == "default" ]] || {
+    echo "release: docker context is NOT 'default' — refusing remote/other contexts ok=false" >&2
+    return 1; }
+  url="$(docker context inspect --format '{{.Endpoints.docker.Host}}' default 2>/dev/null)" || {
+    echo "release: docker context inspect unreadable (read-only probe failed)" >&2; return 1; }
+  [[ "$url" == "unix:///var/run/docker.sock" ]] || {
+    echo "release: docker context endpoint is NOT the local unix socket ok=false" >&2
+    return 1; }
+  echo "release: docker-context pin match ok=true (default + local unix socket)"
+  return 0
+}
+
+# --- preflight ----------------------------------------------------------------------
+[[ -x "$ROOT/verify" ]]                || die "./verify absent or not executable"
+[[ -x "$LIFECYCLE" ]]                  || die "pg-lifecycle.sh absent or not executable"
+[[ -x "$ROOT/tools/migration/run" ]]   || die "tools/migration/run absent or not executable (worker H gate)"
+[[ -x "$ROOT/tools/release/validate.py" ]] || die "tools/release/validate.py absent or not executable"
+[[ -f "$ROOT/tools/release/preserve.sh" ]] || die "tools/release/preserve.sh absent"
+command -v timeout >/dev/null 2>&1     || die "GNU timeout required by the children — failing closed"
+command -v python3 >/dev/null 2>&1     || die "python3 required by the validators — failing closed"
+check_pin         || die "pin preflight failed"
+check_no_tracking || die "tracking preflight failed"
+# Order is load-bearing: the LOCAL DEFAULT context (config-level, no daemon)
+# is confirmed BEFORE any daemon access (image inspect) and BEFORE any PG
+# lifecycle access (pg-lifecycle.sh status). F4 fix — the old order ran the
+# image inspect inside check_toolchain BEFORE the context check.
+check_docker_context || die "docker-context preflight failed"
+check_pg_idle     || die "pg-idle preflight failed"
+probe_lock_free   || die "build lock is BUSY before start — refusing (read-only probe; not held)"
+check_toolchain   || die "toolchain pin preflight failed"
+check_docker_image || die "docker-image pin preflight failed"
+GUARD_PRE="ok"
+write_progress preflight done
+
+# --- ONE-SHOT prior-evidence preservation (BEFORE laws; m4-V4 pattern; CLEAN-CHECKOUT SAFE)
+# EVERY prior generated artifact is OPTIONAL (clean checkout / previous failures /
+# partial runs): a MISSING path is recorded as absent and skipped. A path that is
+# PRESENT must be a plain (non-symlink) entry and is preserved privately:
+#   * the two trees are hash-verified IDENTICAL across a same-FS NO-OVERWRITE move
+#     (`mv -T -n`; a symlink ANYWHERE inside a root is refused before any move);
+#   * the two generated files are MOVED (never copied — no log copies anywhere);
+#   * prior direct-module test XML is COPIED flat as <module>__<name> with hashes
+#     (originals stay in place; NOTHING is deleted; symlinks refused);
+#   * the empty parents are recreated (0700) ONLY for paths that were moved.
+# Any uncertainty STOPS the run (fail closed; no retry).
+PRESERVE_OK=0
+if [[ "$MODE" == "continue" ]]; then
+  # F9: preservation is a CHAIN-LEVEL one-shot (slice 1). Continuations NEVER
+  # re-preserve: in-chain evidence (incl. prior/preservation.txt) is immutable;
+  # re-preserving would MOVE in-chain artifacts.
+  write_progress preserve skipped
+  # The gate below treats preservation as satisfied: the CHAIN-level one-shot
+  # already ran at slice 1; in-chain evidence is immutable (nothing to move).
+  PRESERVE_OK=1
+  echo "release: preservation skipped — chain-level one-shot already done at slice 1 (in-chain evidence immutable)"
+else
+# Preservation logic lives in tools/release/preserve.sh — a source-only
+# library (functions, no side effects) shared with the offline preservation
+# tests under target/verification/m5-F3-*/. The runner calls it inside the
+# SHORT exclusive read-only-fd lock below; the lock is NEVER held over a
+# verify child. Every error propagates explicitly (the `|| rc=1` call site
+# disables errexit inside the function — the library carries its own guards).
+source "$ROOT/tools/release/preserve.sh" || die "tools/release/preserve.sh missing/unreadable"
+write_progress preserve running
+# SHORT exclusive lock (READ-ONLY fd 7 on the pin file — never write-mode; NEVER
+# held over a child): re-check pin/tracking/idle INSIDE, preserve, release, confirm free.
+exec 7<"$PIN_FILE"
+if ! flock -w 60 7; then
+  exec 7>&-
+  die "build lock BUSY for the preservation window (60 s) — refusing; nothing preserved"
+fi
+PRESERVE_RC=0
+check_pin         || PRESERVE_RC=1
+check_no_tracking || PRESERVE_RC=1
+check_pg_idle     || PRESERVE_RC=1
+if (( PRESERVE_RC == 0 )); then
+  preserve_prior "$ROOT" "$VERIF" "$EVID" || PRESERVE_RC=1
+fi
+exec 7>&-
+if (( PRESERVE_RC != 0 )); then
+  fail "prior-evidence preservation FAILED — stopping before any verify verb (no retry; state left alone)"
+elif probe_lock_free; then
+  PRESERVE_OK=1
+  echo "release: prior evidence preserved (present paths moved hash-verified; absent paths recorded; XML copies; nothing deleted)"
+else
+  fail "build lock NOT free after the preservation window — failing closed"
+fi
+write_progress preserve "$([[ $PRESERVE_OK == 1 ]] && echo done || echo failed)"
+fi
+
+# --- validator offline self-test (BEFORE any verb; synthetic only; NO build/docker/network)
+SELFTEST_RC="not-run"
+AGENT_CANVAS_RC="not-run"
+if (( RELEASE_FAILED == 0 )) && (( PRESERVE_OK == 1 )); then
+  write_progress selftest running
+  set +e
+  python3 -B "$ROOT/tools/release/validate.py" --selftest --scratch "$SELFTEST_SCRATCH" \
+    >"$EVID/validate-selftest$SELFTEST_SUFFIX.json" 2>"$EVID/log/validate-selftest$SELFTEST_SUFFIX.log"
+  SELFTEST_RC=$?
+  set -e
+  if (( SELFTEST_RC != 0 )); then
+    fail "validator offline self-test FAILED (rc=$SELFTEST_RC) — aborting the release run (no retry)"
+  else
+    write_progress selftest done 0
+    echo "release: validator offline self-test green"
+  fi
+fi
+
+# --- source manifests (ALL production trees incl. abacus/image/dockerignore, pins,
+#     new scripts, Python legacy, templates; ledger/generated/private/state excluded)
+snapshot() {
+  local out="$1" f r; local -a roots=()
+  for r in core wire browser memory postgres server laws verification e2e \
+           characterization darkforest tests deploy abacus tools integrations \
+           project docs; do
+    [[ -d "$r" ]] && roots+=("$r")
+  done
+  {
+    for f in build.sbt verify dev package.json package-lock.json .dockerignore; do
+      [[ -f "$f" && ! -L "$f" ]] && sha256sum "$f"
+    done
+    find "${roots[@]}" -type f \
+      \( -name '*.scala' -o -name '*.sbt' -o -name '*.sh' -o -name '*.md' \
+         -o -name '*.py'  -o -name '*.mjs' -o -name '*.cjs' -o -name '*.js' \
+         -o -name '*.ts'  -o -name '*.json' -o -name '*.properties' \
+         -o -name '*.html' -o -name '*.css' -o -name '*.conf' \
+         -o -name '*.yml' -o -name '*.yaml' -o -name '*.sql' \
+         -o -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name 'dockerignore' \
+         -o -name 'Makefile' -o -name 'LICENSE' -o -name 'NOTICE' -o -name 'run' \) \
+      -not -path '*/target/*'      -not -path '*/node_modules/*' \
+      -not -path '*/.git/*'        -not -path '*/dist/*' \
+      -not -path '*/cache/*'       -not -path '*/generated/*' \
+      -not -path 'tools/engine/stainless-dist/*' \
+      -not -path 'characterization/fixtures/*' -not -path '*/fixtures/*' \
+      -not -path 'docs/milestones/*' \
+      -not -path '*/state/*' -not -path 'state/*' \
+      -not -path '*/__pycache__/*' \
+      -not -path '*/private/*' -not -path '*/credentials/*' \
+      -not -name '*.log' -not -name '*.env' \
+      -not -name '*secret*' -not -name '*credential*' \
+      -print0 | sort -z | xargs -0 -r sha256sum
+  } > "$out"
+}
+# F9: manifest-pre.sha256 is the CHAIN source snapshot — written ONCE (default /
+# slice 1) and NEVER overwritten by a continuation (immutability).
+[[ "$MODE" == "continue" ]] || snapshot "$EVID/manifest-pre.sha256"
+
+if [[ "$MODE" == "continue" ]]; then
+  # F10: FULL source-manifest check BEFORE the continuation tests (post-claim;
+  # current drift is checked AGAIN in the postlude, after the tests).
+  EVSNAP="$EVID/manifest-entry-$SLICE.sha256"
+  [[ ! -e "$EVSNAP" && ! -L "$EVSNAP" ]] || { echo "release: entry manifest pre-exists — refusing" >&2; exit 1; }
+  snapshot "$EVSNAP"
+  if ! cmp -s "$EVID/manifest-pre.sha256" "$EVSNAP"; then
+    echo "release: SOURCE DRIFT between slices (entry manifest) — failing closed" >&2
+    { diff "$EVID/manifest-pre.sha256" "$EVSNAP" | head -20 >&2; } || true
+    exit 1
+  fi
+  # F10: verify the PREVIOUS validators on ENTRY (not only final) — per-slice
+  # names; a sealed validate JSON is NEVER overwritten.
+  ENTRY_VERBS=""
+  case "$SLICE" in
+    2) ENTRY_VERBS="laws" ;;
+    3) ENTRY_VERBS="laws e2e reload" ;;
+  esac
+  for verb in $ENTRY_VERBS; do
+    EVF="$EVID/validate-entry-$SLICE-$verb.json"
+    [[ ! -e "$EVF" && ! -L "$EVF" ]] || { echo "release: entry-recheck file pre-exists — refusing" >&2; exit 1; }
+    set +e
+    python3 -B "$ROOT/tools/release/validate.py" \
+      --verb "$verb" --root "$ROOT" --verif "$VERIF" --evid "$EVID" \
+      --marker "$EVID/marker-$verb" --before "$EVID/before-$verb.txt" \
+      >"$EVF" 2>"$EVID/log/validate-entry-$SLICE-$verb.log"
+    vrc=$?
+    set -e
+    [[ "$vrc" == 0 ]] || { echo "release: entry re-validation of $verb FAILED (rc=$vrc) — failing closed" >&2; exit 1; }
+  done
+fi
+
+# --- ADDITIONAL MANDATORY preflight: integrations/agent-canvas isolated
+# stdlib suite (89 tests; SYNTHETIC ONLY — env -i, /usr/bin/python3 -B,
+# bounded 120 s child; NO network/services/inherited env/private access).
+# Success here means REPOSITORY SYNTHETIC SUITES ONLY — it is NOT deployment
+# evidence and NOT M5 acceptance; real Agent Canvas ownership enforcement
+# remains REQUIRED / BLOCKED (docs/milestones/m5-demo-creator.md §2b).
+# Fail closed if altered/absent/selftest unsuccessful; NO retry. The five
+# verbs run EXACTLY ONCE each only if this preflight is green. Placed AFTER
+# the pre-manifest so any unexpected write by the preflight is caught by the
+# post-manifest drift check.
+if (( RELEASE_FAILED == 0 )) && (( PRESERVE_OK == 1 )); then
+  if [[ "$PREFLIGHT_EVID" != "$EVID" ]]; then
+    mkdir "$PREFLIGHT_EVID" || { echo "release: preflight dir creation failed — refusing" >&2; exit 1; }
+    mkdir "$PREFLIGHT_EVID/log" || { echo "release: preflight log dir creation failed — refusing" >&2; exit 1; }
+  fi
+  write_progress agent-canvas-preflight running
+  set +e
+  bash "$ROOT/tools/release/agent-canvas-preflight.sh" --root "$ROOT" --evid "$PREFLIGHT_EVID" \
+    >"$EVID/log/agent-canvas-preflight$PREFLIGHT_LOG_SUFFIX.log" 2>&1
+  AGENT_CANVAS_RC=$?
+  set -e
+  if [[ "$AGENT_CANVAS_RC" != "0" ]]; then
+    fail "agent-canvas preflight FAILED (rc=$AGENT_CANVAS_RC) — aborting BEFORE all five verbs (no retry; state left alone)"
+    write_progress agent-canvas-preflight failed "$AGENT_CANVAS_RC"
+  else
+    write_progress agent-canvas-preflight done 0
+    echo "release: agent-canvas preflight green (89/89 isolated synthetic suites; repository synthetic evidence only — NOT deployment/M5 acceptance; real Canvas ownership enforcement remains BLOCKED)"
+  fi
+fi
+
+# --- the five verbs: fixed serial order, first failure aborts, NO retry ------------
+declare -a VERB_RC=() VERB_VALIDATE=() VERB_RUNDIR=()
+# Pre/after candidate snapshots (names only) so the validator AND the summary can
+# require/record EXACTLY ONE fresh run-owned evidence directory per verb.
+candidates() { # $1=verb $2=out
+  case "$1" in
+    e2e)       { ls -1 "$VERIF"        2>/dev/null | grep '^e2e-'          || true; } > "$2" ;;
+    reload)    { ls -1 "$VERIF/reload" 2>/dev/null                          || true; } > "$2" ;;
+    scale)     { ls -1 "$VERIF"        2>/dev/null | grep '^scale-'         || true; } > "$2" ;;
+    migration) { ls -1 "$VERIF"        2>/dev/null | grep '^m5-migration-' || true; } > "$2" ;;
+    *)         : > "$2" ;;
+  esac
+}
+run_verb() {
+  local verb="$1"
+  local marker="$EVID/marker-$verb" vlog="$EVID/log/$verb.log"
+  local before="$EVID/before-$verb.txt" after="$EVID/after-$verb.txt"
+  local rc vrc run_dir
+  [[ $RELEASE_FAILED == 0 ]] || { VERB_RC+=("$verb:skipped-after-failure"); VERB_VALIDATE+=("$verb:not-run"); VERB_RUNDIR+=("$verb:none"); return 0; }
+  touch "$marker"
+  candidates "$verb" "$before"
+  write_progress "$verb" running
+  echo "release: running ./verify $verb (log private: $vlog)"
+  set +e
+  "$ROOT/verify" "$verb" >"$vlog" 2>&1
+  rc=$?
+  set -e
+  VERB_RC+=("$verb:$rc")
+  candidates "$verb" "$after"
+  # Unique fresh run dir (sanitized name; recorded for the summary; the validator
+  # independently enforces EXACTLY one).
+  run_dir="$(comm -13 <(sort "$before") <(sort "$after") | paste -sd, -)"
+  [[ -n "$run_dir" ]] || run_dir="none"
+  VERB_RUNDIR+=("$verb:$run_dir")
+  if (( rc != 0 )); then
+    fail "./verify $verb FAILED (rc=$rc) — aborting the release run (no retry; missing/partial child results fail closed)"
+    VERB_VALIDATE+=("$verb:child-failed")
+    write_progress "$verb" failed "$rc"
+    return 0
+  fi
+  set +e
+  python3 -B "$ROOT/tools/release/validate.py" \
+    --verb "$verb" --root "$ROOT" --verif "$VERIF" --evid "$EVID" --marker "$marker" --before "$before" \
+    >"$EVID/validate-$verb.json" 2>"$EVID/log/validate-$verb.log"
+  vrc=$?
+  set -e
+  VERB_VALIDATE+=("$verb:$vrc")
+  if (( vrc != 0 )); then
+    fail "independent validation of $verb evidence FAILED (rc=$vrc) — aborting (no retry)"
+    write_progress "$verb" validate-failed "$vrc"
+  else
+    write_progress "$verb" done 0
+    echo "release: ./verify $verb rc=0 AND independent validation green"
+  fi
+}
+
+# F9: the SECTION verb list is FIXED per slice (default = all five in the exact
+# original order; checkpoint = laws; continue-2 = e2e reload; continue-3 = scale
+# migration). NO argument can select/skip/reorder. SECTION_VERBS is a runner
+# constant (never operator input); word-splitting is intended.
+# F10: the FIXED mode→slice→section combinations are asserted before ANY verb
+# runs (defence in depth: a drifted SECTION_VERBS can never execute).
+case "$MODE" in
+  default)
+    [[ "$SECTION_VERBS" == "laws e2e reload scale migration" ]] \
+      || die "internal: default section drift" ;;
+  checkpoint)
+    [[ "$SLICE" == 1 && "$SECTION_VERBS" == "laws" ]] \
+      || die "internal: checkpoint section drift" ;;
+  continue)
+    case "$SLICE" in
+      2) [[ "$SECTION_VERBS" == "e2e reload" ]] || die "internal: continue-2 section drift" ;;
+      3) [[ "$SECTION_VERBS" == "scale migration" ]] || die "internal: continue-3 section drift" ;;
+      *) die "internal: continue slice drift" ;;
+    esac ;;
+  *) die "internal: mode drift" ;;
+esac
+for verb in $SECTION_VERBS; do
+  run_verb "$verb"
+done
+
+# --- postlude: ALWAYS runs; rc preserved; failures only ADD -------------------------
+AUX_FAILED=0; POSTLUDE_OK=1
+snapshot "$EVID/$POST_MANIFEST_NAME"
+if ! cmp -s "$EVID/manifest-pre.sha256" "$EVID/$POST_MANIFEST_NAME"; then
+  echo "release: SOURCE DRIFT during the release run (bounded diff):" >&2
+  { diff "$EVID/manifest-pre.sha256" "$EVID/$POST_MANIFEST_NAME" | head -20 >&2; } || true
+  AUX_FAILED=1
+fi
+check_pin         || { echo "release: POST pin check FAILED" >&2; POSTLUDE_OK=0; }
+check_no_tracking || { echo "release: POST tracking check FAILED" >&2; POSTLUDE_OK=0; }
+check_pg_idle     || { echo "release: POST pg-status check FAILED" >&2; POSTLUDE_OK=0; }
+probe_lock_free   || { echo "release: build lock NOT free after run — failing closed" >&2; POSTLUDE_OK=0; }
+GUARD_POST="$([[ $POSTLUDE_OK == 1 && $AUX_FAILED == 0 ]] && echo ok || echo failed)"
+END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# --- F9 slice accounting -----------------------------------------------------------
+# The final_rc computation is UNCHANGED and shared by every mode.
+final_rc=0
+if (( RELEASE_FAILED == 1 || AUX_FAILED == 1 || POSTLUDE_OK == 0 )) || [[ "$AGENT_CANVAS_RC" != "0" ]]; then final_rc=1; fi
+
+# F10: run_dir lookup + key-artifact digest pinning (closed keys; runner-side
+# paths only — no absolute paths inside sealed records; cross-slice content
+# stability is enforced by the entry/final validator re-runs).
+verb_rundir() { # $1=verb -> echoes the recorded run_dir; rc 1 if missing
+  local i
+  for i in "${!VERB_RUNDIR[@]}"; do
+    case "${VERB_RUNDIR[$i]}" in "$1":*) echo "${VERB_RUNDIR[$i]#*:}"; return 0 ;; esac
+  done
+  return 1
+}
+verb_rc() { # F11: $1=verb -> echoes the recorded child rc; rc 1 if missing
+  local i
+  for i in "${!VERB_RC[@]}"; do
+    case "${VERB_RC[$i]}" in "$1":*) echo "${VERB_RC[$i]#*:}"; return 0 ;; esac
+  done
+  return 1
+}
+add_extra_file() { # $1=closed key  $2=path (regular non-symlink required)
+  [[ "$1" =~ ^[a-z0-9_]{1,64}$ ]] || { echo "release: extra key drift — failing closed" >&2; exit 1; }
+  [[ -f "$2" && ! -L "$2" ]] || { echo "release: extra artifact missing-or-irregular — failing closed" >&2; exit 1; }
+  XARGS_EXTRA+=(--extra "$1=$2")
+}
+slice_extras() { # builds XARGS_EXTRA for THIS slice's fixed section
+  XARGS_EXTRA=()
+  local verb rd c cdir n=0
+  for verb in $SECTION_VERBS; do
+    case "$verb" in
+      laws)
+        add_extra_file "laws_stainless" "$VERIF/stainless-report.txt" ;;
+      e2e)
+        rd="$(verb_rundir e2e)" || { echo "release: e2e run_dir missing — failing closed" >&2; exit 1; }
+        [[ "$rd" != "none" ]] || { echo "release: e2e run_dir none — failing closed" >&2; exit 1; }
+        add_extra_file "e2e_meta" "$VERIF/$rd/meta.json"
+        add_extra_file "e2e_cov" "$VERIF/$rd/coverage.json"
+        for cdir in "$VERIF/$rd"/cases/*/; do
+          [[ -d "$cdir" && ! -L "${cdir%/}" ]] || { echo "release: e2e case dir irregular — failing closed" >&2; exit 1; }
+          c="$(basename "${cdir%/}")"
+          add_extra_file "e2e_junit_${c//-/_}" "$VERIF/$rd/cases/$c/junit.xml"
+          add_extra_file "e2e_obs_${c//-/_}" "$VERIF/$rd/cases/$c/observations.json"
+          n=$((n + 1))
+        done
+        [[ "$n" == 13 ]] || { echo "release: e2e case count $n != 13 — failing closed" >&2; exit 1; } ;;
+      reload)
+        rd="$(verb_rundir reload)" || { echo "release: reload run_dir missing — failing closed" >&2; exit 1; }
+        [[ "$rd" != "none" ]] || { echo "release: reload run_dir none — failing closed" >&2; exit 1; }
+        add_extra_file "reload_summary" "$VERIF/reload/$rd/summary.json" ;;
+      scale)
+        # F11: extras ONLY for verbs that actually ran (rc == 0) — a failed
+        # scale contributes NO extras (failure-tolerant final record).
+        [[ "$(verb_rc scale)" == 0 ]] || continue
+        rd="$(verb_rundir scale)" || { echo "release: scale run_dir missing — failing closed" >&2; exit 1; }
+        [[ "$rd" != "none" ]] || { echo "release: scale run_dir none — failing closed" >&2; exit 1; }
+        add_extra_file "scale_junit" "$VERIF/$rd/junit.xml" ;;
+      migration)
+        # F11: extras ONLY for verbs that actually ran (rc == 0).
+        [[ "$(verb_rc migration)" == 0 ]] || continue
+        rd="$(verb_rundir migration)" || { echo "release: migration run_dir missing — failing closed" >&2; exit 1; }
+        [[ "$rd" != "none" ]] || { echo "release: migration run_dir none — failing closed" >&2; exit 1; }
+        add_extra_file "migration_summary" "$VERIF/$rd/summary.json"
+        add_extra_file "migration_phases_rc" "$VERIF/$rd/phases.rc"
+        add_extra_file "migration_manifest_pre" "$VERIF/$rd/manifest-pre.sha256"
+        add_extra_file "migration_manifest_post" "$VERIF/$rd/manifest-post.sha256" ;;
+      *) echo "release: section drift (unexpected verb) — failing closed" >&2; exit 1 ;;
+    esac
+  done
+}
+
+if [[ "$MODE" == "checkpoint" || ( "$MODE" == "continue" && "$SLICE" == 2 ) ]]; then
+  # --- F9 slice-end: seal the checkpoint, or die closed (NO partial green) -------
+  if (( final_rc != 0 )); then
+    echo "release: slice-$SLICE FAILED — no checkpoint sealed; chain dead; start a fresh chain with --checkpoint" >&2
+    exit 1
+  fi
+  # F10: reverify the operator seal + nested digests at slice END (before
+  # issuing the next seal) — prior evidence must be untouched during the slice.
+  if [[ "$MODE" == "continue" ]]; then
+    [[ "$(python3 -B "$CKPT_PY" seal "$PREV_CKPT")" == "$ARG_SEAL" ]] || {
+      echo "release: slice-$SLICE end: prior seal changed during the slice — failing closed" >&2; exit 1; }
+    python3 -B "$CKPT_PY" verify-digests "$EVID" "$PREV_CKPT" >/dev/null || {
+      echo "release: slice-$SLICE end: prior digests changed during the slice — failing closed" >&2; exit 1; }
+  fi
+  # Markers of THIS slice must be present regular non-symlink files (closed).
+  for verb in $SECTION_VERBS; do
+    [[ -f "$EVID/marker-$verb" && ! -L "$EVID/marker-$verb" ]] \
+      || { echo "release: slice-$SLICE marker-$verb missing/symlinked — failing closed" >&2; exit 1; }
+  done
+  slice_extras
+  # Narrow record arguments (runner constants + evidence FILE paths; the
+  # checkpoint.py helper hashes files and builds the JSON — no bash JSON).
+  if (( SLICE == 1 )); then NEXT_STAGE="e2e+reload"; else NEXT_STAGE="scale+migration+final"; fi
+  VARGS=(); HARGS=(--hash "manifest_pre_sha256=$EVID/manifest-pre.sha256" --hash "manifest_post_sha256=$EVID/$POST_MANIFEST_NAME")
+  MARGS=(); for verb in $SECTION_VERBS; do
+    vr=""; vv=""; vd=""
+    for i in "${!VERB_RC[@]}"; do
+      case "${VERB_RC[$i]}" in "$verb":*) vr="${VERB_RC[$i]}"; vv="${VERB_VALIDATE[$i]}"; vd="${VERB_RUNDIR[$i]}" ;; esac
+    done
+    [[ -n "$vr" ]] || { echo "release: slice-$SLICE internal record missing for $verb — failing closed" >&2; exit 1; }
+    VARGS+=(--verb "$verb=${vr##*:}=${vv##*:}=${vd#*:}")
+    HARGS+=(--hash "validate_${verb}_json_sha256=$EVID/validate-$verb.json" \
+            --hash "before_${verb}_sha256=$EVID/before-$verb.txt" \
+            --hash "after_${verb}_sha256=$EVID/after-$verb.txt")
+    MARGS+=(--marker "$verb=$EVID/marker-$verb")
+  done
+  XARGS=(); if (( SLICE == 1 )); then XARGS=(--xml-table "$ROOT"); fi
+  if (( SLICE == 1 )); then PARGS=(--prior-ckpt null); else PARGS=(--prior-ckpt "$EVID/checkpoint-1.json"); fi
+  PRES="ok"; if (( SLICE != 1 )); then PRES="skipped-chain-one-shot"; fi
+  CK="$EVID/checkpoint-$SLICE.json"
+  [[ ! -e "$CK" && ! -L "$CK" ]] || { echo "release: checkpoint file pre-exists — refusing" >&2; exit 1; }
+  python3 -B "$CKPT_PY" write-record --out "$CK" \
+    --run-id "$(basename "$EVID")" --slice "$SLICE" --stage "$STAGE_NAME" \
+    --start "$START_UTC" --end "$END_UTC" --next-stage "$NEXT_STAGE" \
+    "${VARGS[@]}" "${HARGS[@]}" "${MARGS[@]}" "${XARGS[@]}" \
+    --selftest-json "$EVID/validate-selftest$SELFTEST_SUFFIX.json" --selftest-rc "$SELFTEST_RC" \
+    --preflight-json "$PREFLIGHT_EVID/log/agent-canvas-child.json" --agent-canvas-rc "$AGENT_CANVAS_RC" \
+    --preserve "$PRES" "${PARGS[@]}" "${XARGS_EXTRA[@]}" \
+    --guard-pre "$GUARD_PRE" --guard-post "$GUARD_POST" \
+    --aux-failed "$AUX_FAILED" --postlude-ok "$POSTLUDE_OK" \
+    || { echo "release: slice-$SLICE checkpoint write FAILED — failing closed" >&2; exit 1; }
+  SEAL="$(python3 -B "$CKPT_PY" seal "$CK")" || { echo "release: seal computation FAILED — failing closed" >&2; exit 1; }
+  # F10: a PENDING slice records PENDING rc75 in progress — never done/0.
+  write_progress "checkpoint-$SLICE" pending 75
+  # CLOSED narrow line — PENDING is explicitly NOT green; rc is authoritative.
+  echo "release-checkpoint: run=$(basename "$EVID") slice=$SLICE stage=$STAGE_NAME state=PENDING rc=75 NOT GREEN (chain incomplete; nothing reused; next: ./verify release --continue $(basename "$EVID") $SEAL)"
+  exit 75
+elif [[ "$MODE" == "continue" ]]; then
+  # --- F9 slice 3: post-slice prior integrity + recheck ALL FIVE validators ------
+  python3 -B "$CKPT_PY" verify-digests "$EVID" "$PREV_CKPT" >/dev/null || {
+    echo "release: slice-3: prior evidence changed DURING the slice — failing closed" >&2; exit 1; }
+  RECHECK=""; RECHECK_ALL_ZERO=1
+  for verb in laws e2e reload scale migration; do
+    [[ ! -e "$EVID/validate-recheck-$verb.json" && ! -L "$EVID/validate-recheck-$verb.json" ]] \
+      || { echo "release: recheck file pre-exists — refusing" >&2; exit 1; }
+    set +e
+    python3 -B "$ROOT/tools/release/validate.py" \
+      --verb "$verb" --root "$ROOT" --verif "$VERIF" --evid "$EVID" \
+      --marker "$EVID/marker-$verb" --before "$EVID/before-$verb.txt" \
+      >"$EVID/validate-recheck-$verb.json" 2>"$EVID/log/validate-recheck-$verb.log"
+    vrc=$?
+    set -e
+    RECHECK="$RECHECK $verb=$vrc"
+    [[ "$vrc" == 0 ]] || RECHECK_ALL_ZERO=0
+  done
+  # Cumulative verdict: every ran verb rc=0 AND all five rechecks rc=0 AND guards clean.
+  for i in "${!VERB_RC[@]}"; do [[ "${VERB_RC[$i]##*:}" == 0 ]] || final_rc=1; done
+  (( RECHECK_ALL_ZERO == 1 )) || final_rc=1
+  VARGS=(); MARGS=()
+  for verb in $SECTION_VERBS; do
+    vr=""; vv=""; vd=""
+    for i in "${!VERB_RC[@]}"; do
+      case "${VERB_RC[$i]}" in "$verb":*) vr="${VERB_RC[$i]}"; vv="${VERB_VALIDATE[$i]}"; vd="${VERB_RUNDIR[$i]}" ;; esac
+    done
+    [[ -n "$vr" ]] || { echo "release: slice-3 internal record missing for $verb — failing closed" >&2; exit 1; }
+    VARGS+=(--verb "$verb=${vr##*:}=${vv##*:}=${vd#*:}")
+    if [[ "${vr##*:}" == 0 ]]; then MARGS+=(--marker "$verb=$EVID/marker-$verb"); fi
+  done
+  slice_extras
+  S3="$EVID/slice-3.json"
+  [[ ! -e "$S3" && ! -L "$S3" ]] || { echo "release: slice-3 record pre-exists — refusing" >&2; exit 1; }
+  RARGS=()
+  for kv in $RECHECK; do RARGS+=(--recheck "$kv"); done
+  python3 -B "$CKPT_PY" write-record --out "$S3" \
+    --run-id "$(basename "$EVID")" --slice 3 --stage "$STAGE_NAME" \
+    --start "$START_UTC" --end "$END_UTC" --final-rc "$final_rc" \
+    "${VARGS[@]}" "${MARGS[@]}" "${RARGS[@]}" "${XARGS_EXTRA[@]}" \
+    --selftest-json "$EVID/validate-selftest$SELFTEST_SUFFIX.json" --selftest-rc "$SELFTEST_RC" \
+    --preflight-json "$PREFLIGHT_EVID/log/agent-canvas-child.json" --agent-canvas-rc "$AGENT_CANVAS_RC" \
+    --guard-pre "$GUARD_PRE" --guard-post "$GUARD_POST" \
+    --aux-failed "$AUX_FAILED" --postlude-ok "$POSTLUDE_OK" \
+    || { echo "release: slice-3 record write FAILED — failing closed" >&2; exit 1; }
+  # F10: reverify the operator seal + chain TOTAL window at slice END,
+  # before issuing the FINAL summary (the 15-min pause-gap is an ENTRY-only
+  # check — there is NO 15-min test-runtime limit).
+  [[ "$(python3 -B "$CKPT_PY" seal "$PREV_CKPT")" == "$ARG_SEAL" ]] || {
+    echo "release: slice-3 end: prior seal changed during the slice — failing closed" >&2; exit 1; }
+  python3 -B "$CKPT_PY" window-total "$CHAIN_START" >/dev/null || {
+    echo "release: slice-3: chain total window violated at FINAL — failing closed" >&2; exit 1; }
+  # Cumulative summary + meta (ALL five verb ids with rd/rc/validate + seals).
+  python3 -B "$CKPT_PY" summarize "$EVID" --slice-3 "$S3" --final-rc "$final_rc" || {
+    echo "release: slice-3 cumulative summary FAILED — failing closed" >&2; exit 1; }
+  if (( final_rc == 0 )); then write_progress final done 0; else write_progress final failed "$final_rc"; fi
+  if (( final_rc == 0 )); then
+    echo "release-checkpoint: run=$(basename "$EVID") slice=3 stage=final verbs=5/5 validators=5/5 state=GREEN rc=0 (all five gates; evidence: $EVID)"
+  else
+    echo "release-checkpoint: run=$(basename "$EVID") slice=3 stage=final state=FAILED rc=1 (chain failed closed; evidence: $EVID; NO retry — start fresh)" >&2
+  fi
+  exit "$final_rc"
+else
+# --- sanitized summary.json (ids/counts/rc/UTC/closed states ONLY) ------------------
+{
+  printf '{\n'
+  printf '  "run_id": "%s",\n' "$(basename "$EVID")"
+  printf '  "start_utc": "%s",\n  "end_utc": "%s",\n' "$START_UTC" "$END_UTC"
+  printf '  "preserve_ok": %s,\n' "$([[ $PRESERVE_OK == 1 ]] && echo true || echo false)"
+  printf '  "selftest_rc": %s,\n' "$([[ "$SELFTEST_RC" =~ ^[0-9]+$ ]] && echo "$SELFTEST_RC" || echo "null")"
+  printf '  "agent_canvas_preflight_rc": %s,\n' "$([[ "$AGENT_CANVAS_RC" =~ ^[0-9]+$ ]] && echo "$AGENT_CANVAS_RC" || echo "null")"
+  printf '  "guard_pre": "%s",\n  "guard_post": "%s",\n' "$GUARD_PRE" "$GUARD_POST"
+  printf '  "verbs": {'
+  first=1
+  for i in "${!VERB_RC[@]}"; do
+    vr="${VERB_RC[$i]}"; vv="${VERB_VALIDATE[$i]}"; vd="${VERB_RUNDIR[$i]}"
+    name="${vr%%:*}"; rc="${vr##*:}"; vst="${vv##*:}"; rd="${vd#*:}"
+    [[ $first == 1 ]] || printf ','
+    first=0
+    printf '\n    "%s": {"rc": "%s", "validate": "%s", "run_dir": "%s"}' "$name" "$rc" "$vst" "$rd"
+  done
+  printf '\n  },\n'
+  printf '  "aux_failed": %s,\n  "postlude_ok": %s,\n  "final_exit": %s\n' \
+    "$AUX_FAILED" "$POSTLUDE_OK" "$final_rc"
+  printf '}\n'
+} > "$EVID/summary.json"
+
+{
+  echo "run_id=$(basename "$EVID")"
+  echo "start=$START_UTC end=$END_UTC"
+  echo "verbs=${VERB_RC[*]}"
+  echo "validate=${VERB_VALIDATE[*]}"
+  echo "run_dirs=${VERB_RUNDIR[*]}"
+  echo "selftest_rc=$SELFTEST_RC agent_canvas_rc=$AGENT_CANVAS_RC preserve_ok=$PRESERVE_OK guard_pre=$GUARD_PRE guard_post=$GUARD_POST"
+  echo "aux_failed=$AUX_FAILED postlude_ok=$POSTLUDE_OK final_exit=$final_rc"
+  echo "evidence=$EVID"
+} > "$EVID/meta.txt"
+
+echo "release: release run complete (final=$final_rc); evidence: $EVID"
+exit "$final_rc"
+fi

@@ -11,8 +11,18 @@ import scala.io.Source
  */
 object Migrations:
 
-  /** Migration versions in apply order. */
-  val Versions: List[String] = List("V1__initial")
+  /** Migration versions in apply order. V2 = M2 reads; V3 = M2-A projection + commit_head;
+   *  V4 = M2-A security: grave trust metadata (additive; see m2-reads.md A1.4); V5 = M2-A security:
+   *  conversation-hidden aggregate maintenance trigger + storage-boundary id delimiter guards
+   *  (additive; see m2-reads.md A1.7); V6 = M2 routing stamp (additive; m2-reads.md A3);
+   *  V7 = M3 ConversationCreation durable receipts + outbox + pre-reservation collision guard
+   *  (additive; see tools/engine/m3-creation.md); V8 = M3 ingest storage (additive; see
+   *  tools/engine/m3-store.md); V9 = M4 management + explanation durable state (additive; see
+   *  tools/engine/m4-management.md §5.4 + tools/engine/m4-pg.md). */
+  val Versions: List[String] =
+    List("V1__initial", "V2__reads", "V3__projection_and_commit_head", "V4__grave_trust",
+      "V5__conversation_visibility_trust", "V6__routing_stamp", "V7__creation", "V8__ingest",
+      "V9__management")
 
   private def resourceStream(name: String) =
     Option(getClass.getResourceAsStream(s"/migrations/$name.sql"))

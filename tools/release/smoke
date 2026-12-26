@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# tools/release/smoke — M5 restricted live-smoke gate (worker F; LANDED under F3).
+#
+# Status: LANDED under F3 (2026-12-24). NOTHING here has been executed and
+# NOTHING here performs any network action, reads any credential, guesses any
+# hostname or can ever report a pass without an approved operational
+# authorization (deny default; NO exit-0 path exists).
+#
+# USAGE (the ONLY accepted invocation shape)
+#   ./verify smoke --target abacus        (dispatched here by ./verify smoke)
+#   tools/release/smoke --target abacus
+#
+# SAFETY CONTRACT (normative; see tools/release/smoke.md for the procedure)
+#   * EXACT target only: the sole accepted argument pair is `--target abacus`.
+#     Any other argument, any additional target, any override flag exits 2.
+#   * DEFAULT BLOCKED. This verb fail-closes (exit 1) until ALL of the
+#     following exist — and the in-repo script NEVER fabricates any of them:
+#       1. an approved operational authorization (a separate approval artifact
+#          provisioned OUTSIDE this repository by the authorized operator; no
+#          path is guessed here, and NO environment variable can enable smoke);
+#       2. a provisioned private HTTPS/WSS route + identity provider (never
+#          guessed, never stored in-repo);
+#       3. an externally provisioned read-only smoke runner (the live probes
+#          themselves run OUTSIDE this checkout under that authorization).
+#   * NO environment variable can enable or redirect smoke: a set
+#     DF_SMOKE_*/SMOKE_*/DF_TARGET/DF_RELEASE_TARGET variable is refused
+#     (names reported only; values never read into any output).
+#   * NO network action, NO credential access, NO production data, NO service
+#     mutation — this verb performs NONE, now or under authorization: the
+#     authorized live probes belong to the externally provisioned runner.
+#   * NO fake pass: there is NO code path in this script that exits 0. Exit
+#     codes: 2 = bad invocation / refused environment; 1 = BLOCKED (default)
+#     with the bounded, sanitized reason. A future authorized implementation is
+#     a SEPARATE reviewed change (coordinator + operational approval), never a
+#     flag flip here.
+#   * ./verify release NEVER invokes smoke; the release runner refuses any
+#     argument that could reach it.
+set -euo pipefail
+
+die() { echo "smoke: $*" >&2; exit 2; }
+
+# --- strict invocation: EXACTLY `--target abacus`, nothing else ------------------
+(( $# == 2 )) || die "usage: ./verify smoke --target abacus (the ONLY accepted shape)"
+[[ "$1" == "--target" ]] || die "expected --target (the exact target only; no other flags)"
+[[ "$2" == "abacus" ]] || die "target '$2' is not the approved exact target 'abacus'"
+
+# --- refuse any spoofable enable/redirect environment (names only) ---------------
+REFUSED=()
+for v in DF_SMOKE_TARGET DF_SMOKE_APPROVAL DF_SMOKE_RUNNER DF_SMOKE_ENABLE \
+         SMOKE_TARGET SMOKE_APPROVAL SMOKE_ENABLE SMOKE_RUNNER DF_TARGET \
+         DF_RELEASE_TARGET; do
+  [[ -z "${!v+x}" ]] || REFUSED+=("$v")
+done
+(( ${#REFUSED[@]} == 0 )) \
+  || die "refusing smoke-enable environment: ${REFUSED[*]} (names only; values never read)"
+
+# --- DEFAULT: BLOCKED. No path below ever reaches exit 0. ------------------------
+cat >&2 <<'BLOCKED'
+smoke: BLOCKED — the restricted live smoke is NOT authorized in this checkout.
+smoke: required before any future run (all three; none may be guessed):
+smoke:   1. an approved operational authorization artifact, provisioned
+smoke:      OUTSIDE this repository by the authorized operator;
+smoke:   2. a provisioned private HTTPS/WSS route + identity provider;
+smoke:   3. an externally provisioned READ-ONLY smoke runner (the live probes
+smoke:      run outside this checkout; this verb performs NO network action).
+smoke: see tools/release/smoke.md for the restricted procedure, the required
+smoke: authenticated read-only checks and the abort-evidence contract.
+smoke: NO fake pass exists: this script has no exit-0 path; an authorized
+smoke: implementation is a separate reviewed change.
+BLOCKED
+exit 1

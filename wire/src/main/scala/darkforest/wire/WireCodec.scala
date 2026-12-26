@@ -14,66 +14,70 @@ import scala.util.Try
  *  - only the ujson API is used (compatible with the pinned upickle 3.3.1).
  *
  * All text is extracted from ujson.Str before validation: ujson.Str is not a String.
+ *
+ * M2 note: the structural helpers below are `private[wire]` (M2 phase) so
+ * [[M2Codec]] reuses the exact same strictness rules for the additive `m2.*`
+ * family. No M1 decode/encode behaviour changed.
  */
 object WireCodec:
 
   // ------------------------------------------------------------------ helpers
 
-  private def asText(value: ujson.Value): Option[String] = value match
+  private[wire] def asText(value: ujson.Value): Option[String] = value match
     case s: ujson.Str => Some(s.value)
     case _ => None
 
-  private def bounded(fields: Map[String, ujson.Value], key: String, max: Int): Either[WireError, String] =
+  private[wire] def bounded(fields: Map[String, ujson.Value], key: String, max: Int): Either[WireError, String] =
     fields.get(key) match
       case Some(v) => asText(v).flatMap(Validate.bounded(_, max))
         .toRight(WireError.BadString(key, max))
       case None => Left(WireError.MissingKey(key))
 
-  private def optBounded(fields: Map[String, ujson.Value], key: String, max: Int): Either[WireError, Option[String]] =
+  private[wire] def optBounded(fields: Map[String, ujson.Value], key: String, max: Int): Either[WireError, Option[String]] =
     fields.get(key) match
       case None => Right(None)
       case Some(ujson.Null) => Right(None)
       case Some(v) => asText(v).flatMap(Validate.bounded(_, max))
         .toRight(WireError.BadString(key, max)).map(Some(_))
 
-  private def nodeIdField(fields: Map[String, ujson.Value], key: String): Either[WireError, String] =
+  private[wire] def nodeIdField(fields: Map[String, ujson.Value], key: String): Either[WireError, String] =
     fields.get(key) match
       case Some(v) => asText(v).flatMap(Validate.nodeId(_))
         .toRight(WireError.BadId(key))
       case None => Left(WireError.MissingKey(key))
 
-  private def optNodeId(fields: Map[String, ujson.Value], key: String): Either[WireError, Option[String]] =
+  private[wire] def optNodeId(fields: Map[String, ujson.Value], key: String): Either[WireError, Option[String]] =
     fields.get(key) match
       case None => Right(None)
       case Some(ujson.Null) => Right(None)
       case Some(v) => asText(v).flatMap(Validate.nodeId(_))
         .toRight(WireError.BadId(key)).map(Some(_))
 
-  private def str(fields: Map[String, ujson.Value], key: String): Either[WireError, String] =
+  private[wire] def str(fields: Map[String, ujson.Value], key: String): Either[WireError, String] =
     fields.get(key) match
       case Some(v) => asText(v).toRight(WireError.BadString(key, -1))
       case None => Left(WireError.MissingKey(key))
 
-  private def counter(fields: Map[String, ujson.Value], key: String): Either[WireError, Counter] =
+  private[wire] def counter(fields: Map[String, ujson.Value], key: String): Either[WireError, Counter] =
     fields.get(key) match
       case Some(v) => asText(v).flatMap(Counter.of(_)).toRight(WireError.BadCounter(key))
       case None => Left(WireError.MissingKey(key))
 
-  private def intField(fields: Map[String, ujson.Value], key: String): Either[WireError, Int] =
+  private[wire] def intField(fields: Map[String, ujson.Value], key: String): Either[WireError, Int] =
     fields.get(key) match
       case Some(n: ujson.Num) if n.value == n.value.floor && n.value.isValidInt && n.value.toInt >= 0 =>
         Right(n.value.toInt)
       case Some(_) => Left(WireError.BadNumber(key))
       case None => Left(WireError.MissingKey(key))
 
-  private def exact(fields: Map[String, ujson.Value], allowed: Set[String]): Either[WireError, Unit] =
+  private[wire] def exact(fields: Map[String, ujson.Value], allowed: Set[String]): Either[WireError, Unit] =
     val missing = allowed -- fields.keySet
     val unexpected = fields.keySet -- allowed
     if missing.nonEmpty then Left(WireError.MissingKey(missing.toSeq.sorted.mkString(",")))
     else if unexpected.nonEmpty then Left(WireError.UnexpectedKey(unexpected.toSeq.sorted.mkString(",")))
     else Right(())
 
-  private def fieldsOf(value: ujson.Value, label: String): Either[WireError, Map[String, ujson.Value]] =
+  private[wire] def fieldsOf(value: ujson.Value, label: String): Either[WireError, Map[String, ujson.Value]] =
     value match
       case obj: ujson.Obj =>
         val pairs = obj.value.toSeq
@@ -81,7 +85,7 @@ object WireCodec:
         else Right(pairs.toMap)
       case _ => Left(WireError.NotObject)
 
-  private def parseObject(text: String): Either[WireError, ujson.Value] =
+  private[wire] def parseObject(text: String): Either[WireError, ujson.Value] =
     // ujson's parser silently keeps the last value for repeated object keys; the
     // wire contract rejects duplicates. Scan the raw text before parsing.
     findDuplicateKey(text) match
@@ -93,7 +97,7 @@ object WireCodec:
    * scope. A string is a key only in key position: right after `{` or after `,`
    * within an object context (never inside arrays). Returns the duplicated key.
    */
-  private def findDuplicateKey(text: String): Option[String] =
+  private[wire] def findDuplicateKey(text: String): Option[String] =
     val stack = scala.collection.mutable.ArrayStack.empty[(Char, scala.collection.mutable.Set[String], Boolean)]
     // Each frame: object ('o') or array ('a'), the keys seen in that scope, and
     // whether the next string is expected to be a key.

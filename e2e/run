@@ -1,8 +1,43 @@
 #!/usr/bin/env bash
-# DarkForest M1 end-to-end entry. Invoked by ./verify e2e [args...].
+# DarkForest M1 end-to-end entry (owned by executor D / Playwright Canvas
+# cbe0a680-ad87-5570-b942-6e2f9d328599). Invoked by ./verify e2e [args...].
 #
-#   ./verify e2e                              default: ALL M1 cases
+#   ./verify e2e                              default: ALL cases (M1 + M2 + M3 + M4)
 #   ./verify e2e --case claim-race --seed 21627   one isolated case
+#   ./verify e2e --case m2-window --seed 21627    one M2 progressive case
+#   ./verify e2e --case plant --seed 21627        M3 creation case (M3 executor I)
+#   ./verify e2e --case ingest --seed 21627       M3 observer-compatibility case (M3 executor E)
+#   ./verify e2e --case legacy --seed 21627       M4 parity case (M4 executor L)
+#   ./verify e2e --case guarded --seed 21627      M4 guarded management case (M4 executor M)
+#   ./verify e2e --case demo --seed 21627         M5 isolated demo case (M5-M; DF_DEMO_MODE=synthetic)
+#   ./verify e2e --case m6-real --seed 21627      M6 REAL guarded case (executor F;
+#                                                 [M6-REOPEN-REAL-20261225] REAL-1: real
+#                                                 Scala+PgStore+WS+producer, fake Canvas)
+#   ./verify e2e --case m7-impeccable --seed 21627 M7 IMPAECCABLE case
+#                                                 (canonical m6-real ANALOG:
+#                                                 clean stock, EXACT m6-real
+#                                                 server config +
+#                                                 DF_M4_MANAGE=synthetic;
+#                                                 sibling-owned SEQUENTIAL
+#                                                 phases e2e/m7/{selection-
+#                                                 claims,usability,adaptive}.mjs)
+#   ./verify e2e --case m7-folds --seed 21627       M7 FOLDS case ([M7-RESTORE-
+#                                                 FOLDS] guard-compatible
+#                                                 SEPARATE canonical case: fresh
+#                                                 fixture stock; the SAME
+#                                                 isolation vars as m6-real PLUS
+#                                                 DF_DEMO_MODE=synthetic for the
+#                                                 ISOLATED ANA PICKER; NO manage
+#                                                 switch; sibling-owned
+#                                                 e2e/m7/folds.mjs)
+#   ./verify e2e --case m7-new-tree --seed 21627   M7 NEW-TREE case
+#                                                 ([M7-NEW-TREE-WEBGL-20261226]
+#                                                 additive case: an independent
+#                                                 REAL synthetic demo server
+#                                                 EXACTLY like m7-folds — the
+#                                                 real Ana picker + fresh frozen
+#                                                 fixture; sibling-owned
+#                                                 e2e/m7/new-tree.mjs)
 #
 # Lifecycle per case (docs/dark-forest-e2e.md "Harness lifecycle"):
 #   1. pinned toolchain: Java 21, Node v24.22.3, locked Playwright 1.65.2
@@ -52,7 +87,54 @@ export SBT_OPTS="-Xmx1536m -XX:ActiveProcessorCount=2 ${SBT_OPTS:-}"
 die() { echo "e2e/run: $*" >&2; exit 1; }
 
 # --- argument parsing ------------------------------------------------------------
-CASES_ALL=(claim-race claim-lifetime stale-owner access)
+# M1 cases (unchanged) + M2 progressive-forest cases (window/zoom/stream-recovery)
+# + M3 cases (plant: real creation e2e; ingest: E's frozen observer case module)
+# + M4 cases (legacy: L's frozen parity module; guarded: M's frozen guarded
+# management module — e2e/m4-legacy.md §3 / e2e/m4-guarded.md §relay)
+# + M5 case (demo: the isolated demo account picker surfaces — e2e/m5-demo.md;
+# runs ONLY with DF_DEMO_MODE=synthetic, set by the harness in-memory overlay;
+# NO fake-Canvas stub: the demo has NO Canvas integration).
+# + M6 REAL case (m6-real: executor F — [M6-REOPEN-REAL-20261225] REAL-1; real
+# run-owned Scala+PgStore+WS+producer ingest, fake external Canvas stub only;
+# e2e/harness/m6real.mjs; included in the DEFAULT all-cases regression).
+# + M7 IMPAECCABLE case (m7-impeccable: canonical m6-real ANALOG — clean stock,
+# the EXACT m6-real server config (in-memory producer token, run-owned fake
+# Canvas stub, fixture frozen clock) PLUS the DF_M4_MANAGE=synthetic switch, on
+# the SAME run-owned disposable PostgreSQL isolation; case logic lives in the
+# sibling-owned e2e/m7 modules, DYNAMIC-imported SEQUENTIALLY by main.mjs
+# (selection-claims -> usability, which ingests the M6 real fixture ->
+# adaptive, which uses the already ingested state), so a pending module never
+# gates startup of any other case).
+# + M7 FOLDS case (m7-folds: [M7-RESTORE-FOLDS] guard-compatible SEPARATE
+# canonical case — fresh fixture stock on the SAME run-owned disposable
+# PostgreSQL isolation; the SAME isolation vars as m6-real (in-memory producer
+# token, run-owned fake Canvas stub, fixture frozen clock) PLUS
+# DF_DEMO_MODE=synthetic for the ISOLATED ANA PICKER; NO manage switch
+# (DF_M4_MANAGE stays ABSENT — fail-closed disabled); case logic lives in the
+# sibling-owned e2e/m7/folds.mjs, DYNAMIC-imported so a pending module never
+# gates startup of any other case; INCLUDED in the DEFAULT all-cases
+# regression).
+# + M7 NEW-TREE case (m7-new-tree: [M7-NEW-TREE-WEBGL-20261226] ADDITIVE
+# canonical case — an INDEPENDENT REAL synthetic demo server EXACTLY like
+# m7-folds: fresh frozen fixture stock on the SAME run-owned disposable
+# PostgreSQL isolation; the SAME isolation vars as m7-folds/m6-real (in-memory
+# producer token, run-owned fake Canvas stub, fixture frozen clock) PLUS
+# DF_DEMO_MODE=synthetic for the REAL Ana PICKER; NO manage switch (DF_M4_MANAGE
+# stays ABSENT — fail-closed disabled); case logic lives in the sibling-owned
+# e2e/m7/new-tree.mjs, DYNAMIC-imported so a pending module never gates
+# startup of any other case; INCLUDED in the DEFAULT all-cases regression).
+# Canonical --case names (used by coverage.json and main.mjs dispatch): the
+# names below. Optional aliases (window/zoom/stream-recovery) resolve onto the
+# m2-* names; the runbook documents the canonical names. The new M4 slugs are
+# short (6/7 chars): the run-id evidence directory and every derived path stay
+# bounded (no overlong filenames; the pg-lifecycle container name is derived
+# independently of the case slugs).
+CASES_ALL=(claim-race claim-lifetime stale-owner access m2-window m2-zoom m2-stream-recovery plant ingest legacy guarded demo m6-real m7-impeccable m7-folds m7-new-tree)
+declare -A CASE_ALIAS=(
+  [window]=m2-window
+  [zoom]=m2-zoom
+  [stream-recovery]=m2-stream-recovery
+)
 CASE=""
 SEED="21627"
 CASE_TIMEOUT="300"
@@ -64,6 +146,10 @@ while [[ $# -gt 0 ]]; do
     *) die "unknown e2e argument: $1 (supported: --case, --seed, --case-timeout)" ;;
   esac
 done
+# Resolve optional aliases onto their canonical name.
+if [[ -n "$CASE" && -n "${CASE_ALIAS[$CASE]:-}" ]]; then
+  CASE="${CASE_ALIAS[$CASE]}"
+fi
 if [[ -n "$CASE" ]]; then
   RUN_CASES=("$CASE")
 else
@@ -71,9 +157,110 @@ else
 fi
 for c in "${RUN_CASES[@]}"; do
   ok=0; for a in "${CASES_ALL[@]}"; do [[ "$c" == "$a" ]] && ok=1; done
-  [[ $ok -eq 1 ]] || die "unknown case '$c' (known: ${CASES_ALL[*]})"
+  [[ $ok -eq 1 ]] || die "unknown case '$c' (canonical: ${CASES_ALL[*]}; aliases: ${!CASE_ALIAS[*]})"
 done
 [[ "$SEED" =~ ^[0-9]+$ ]] || die "--seed must be an integer"
+
+# --- fail-closed case/coverage attestation (BEFORE any launch) ----------------------
+# The canonical --case names must agree across THREE sources: this runbook's
+# default dispatch (CASES_ALL), e2e/coverage.json, and e2e/harness/main.mjs's
+# CASES. Every coverage id must also be recorded (literal recorder.record call)
+# in main.mjs OR in its mapped case module (CASE_MODULE below: the M3 ingest
+# and plant modules; the M4 legacy and guarded modules; the M5 demo module);
+# duplicate ids within a case list are rejected. Any divergence aborts the run
+# before a build slot or PostgreSQL is touched (no silent weakening).
+ATTESTATION="$ROOT/target/verification/.case-attestation.txt"
+mkdir -p "$ROOT/target/verification"
+set +e
+ATTEST_OUT="$(ROOT="$ROOT" CASES_ALL="${CASES_ALL[*]}" node -e '
+const fs = require("fs");
+const path = require("path");
+const root = process.env.ROOT;
+const casesAll = process.env.CASES_ALL.split(" ");
+const cov = JSON.parse(fs.readFileSync(path.join(root, "e2e/coverage.json"), "utf8"));
+const main = fs.readFileSync(path.join(root, "e2e/harness/main.mjs"), "utf8");
+const problems = [];
+// Per-case module files for cases whose observations are recorded OUTSIDE
+// main.mjs (M3: the frozen ingest module and the plant module; M4: the frozen
+// legacy and guarded modules; M5: the demo module; M6: the m6real module;
+// M7: THREE sibling-owned modules for ONE case — selection-claims, usability
+// and adaptive — the 22 m7-* ids are recorded as LITERAL recorder.record
+// calls THERE (or in main.mjs), never invented here; M7 FOLDS: the sibling-
+// owned e2e/m7/folds.mjs — the 9 m7-fold-* ids are recorded THERE as LITERAL
+// recorder.record calls, never in main.mjs; M7 NEW-TREE: the sibling-owned
+// e2e/m7/new-tree.mjs — the 7 m7-tree-* ids are recorded THERE as LITERAL
+// recorder.record calls, never in main.mjs). A mapping may be a
+// single path or an ARRAY of paths (the existing sources are joined for the
+// literal call check). An unmapped case records its ids in main.mjs. Every
+// mapped module must exist (a missing module is a hard attestation failure,
+// never a silent skip).
+const CASE_MODULE = {
+  "ingest": "e2e/harness/ingest.mjs",
+  "plant": "e2e/harness/plant.mjs",
+  "legacy": "e2e/harness/legacy.mjs",
+  "guarded": "e2e/harness/guarded.mjs",
+  "demo": "e2e/harness/demo.mjs",
+  "m6-real": "e2e/harness/m6real.mjs",
+  "m7-impeccable": [
+    "e2e/m7/selection-claims.mjs",
+    "e2e/m7/usability.mjs",
+    "e2e/m7/adaptive.mjs",
+  ],
+  "m7-folds": "e2e/m7/folds.mjs",
+  "m7-new-tree": "e2e/m7/new-tree.mjs",
+};
+const moduleSources = {};
+for (const [caseName, rels] of Object.entries(CASE_MODULE)) {
+  const relList = Array.isArray(rels) ? rels : [rels];
+  const chunks = [];
+  for (const rel of relList) {
+    const p = path.join(root, rel);
+    if (!fs.existsSync(p)) { problems.push(`case ${caseName}: module ${rel} missing`); continue; }
+    chunks.push(fs.readFileSync(p, "utf8"));
+  }
+  if (chunks.length > 0) moduleSources[caseName] = chunks.join("\n");
+}
+// (1) coverage.json keys == canonical case names (exact set).
+const covKeys = Object.keys(cov.cases).sort();
+const canon = [...casesAll].sort();
+if (JSON.stringify(covKeys) !== JSON.stringify(canon)) {
+  problems.push(`coverage cases ${JSON.stringify(covKeys)} != canonical ${JSON.stringify(canon)}`);
+}
+// (2) main.mjs CASES array == canonical case names.
+const m = main.match(/const CASES = \[([\s\S]*?)\];/);
+if (!m) problems.push("main.mjs: CASES array not found");
+else {
+  const mainCases = m[1].match(/"[a-z0-9-]+"/g).map((s) => s.slice(1, -1)).sort();
+  if (JSON.stringify(mainCases) !== JSON.stringify(canon)) {
+    problems.push(`main.mjs CASES ${JSON.stringify(mainCases)} != canonical ${JSON.stringify(canon)}`);
+  }
+}
+// (3) every coverage id is recorded (literal recorder.record call) in main.mjs
+//     or in its mapped case module; (4) NO duplicate ids within a case list
+//     (cross-case reuse is intentional, e.g. webgl2-nonblank-card).
+for (const [caseName, ids] of Object.entries(cov.cases)) {
+  const seen = new Set();
+  for (const id of ids) {
+    if (seen.has(id)) problems.push(`coverage case ${caseName}: duplicate required id ${id}`);
+    seen.add(id);
+  }
+  const sources = [main, moduleSources[caseName]].filter((s) => typeof s === "string").join("\n");
+  for (const id of ids) {
+    if (!sources.includes(`recorder.record("${id}"`)) {
+      problems.push(`coverage id ${id} (case ${caseName}) not recorded in main.mjs or ${CASE_MODULE[caseName] ?? "n/a"}`);
+    }
+  }
+}
+if (problems.length > 0) {
+  console.error("e2e/run: case/coverage attestation FAILED:\n  " + problems.join("\n  "));
+  process.exit(1);
+}
+console.log(`e2e/run: attestation ok — ${casesAll.length} canonical cases, ${Object.values(cov.cases).reduce((a, b) => a + b.length, 0)} coverage ids`);
+' 2>&1)"
+ATTEST_RC=$?
+set -e
+printf '%s\n' "$ATTEST_OUT" | tee "$ATTESTATION"
+[[ $ATTEST_RC -eq 0 ]] || die "case/coverage attestation failed (see $ATTESTATION)"
 
 # --- prerequisites (fail on missing, never silently skip) --------------------------
 command -v java >/dev/null 2>&1 || die "java not on PATH (Java 21 required)"
@@ -111,37 +298,56 @@ if (missing.length > 0) {
 }
 ' || die "Playwright Chromium binaries missing — install the matching browsers once with: npx playwright install chromium chromium-headless-shell"
 
-# --- PG fixture exclusivity (never disturb a foreign running fixture) ---------------
-PG_STATE="$ROOT/target/verification/pg.run"
+# --- PG fixture lifecycle safety (shared source-only guard; this wrapper keeps its lock and traps)
+# The lifecycle `status` verb is NOT a safe exclusivity probe: "not running" can still mean
+# RETAINED state (a stale pg.run/pg.env pointer from a crashed run). The shared guard
+# (tools/engine/pg-guard.sh) therefore (a) refuses ANY pre-existing tracking before a launch
+# — after the internal lock and before any status probe — and (b) tears the run-owned fixture
+# down with a SINGLE verified attempt that is never retried, never swallowed and never repeated
+# on signals. The guard is SOURCE-ONLY: no traps, no side effects. It derives
+# PG_RUN_FILE/PG_ENV_FILE from ROOT and defines refuse_prior_pg_tracking,
+# record_owned_run [default|scale], stop_owned_run_once plus the PG_OWNED_ID/PG_OWNED_RUN/
+# PG_STOP_STATE/TEARDOWN_FAILED bookkeeping (recorded values are never echoed by the guard).
+LIFECYCLE="$ROOT/tools/engine/pg-lifecycle.sh"
+source "$ROOT/tools/engine/pg-guard.sh"
 E2E_LOCK="$ROOT/target/verification/e2e.lock"
-if [[ "$("$ROOT/tools/engine/pg-lifecycle.sh" status 2>/dev/null || echo unknown)" == running* ]] \
-   && [[ ! -d "$E2E_LOCK" ]]; then
-  die "a foreign PostgreSQL fixture is running (tools/engine/pg-lifecycle.sh status); e2e needs exclusive use of the lifecycle state — wait for that run to finish"
-fi
+
+# Teardown on EXIT/INT/TERM: a safety-net stop ONLY while a verified run is still
+# pending (crash/signal before the per-case stop) — never a retry. Releases the
+# internal lock, preserves any original nonzero failure, and fails on a teardown
+# failure so a broken cleanup never looks successful.
+on_exit() {
+  local rc=$?
+  stop_owned_run_once || true
+  rmdir "$E2E_LOCK" 2>/dev/null || true
+  if [[ "$rc" -ne 0 ]]; then exit "$rc"; fi
+  if [[ "$TEARDOWN_FAILED" == "1" ]]; then exit 1; fi
+  exit 0
+}
+trap_signal() { exit "$1"; }
 
 mkdir -p "$ROOT/target/verification"
 if ! mkdir "$E2E_LOCK" 2>/dev/null; then
   # Our own stale lock from a crashed run is recoverable; a foreign lock is not.
   die "e2e lock held ($E2E_LOCK); another e2e run is active"
 fi
+trap on_exit EXIT
+trap 'trap_signal 130' INT
+trap 'trap_signal 143' TERM
+
+# After the internal lock and BEFORE any fixture launch / status probe: refuse any
+# pre-existing tracking (left alone, no auto-clean).
+refuse_prior_pg_tracking || die "pre-existing PG run tracking (pg.run and/or pg.env) detected — refusing to launch over it; state left alone (no auto-clean); resolve it manually (verified stop or cleanup)"
+
 RUN_ID="e2e-$(date -u +%Y%m%dT%H%M%SZ)-seed${SEED}-$(IFS=_; echo "${RUN_CASES[*]}")"
 RUN_DIR="$ROOT/target/verification/$RUN_ID"
 mkdir -p "$RUN_DIR"
-PG_STARTED_BY_US=0
-
-cleanup() {
-  if [[ "$PG_STARTED_BY_US" == "1" ]]; then
-    "$ROOT/tools/engine/pg-lifecycle.sh" stop >/dev/null 2>&1 || true
-  fi
-  rmdir "$E2E_LOCK" 2>/dev/null || true
-}
-trap cleanup EXIT
 
 # --- one build phase per run (optimized Scala.js + server classpath) ----------------
 CLASSPATH_RAW="$RUN_DIR/server-classpath.raw"
 BUILD_LOG="$RUN_DIR/sbt-build.log"
 echo "e2e/run: build phase — browser/fullLinkJS + server classpath export (log: $BUILD_LOG)"
-if ! sbt --batch 'browser/fullLinkJS' 'export server/Runtime/fullClasspath' \
+if ! timeout --signal=TERM --kill-after=20s 570s sbt --batch 'browser/fullLinkJS' 'export server/Runtime/fullClasspath' \
      > "$CLASSPATH_RAW" 2> "$BUILD_LOG"; then
   die "sbt build phase failed (browser/fullLinkJS or server classpath export); see $BUILD_LOG"
 fi
@@ -158,12 +364,23 @@ printf '%s\n' "$CP_LINE" > "$CLASSPATH_RAW"
 declare -A CASE_RC
 for c in "${RUN_CASES[@]}"; do
   echo "e2e/run: case $c (seed $SEED) — starting fresh run-owned PostgreSQL"
-  PG_STARTED_BY_US=1
-  "$ROOT/tools/engine/pg-lifecycle.sh" start
+  # Re-check exclusivity BEFORE each case launch (the prior case's verified stop
+  # must have left the tracking clear). Pre-existing state is left alone.
+  refuse_prior_pg_tracking || die "pre-existing PG run tracking before case $c — state left alone (no auto-clean); resolve it manually"
+  # No ownership reset here: a failed teardown dies BEFORE the next case (below), and
+  # record_owned_run arms fresh verified ownership (IDs + pending state) on every start.
+  # A failed state is never reset.
+  # A failed/partial start exits here (set -e) BEFORE any stop is armed; A's start
+  # path cleans its own run-scoped partial, so a partial start never arms a stop.
+  "$LIFECYCLE" start || die "pg-lifecycle start failed for case $c"
+  # Arm the verified teardown ONLY after a successful start. A missing/duplicate/
+  # malformed/symlink post-start state makes record_owned_run fail NONZERO — halt here
+  # and NEVER proceed to use an unexpected fixture.
+  record_owned_run || die "post-start fixture state invalid — halting before case $c; not using this fixture; pointer KEPT"
   # Bounded host-side TCP readiness: the lifecycle's pg_isready can pass against
   # the entrypoint's temporary socket-only init server (which has no TCP
   # listener); wait until the mapped loopback port actually accepts connections.
-  PG_PORT="$(sed -n 's/^DF_PG_PORT=//p' "$ROOT/target/verification/pg.env")"
+  PG_PORT="$(sed -n 's/^DF_PG_PORT=//p' "$PG_ENV_FILE")"
   [[ -n "$PG_PORT" ]] || die "pg.env did not report DF_PG_PORT after start"
   tcp_ready=0
   for _ in $(seq 1 60); do
@@ -179,14 +396,16 @@ for c in "${RUN_CASES[@]}"; do
     --run-dir "$RUN_DIR" \
     --repo-root "$ROOT" \
     --classpath-file "$CLASSPATH_RAW" \
-    --pg-env-file "$ROOT/target/verification/pg.env" \
+    --pg-env-file "$PG_ENV_FILE" \
     --asset-root "$ROOT/browser/web"
   rc=$?
   set -e
   CASE_RC[$c]=$rc
-  "$ROOT/tools/engine/pg-lifecycle.sh" stop
-  PG_STARTED_BY_US=0
   [[ $rc -eq 0 ]] || echo "e2e/run: case $c FAILED (rc=$rc); evidence under $RUN_DIR" >&2
+  # Single verified stop of our run (never retried; the trap no-ops once done).
+  # A failed/ambiguous teardown must exit NONZERO here — BEFORE the next case starts —
+  # so a broken cleanup can never slide into the following case or look successful.
+  stop_owned_run_once || die "fixture teardown failed for case $c — failing closed before the next case; pointer KEPT"
 done
 
 # --- per-case exit-code gate (no crash masking) -----------------------------------------
@@ -209,12 +428,28 @@ set -e
 [[ $coverage_rc -eq 0 ]] || die "coverage inventory enforcement failed (see $RUN_DIR/coverage.json)"
 
 # --- run metadata ------------------------------------------------------------------------
-COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-DIRTY="no"
-[[ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null | head -1)" ]] || DIRTY="yes"
+# OPTIONAL metadata git invocations ONLY (never a guard, lock, lifecycle,
+# tracking or attestation control): with the EXPLICIT DF_NO_GIT=1 opt-out, git
+# is NEVER invoked here — the commit is recorded unknown and dirty yes
+# (fail-closed: unknown provenance can never look clean). DEFAULT (DF_NO_GIT
+# absent or any other value): UNCHANGED behavior.
+if [[ "${DF_NO_GIT:-}" == "1" ]]; then
+  COMMIT="unknown"
+  DIRTY="yes"
+else
+  COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+  DIRTY="no"
+  [[ -z "$(git -C "$ROOT" status --porcelain 2>/dev/null | head -1)" ]] || DIRTY="yes"
+fi
 PLAYWRIGHT_VERSION="$(node -e 'console.log(require("playwright/package.json").version)')"
 CHROMIUM_REVISION="$(node -e 'const {chromium}=require("playwright"); const p=require("path"); console.log(p.basename(p.dirname(chromium.executablePath())))' 2>/dev/null || echo unknown)"
 node "$ROOT/e2e/harness/meta.mjs" "$ROOT" "$RUN_DIR" "$COMMIT" "$DIRTY" "$SEED" \
   "$PLAYWRIGHT_VERSION" "$CHROMIUM_REVISION" "${RUN_CASES[*]}"
 
-echo "e2e/run: ALL REQUESTED M1 CASES PASSED; evidence under $RUN_DIR"
+if [[ "$TEARDOWN_FAILED" == "1" ]]; then
+  # Never look successful when cleanup failed: on_exit forces a nonzero exit and
+  # the run-owned pointer is KEPT for manual recovery.
+  echo "e2e/run: requested cases completed BUT fixture teardown FAILED — failing closed; pointer KEPT" >&2
+else
+  echo "e2e/run: ALL REQUESTED CASES PASSED; evidence under $RUN_DIR"
+fi

@@ -9,8 +9,94 @@
 #                         partial target), under the run-owned PostgreSQL fixture.
 #                      4. A fresh-result name check: the interpreter / discipline / scenario suites
 #                         must actually appear in the just-produced results (not merely Reply kinds).
+#                      5. An M3 suite XML freshness inventory (M3-J-R3, ADDITIVE): every M3 suite
+#                         report under each platform test-reports tree must be STRICTLY FRESHER
+#                         than a marker taken just before `sbt test` (non-symlink files; expected
+#                         <testsuite> root; tests/errors/failures/skipped ALL PRESENT — no
+#                         defaults), non-zero, and error/failure/skip free — attributes read with
+#                         `python3 -B` stdlib only (no raw output). A stale named suite XML is
+#                         refused; no XML is ever deleted and no existing enforcement/lock/timing
+#                         is altered.
 #   ./verify e2e     Forwards to ./e2e/run            (fails if that prerequisite is absent).
 #   ./verify reload  Forwards to ./tools/reload/run   (fails if that prerequisite is absent).
+#   ./verify scale   Forwards to ./tools/scale/run    (M2 scale/load; ADDITIVE — executor E).
+#   ./verify migration  Forwards to ./tools/migration/run (M5 migration rehearsal gate; worker H
+#                      contract tools/migration/gate.md; NO arguments — any argument fails
+#                      closed with verify's convention rc 1). ADDITIVE M5 dispatch (executor F
+#                      draft): the migration gate owns its own lock/teardown/bounds; nothing
+#                      here wraps it.
+#   ./verify release     Forwards to ./tools/release/run  (M5 release candidate gate; worker F).
+#                      F9 (ADDITIVE): the DEFAULT no-argument form is UNCHANGED;
+#                      two EXPLICIT finite checkpoint modes exist for bounded
+#                      foreground sessions: `./verify release --checkpoint`
+#                      (fresh chain; guards+preservation+selftest+89+laws; then
+#                      a clean-idle PENDING checkpoint — rc 75, NOT green) and
+#                      `./verify release --continue <release-basename> <seal64>`
+#                      (same chain id; e2e+reload, then scale+migration+final;
+#                      rc 75 pending / 0 final-green / 1 failed / 2 usage).
+#                      NO argument can select/skip/reorder verbs, alter targets,
+#                      reuse an old run, resume an arbitrary failure, or retry
+#                      within a run.
+#                      NO arguments. Serial foreground: laws, e2e, reload, scale, migration with
+#                      independent fixed-inventory validators; NEVER invokes smoke.
+#   ./verify smoke       Forwards to ./tools/release/smoke  (M5 restricted live smoke; STRICTLY
+#                      separately authorized; DEFAULT BLOCKED — fail-closed until a private
+#                      route + IdP + approved operational authorization exist. Never invoked
+#                      from release; no network actions are performed by the in-repo verb.)
+#                      The `laws` gate additionally covers the M2 suites: the fresh unfiltered
+#                      root-test results must show ReadConformanceSpec (both stores, seed 20250102,
+#                      ALL TEN named properties individually — including the round-1 security
+#                      laws propResolveUntrusted / propUntrustedAnchorEqualsUnknown /
+#                      propUntrustedAnchorAggregateEqualsUnknown and the round-2 law
+#                      propRemovedHiddenAnchorEqualsUnknown — x >=30 examples, zero discards),
+#                      the new MemoryReadSecuritySpec + PgReadSecuritySpec suites, the wire M2
+#                      suites, the core M2ScreenSpec (JVM+JS) and the server M2 suites — a
+#                      missing suite or property is a hard failure (no masking, no duplicate-as-pass).
+#                      ADDITIVE: five mandatory suites — MemoryJournalRangeSpec, PgJournalRangeSpec,
+#                      PgStoreWatcherSameConnSpec, PgRoutingStampSpec, M2InvalidationSpec (full package.Class).
+#                      ADDITIVE (M3, executor J — inventory checks ONLY; no timeouts/paths/wrappers
+#                      changed): the fresh unfiltered root-test results must ALSO show the M3 suites
+#                      actually executed — darkforest.laws.M3ConformanceSpec (BOTH interpreters: the
+#                      7 named M3 laws each EXACTLY once per interpreter, passed, seed 20250103,
+#                      >= 30 GENERATED examples, zero discards), darkforest.server.M3WsSessionSpec,
+#                      the C/D HTTP+worker+adapter suites (IngestHttpSpec, HttpRoutesSpec,
+#                      CreationWorkerSpec, CanvasAdapterSpec), BOTH creation/ingest suites per
+#                      interpreter (MemoryCreationSpec, MemoryIngestSpec, PgCreationSpec,
+#                      PgIngestSpec), the cross-platform M3 suites — core (CreationSpec and
+#                      ingest/{IngestRun,IngestClock,IngestReplay,IngestValidate,IngestProjection}
+#                      Spec) AND wire (M3CodecSpec, NodeIdExceptionSpec, m3.M3SessionSpec,
+#                      ingest.ProducerJsonSpec) — counted SEPARATELY per JVM+JS (>= 2 lines each)
+#                      AND checked per platform tree as fresh XML (step 5). A missing/failed/
+#                      skipped M3 suite or law line is a hard failure (no masking, no
+#                      duplicate-as-pass); suite failures themselves fail the gate at the sbt rc
+#                      level as before.
+#                      ADDITIVE (M4, executor O — inventory checks ONLY; no timeouts/paths/
+#                      enforcement logic/wrappers/budgets changed; M1–M3 sections untouched):
+#                      the fresh unfiltered root-test results must ALSO show the M4 suites
+#                      actually executed — darkforest.laws.M4ConformanceSpec (BOTH interpreters:
+#                      the 8 named M4 laws each EXACTLY once per interpreter, passed, seed
+#                      20250104, >= 30 GENERATED examples, zero discards), the management/
+#                      explanation/view-filter/rich-history suites of BOTH interpreters
+#                      (MemoryManageSpec, MemoryExplanationSpec, MemoryViewFilterSpec,
+#                      MemoryRichHistorySpec; PgManagementSpec, PgExplanationSpec, PgViewFilterSpec,
+#                      PgRichHistorySpec), darkforest.postgres.M4RestoreSpec in its DEFAULT phase
+#                      (the plain `sbt test` phase: real-PG build + baseline invariants, `phase=
+#                      default` testcase token; the gated seed/verify phases live in
+#                      tools/engine/m4-restore.sh and are NOT part of this gate), the server M4
+#                      suites (M4SessionSpec, M4WorkerSpec, M4WsSessionSpec, M4ReadsSpec,
+#                      M4ReadsSessionSpec, M4ReadsConfigSpec, M4ServerConfigSpec,
+#                      PgM4IntegrationSpec) and the cross-platform M4 suites — core
+#                      (ManagementSpec, management.ExplanationSpec, ViewFilterSpec,
+#                      ingest.RichHistorySpec, M4RunInfoSpec, screen.m4.M4ScreenSpec,
+#                      screen.m4.M4JobsScreenSpec) AND wire (M4CodecSpec, M4ViewCodecSpec) —
+#                      counted SEPARATELY per JVM+JS (>= 2 lines each) AND checked per platform
+#                      tree as fresh XML (verify_m4_xml, the M3-J-R3 discipline: strictly fresher
+#                      than a marker touched JUST BEFORE `sbt test`, non-symlink, expected
+#                      <testsuite> root, tests/errors/failures/skipped ALL PRESENT, non-zero,
+#                      zero errors/failures/skips; prior XML is NEVER deleted). A missing/failed/
+#                      skipped M4 suite or law line is a hard failure (no masking, no
+#                      duplicate-as-pass); suite failures themselves fail the gate at the sbt rc
+#                      level as before.
 #
 # Any extra arguments are forwarded to the underlying sbt command. Only the `laws` verb invokes sbt.
 # The toolchain is pinned and bounded here (coordinator directive): Java 21, Node v24.22.3, and a
@@ -35,14 +121,63 @@ ENV_FILE="$ROOT/target/verification/pg.env"
 REPORT_DIR="$ROOT/target/verification"
 STAINLESS_REPORT="$REPORT_DIR/stainless-report.txt"
 ROOT_TEST_LOG="$REPORT_DIR/root-test.log"
+# M3-J-R2 (ADDITIVE): fresh marker for the M3 suite XML inventory — touched JUST BEFORE the
+# unfiltered `sbt test`; every required M3 suite XML must have an mtime >= this marker.
+M3_XML_MARKER="$REPORT_DIR/m3-xml-fresh.marker"
+# M4-O2 (ADDITIVE): fresh marker for the M4 suite XML inventory — touched at the SAME point
+# (JUST BEFORE the unfiltered `sbt test`; prior XML is NEVER deleted, nothing is removed); every
+# required M4 suite XML must be STRICTLY FRESHER than this marker (verify_m4_xml below).
+M4_XML_MARKER="$REPORT_DIR/m4-xml-fresh.marker"
+
+# --- Bounded foreground guards (deadline candidate).
+# The external harness kills an invocation at ~1800s; these caps keep the laws gate inside
+# that bound and fail closed. They bound the THREE foreground gate children ONLY (the
+# Stainless child command inside verify_stainless, mutation-controls incl. its scratch sbt,
+# the unfiltered root sbt test) under the inherited fd 9 — NEVER around trap/lifecycle/
+# guard or Docker, never nested locks, never suppressing failures. The overall bound counts
+# elapsed from run_laws entry, INCLUDING the 600s lock wait.
+OVERALL_BOUND_S=1500
+STAINLESS_MAX_S=230
+MUTATION_MAX_S=520
+SBT_TEST_MAX_S=570
+TEARDOWN_MARGIN_S=120   # reserve for the single verified stop attempt (never bounded/killed)
+TIMEOUT_GRACE_S=20      # GNU timeout --kill-after grace; counted ONCE (a timeout exits the whole gate)
 
 die() { echo "verify: $*" >&2; exit 1; }
 
+# --- PG fixture lifecycle safety (shared source-only guard; this wrapper keeps its lock and traps)
+# The lifecycle `status` verb is NOT a safe exclusivity probe: "not running" can still mean
+# RETAINED state (a stale pg.run/pg.env pointer from a crashed run). The shared guard
+# (tools/engine/pg-guard.sh) refuses ANY pre-existing tracking before a launch (after the
+# lock, before any status probe) and tears the run-owned fixture down with a SINGLE verified
+# attempt that is never retried and never swallowed. The guard is SOURCE-ONLY: no traps, no
+# side effects. It derives PG_RUN_FILE/PG_ENV_FILE from ROOT and defines
+# refuse_prior_pg_tracking, record_owned_run [default|scale], stop_owned_run_once plus the
+# PG_OWNED_ID/PG_OWNED_RUN/PG_STOP_STATE/TEARDOWN_FAILED bookkeeping (values never echoed).
+source "$ROOT/tools/engine/pg-guard.sh"
+
+# Teardown on EXIT/INT/TERM: a safety-net stop ONLY while a verified run is still
+# pending — never a retry. Preserves any original nonzero failure and fails on a
+# teardown failure so a broken cleanup never looks successful.
+on_exit() {
+  local rc=$?
+  stop_owned_run_once || true
+  if [[ "$rc" -ne 0 ]]; then exit "$rc"; fi
+  if [[ "$TEARDOWN_FAILED" == "1" ]]; then exit 1; fi
+  exit 0
+}
+trap_signal() { exit "$1"; }
+
 # Stainless must prove the EXACT production decision, freshly, and every named proof must be valid.
 verify_stainless() {
+  local cap="$1"   # explicit bound (seconds) — deadline guard; bounds ONLY the child below
   [[ -x "$STAINLESS" ]] || die "run-stainless.sh is absent or not executable"
   rm -f "$STAINLESS_REPORT" # require a FRESH report for this run
-  "$STAINLESS" || { echo "verify: Stainless verification failed" >&2; return 1; }
+  # Timeout bounds ONLY the child command (own process group; TERM at the cap, KILL 20s
+  # later). Every check below — fresh removal, report existence, the six named proofs and
+  # the invalid/unknown summaries — is retained unchanged; the bound never bypasses them.
+  timeout --signal=TERM --kill-after=20s "$cap" "$STAINLESS" \
+    || { echo "verify: Stainless verification failed or exceeded its ${cap}s bound" >&2; return 1; }
   [[ -f "$STAINLESS_REPORT" ]] || { echo "verify: Stainless report was not produced" >&2; return 1; }
   local clean; clean="$(sed 's/\x1b\[[0-9;]*m//g' "$STAINLESS_REPORT")"
   local proofs=(
@@ -124,13 +259,459 @@ verify_names() {
     return 1
   fi
 
+  # (e) M2 laws coverage (ADDITIVE — executor E): the fresh unfiltered root-test results must
+  #     show the NEW M2 suites actually executed on BOTH stores with the fixed seed 20250102
+  #     (>= 30 runs per property, zero discards), the round-1 security read suites
+  #     (MemoryReadSecuritySpec + PgReadSecuritySpec), the wire M2 suites and the core M2
+  #     screen suite on BOTH platforms (JVM + JS), and the server M2 suites. ALL TEN read-law
+  #     names are checked INDEPENDENTLY (a duplicate line never stands in for a missing name).
+  #     A missing suite/property is a hard failure — never masked.
+  local -a m2suites=( ReadConformanceSpec MemoryReadSecuritySpec PgReadSecuritySpec \
+    M2WireSpec M2ProjectionSpec M2ScreenSpec M2ProtocolSpec M2DiffSpec )
+  local ms
+  for ms in "${m2suites[@]}"; do
+    grep -qF "$ms" <<<"$clean" \
+      || { echo "verify: fresh root-test results do not show M2 suite '$ms' (M2 coverage check)" >&2; return 1; }
+  done
+
+  # Cross-platform suites must appear on BOTH platforms (JVM + JS) in the unfiltered aggregate.
+  local pc
+  for pc in M2WireSpec M2ProjectionSpec M2ScreenSpec; do
+    local pcount
+    pcount="$(grep -cF "$pc" <<<"$clean" || true)"
+    [[ "$pcount" -ge 2 ]] \
+      || { echo "verify: $pc appears only $pcount time(s); expected JVM+JS (M2 coverage)" >&2; return 1; }
+  done
+
+  # The TEN named M2 read laws (laws/.../ReadConformance.scala ruleSet): each name must have
+  # its OWN passing line per interpreter — no duplicate-as-pass, no aggregate substitution.
+  local -a m2props=(
+    propWindowShape propNoLeak propOverlap propPatchEquivalence propResolve propHistoryPaging
+    propResolveUntrusted propUntrustedAnchorEqualsUnknown propUntrustedAnchorAggregateEqualsUnknown
+    propRemovedHiddenAnchorEqualsUnknown
+  )
+
+  # M2 read laws: BOTH interpreters, fixed seed 20250102, 10 named properties, >=30 runs each, 0 discards.
+  local kind
+  for kind in memory postgres; do
+    grep -qF "ReadConformance[$kind]: seed=20250102" <<<"$clean" \
+      || { echo "verify: M2 read laws did not run for interpreter '$kind' (seed 20250102)" >&2; return 1; }
+    grep -qF "ReadConformance[$kind]: seed=20250102 properties=10 succeeded=10 discarded=0" <<<"$clean" \
+      || { echo "verify: M2 read law aggregate for '$kind' is not 10/10/0 (M2 coverage)" >&2; return 1; }
+    local propcount
+    propcount="$(grep -cF "ReadConformance[$kind]: seed=20250102 property=" <<<"$clean" || true)"
+    [[ "$propcount" -ge 10 ]] \
+      || { echo "verify: M2 read laws for '$kind' reported $propcount property lines; expected >= 10" >&2; return 1; }
+    if grep -F "ReadConformance[$kind]" <<<"$clean" | grep -qE "passed=false|discarded=[1-9]"; then
+      echo "verify: M2 read laws for '$kind' reported a failure or nonzero discards" >&2
+      return 1
+    fi
+    # Every one of the TEN named properties has its OWN passing line (>= 30 examples each).
+    local propname
+    for propname in "${m2props[@]}"; do
+      local pexact
+      pexact="$(grep -cF "ReadConformance[$kind]: seed=20250102 property='forest-read-invariants.$propname'" <<<"$clean" || true)"
+      [[ "$pexact" -eq 1 ]] \
+        || { echo "verify: M2 read law '$propname' has $pexact exact namespaced lines for '$kind' (expected exactly 1) (M2 coverage)" >&2; return 1; }
+      grep -qF "ReadConformance[$kind]: seed=20250102 property='forest-read-invariants.$propname' passed=true" <<<"$clean" \
+        || { echo "verify: M2 read law '$propname' has no passing line for '$kind' (M2 coverage)" >&2; return 1; }
+      local propmin
+      propmin="$(grep -oE "ReadConformance\[$kind\]: seed=20250102 property='forest-read-invariants[.]$propname' passed=true succeeded=[0-9]+" <<<"$clean" \
+                | grep -oE "succeeded=[0-9]+" | cut -d= -f2 | sort -n | head -1)"
+      [[ -n "$propmin" && "$propmin" -ge 30 ]] \
+        || { echo "verify: M2 read law '$propname' ran fewer than 30 examples on '$kind' (min succeeded=$propmin)" >&2; return 1; }
+    done
+    # Belt-and-braces: the minimum across ALL property lines is >= 30 as before.
+    local m2min
+    m2min="$(grep -oE "ReadConformance\[$kind\]: seed=20250102 property='[^']+' passed=true succeeded=[0-9]+" <<<"$clean" \
+              | grep -oE "succeeded=[0-9]+" | cut -d= -f2 | sort -n | head -1)"
+    [[ -n "$m2min" && "$m2min" -ge 30 ]] \
+      || { echo "verify: an M2 read law ran fewer than 30 examples on '$kind' (min succeeded=$m2min)" >&2; return 1; }
+  done
+
+  # (f) Seven mandatory suites — full package.Class match via grep -qF (no ambiguous fragments).
+  #     MemoryJournalRangeSpec, PgJournalRangeSpec, PgStoreWatcherSameConnSpec, PgRoutingStampSpec, M2InvalidationSpec, PgLiveWindowSpec, PgLiveWindowIntegrationSpec.
+  local -a mandatorySuites=(
+    darkforest.memory.MemoryJournalRangeSpec
+    darkforest.postgres.PgJournalRangeSpec
+    darkforest.postgres.PgStoreWatcherSameConnSpec
+    darkforest.postgres.PgRoutingStampSpec
+    darkforest.server.M2InvalidationSpec
+    darkforest.postgres.PgLiveWindowSpec
+    darkforest.server.PgLiveWindowIntegrationSpec
+  )
+  local mns
+  for mns in "${mandatorySuites[@]}"; do
+    grep -qF "$mns" <<<"$clean" \
+      || { echo "verify: fresh root-test results do not show mandatory suite '$mns'" >&2; return 1; }
+  done
+
+  # (g) M3 coverage (ADDITIVE — executor J; inventory checks ONLY). The fresh unfiltered root-test
+  #     results must show the M3 suites executed with the recorded seed 20250103: the shared M3
+  #     discipline suite (BOTH interpreters, 7 named laws each EXACTLY once, >= 30 generated
+  #     examples, zero discards), the WS session suite, the C/D HTTP+worker+adapter suites, the
+  #     creation/ingest suites of BOTH interpreters, and the cross-platform M3 suites (core +
+  #     wire) counted SEPARATELY per JVM+JS. Unambiguous full package.Class names; a
+  #     missing/failed/skipped M3 suite or law line fails closed. (A failed suite also fails the
+  #     gate earlier at the sbt rc level; this check adds presence/counter coverage on the fresh
+  #     results, never masking. Per-platform XML freshness is verified separately by
+  #     verify_m3_xml after this function.)
+  local -a m3suites=(
+    darkforest.laws.M3ConformanceSpec   # shared M3 discipline (both interpreters)
+    darkforest.server.M3WsSessionSpec   # H WS server + auth/expiry
+    darkforest.server.IngestHttpSpec    # C/D ingest HTTP boundary
+    darkforest.server.HttpRoutesSpec    # D HTTP routes
+    darkforest.server.CreationWorkerSpec # D creation outbox worker
+    darkforest.server.CanvasAdapterSpec # D fake/loopback Canvas adapter
+    darkforest.server.PrivateCanvasAdapterSpec # K private canvas adapter
+    darkforest.memory.MemoryCreationSpec # memory creation interpreter
+    darkforest.memory.MemoryIngestSpec   # memory ingest interpreter
+    darkforest.postgres.PgCreationSpec   # postgres creation interpreter
+    darkforest.postgres.PgIngestSpec     # postgres ingest interpreter
+  )
+  local m3s
+  for m3s in "${m3suites[@]}"; do
+    grep -qF "$m3s" <<<"$clean" \
+      || { echo "verify: fresh root-test results do not show M3 suite '$m3s' (M3 coverage check)" >&2; return 1; }
+  done
+
+  # Cross-platform M3 suites (core + wire) must appear on BOTH platforms (JVM + JS) — counted
+  # separately here; per-platform FRESH XML is enforced additionally by verify_m3_xml below.
+  local -a m3cross=(
+    darkforest.core.CreationSpec
+    darkforest.core.ingest.IngestRunSpec
+    darkforest.core.ingest.IngestClockSpec
+    darkforest.core.ingest.IngestReplaySpec
+    darkforest.core.ingest.IngestValidateSpec
+    darkforest.core.ingest.IngestProjectionSpec
+    darkforest.wire.M3CodecSpec
+    darkforest.wire.NodeIdExceptionSpec
+    darkforest.wire.m3.M3SessionSpec
+    darkforest.wire.ingest.ProducerJsonSpec
+  )
+  local m3c
+  for m3c in "${m3cross[@]}"; do
+    local m3ccount
+    m3ccount="$(grep -cF "$m3c" <<<"$clean" || true)"
+    [[ "$m3ccount" -ge 2 ]] \
+      || { echo "verify: M3 cross suite '$m3c' appears $m3ccount time(s); expected JVM+JS (M3 coverage)" >&2; return 1; }
+  done
+
+  # The SEVEN named M3 laws (laws/.../M3Conformance.scala ruleSet 'm3-creation-ingest-invariants'):
+  # BOTH interpreters, fixed seed 20250103, each law EXACTLY one passing line per interpreter with
+  # >= 30 GENERATED examples and discarded=0. No duplicate-as-pass, no aggregate substitution.
+  local -a m3laws=(
+    propPlantIdempotency propCreationAccessScope propDispatchRecovery
+    propConfirmProjection propIngestAtomicity propArchiveLifecycle propIngestScope
+  )
+  local m3kind
+  for m3kind in memory postgres; do
+    grep -qF "M3Conformance[$m3kind]: seed=20250103" <<<"$clean" \
+      || { echo "verify: M3 laws did not run for interpreter '$m3kind' (seed 20250103)" >&2; return 1; }
+    grep -qF "M3Conformance[$m3kind]: seed=20250103 properties=7 succeeded=7 discarded=0" <<<"$clean" \
+      || { echo "verify: M3 law aggregate for '$m3kind' is not 7/7/0 (M3 coverage)" >&2; return 1; }
+    local m3propcount
+    m3propcount="$(grep -cF "M3Conformance[$m3kind]: seed=20250103 property=" <<<"$clean" || true)"
+    [[ "$m3propcount" -eq 7 ]] \
+      || { echo "verify: M3 laws for '$m3kind' reported $m3propcount property lines; expected EXACTLY 7" >&2; return 1; }
+    if grep -F "M3Conformance[$m3kind]" <<<"$clean" | grep -qE "passed=false|discarded=[1-9]"; then
+      echo "verify: M3 laws for '$m3kind' reported a failure or nonzero discards" >&2
+      return 1
+    fi
+    local m3propname
+    for m3propname in "${m3laws[@]}"; do
+      local m3pline
+      m3pline="$(grep -F "M3Conformance[$m3kind]: seed=20250103 property='m3-creation-ingest-invariants.$m3propname' " <<<"$clean" || true)"
+      local m3plines
+      m3plines="$(grep -c . <<<"$m3pline" || true)"
+      [[ "$m3plines" -eq 1 ]] \
+        || { echo "verify: M3 law '$m3propname' has $m3plines exact lines for '$m3kind' (expected exactly 1) (M3 coverage)" >&2; return 1; }
+      grep -qE "passed=true succeeded=[0-9]+ discarded=0$" <<<"$m3pline" \
+        || { echo "verify: M3 law '$m3propname' line for '$m3kind' is not a clean pass (passed=true, discarded=0)" >&2; return 1; }
+      local m3psucc
+      m3psucc="$(grep -oE "succeeded=[0-9]+" <<<"$m3pline" | cut -d= -f2 | sort -n | head -1)"
+      [[ -n "$m3psucc" && "$m3psucc" -ge 30 ]] \
+        || { echo "verify: M3 law '$m3propname' ran fewer than 30 generated examples on '$m3kind' (min succeeded=$m3psucc)" >&2; return 1; }
+    done
+  done
+
   echo "verify: fresh results executed the interpreter/discipline/scenario/control suites with the fixed seed, 4/4 laws (>=30 examples) and zero discards/skips"
+  echo "verify: M2 coverage — read laws (both stores, seed 20250102, ALL 10 named properties individually >=30 runs, zero discards), MemoryReadSecuritySpec + PgReadSecuritySpec, wire M2 suites (JVM+JS) and server M2 suites all present"
+  echo "verify: mandatory suite coverage — MemoryJournalRangeSpec, PgJournalRangeSpec, PgStoreWatcherSameConnSpec, PgRoutingStampSpec, M2InvalidationSpec, PgLiveWindowSpec, PgLiveWindowIntegrationSpec all present"
+  echo "verify: M3 coverage — M3ConformanceSpec (both stores, seed 20250103, ALL 7 named laws individually exactly-once >=30 generated, zero discards), M3WsSessionSpec + C/D HTTP/worker/adapter suites + both creation/ingest suites per interpreter + core/wire M3 suites (JVM+JS) all present"
+
+  # (h) M4 coverage (ADDITIVE — executor O; inventory checks ONLY). The fresh unfiltered
+  #     root-test results must show the M4 suites executed with the recorded seed 20250104: the
+  #     shared M4 discipline suite (BOTH interpreters, 8 named laws each EXACTLY once, >= 30
+  #     generated examples, zero discards), the management/explanation/view-filter/rich-history
+  #     suites of BOTH interpreters, M4RestoreSpec in its DEFAULT phase (the plain `sbt test`
+  #     phase), the server M4 suites, and the cross-platform M4 suites (core + wire) counted
+  #     SEPARATELY per JVM+JS. Unambiguous full package.Class names; a missing/failed/skipped
+  #     M4 suite or law line fails closed. (A failed suite also fails the gate earlier at the
+  #     sbt rc level; this check adds presence/counter coverage on the fresh results, never
+  #     masking. Per-platform XML freshness is verified separately by verify_m4_xml after this
+  #     function. M1–M3 sections (a)–(g) above are UNCHANGED.)
+  local -a m4suites=(
+    darkforest.laws.M4ConformanceSpec        # shared M4 discipline (both interpreters)
+    darkforest.memory.MemoryManageSpec       # memory management interpreter
+    darkforest.memory.MemoryExplanationSpec  # memory explanation interpreter
+    darkforest.memory.MemoryViewFilterSpec   # memory server-side view filter
+    darkforest.memory.MemoryRichHistorySpec  # memory rich history + enrichment
+    darkforest.postgres.PgManagementSpec     # postgres management interpreter
+    darkforest.postgres.PgExplanationSpec    # postgres explanation interpreter
+    darkforest.postgres.PgViewFilterSpec     # postgres server-side view filter
+    darkforest.postgres.PgRichHistorySpec    # postgres rich history + enrichment
+    darkforest.postgres.M4RestoreSpec        # backup/restore DEFAULT phase (plain sbt test)
+    darkforest.server.M4SessionSpec          # M4 WS session
+    darkforest.server.M4WorkerSpec           # M4 worker driver
+    darkforest.server.M4WsSessionSpec        # M4 WS sessions
+    darkforest.server.M4ReadsSpec            # M4 reads
+    darkforest.server.M4ReadsSessionSpec     # M4 read sessions
+    darkforest.server.M4ReadsConfigSpec      # M4 read config
+    darkforest.server.M4ServerConfigSpec     # M4 server config
+    darkforest.server.PgM4IntegrationSpec    # M4 PG integration (run-owned fixture)
+  )
+  local m4s
+  for m4s in "${m4suites[@]}"; do
+    grep -qF "$m4s" <<<"$clean" \
+      || { echo "verify: fresh root-test results do not show M4 suite '$m4s' (M4 coverage check)" >&2; return 1; }
+  done
+
+  # Cross-platform M4 suites (core + wire) must appear on BOTH platforms (JVM + JS) — counted
+  # separately here; per-platform FRESH XML is enforced additionally by verify_m4_xml below.
+  local -a m4cross=(
+    darkforest.core.ManagementSpec
+    darkforest.core.management.ExplanationSpec
+    darkforest.core.ViewFilterSpec
+    darkforest.core.ingest.RichHistorySpec
+    darkforest.core.M4RunInfoSpec
+    darkforest.screen.m4.M4ScreenSpec
+    darkforest.screen.m4.M4JobsScreenSpec
+    darkforest.wire.M4CodecSpec
+    darkforest.wire.M4ViewCodecSpec
+  )
+  local m4c
+  for m4c in "${m4cross[@]}"; do
+    local m4ccount
+    m4ccount="$(grep -cF "$m4c" <<<"$clean" || true)"
+    [[ "$m4ccount" -ge 2 ]] \
+      || { echo "verify: M4 cross suite '$m4c' appears $m4ccount time(s); expected JVM+JS (M4 coverage)" >&2; return 1; }
+  done
+
+  # The EIGHT named M4 laws (laws/.../M4Conformance.scala ruleSet
+  # 'm4-management-explain-view-invariants'): BOTH interpreters, fixed seed 20250104, each law
+  # EXACTLY one passing line per interpreter with >= 30 GENERATED examples and discarded=0. No
+  # duplicate-as-pass, no aggregate substitution (the M3 (g) discipline, extended).
+  local -a m4laws=(
+    propManageGrantScope propManageOwnershipPins propManageIdempotencyReplays
+    propManageDispatchCas propManageTransferBlocking propExplanationGuardFold
+    propExplanationDispatchBounds propViewFilterRichHistory
+  )
+  local m4kind
+  for m4kind in memory postgres; do
+    grep -qF "M4Conformance[$m4kind]: seed=20250104" <<<"$clean" \
+      || { echo "verify: M4 laws did not run for interpreter '$m4kind' (seed 20250104)" >&2; return 1; }
+    grep -qF "M4Conformance[$m4kind]: seed=20250104 properties=8 succeeded=8 discarded=0" <<<"$clean" \
+      || { echo "verify: M4 law aggregate for '$m4kind' is not 8/8/0 (M4 coverage)" >&2; return 1; }
+    local m4propcount
+    m4propcount="$(grep -cF "M4Conformance[$m4kind]: seed=20250104 property=" <<<"$clean" || true)"
+    [[ "$m4propcount" -eq 8 ]] \
+      || { echo "verify: M4 laws for '$m4kind' reported $m4propcount property lines; expected EXACTLY 8" >&2; return 1; }
+    if grep -F "M4Conformance[$m4kind]" <<<"$clean" | grep -qE "passed=false|discarded=[1-9]"; then
+      echo "verify: M4 laws for '$m4kind' reported a failure or nonzero discards" >&2
+      return 1
+    fi
+    local m4propname
+    for m4propname in "${m4laws[@]}"; do
+      local m4pline
+      m4pline="$(grep -F "M4Conformance[$m4kind]: seed=20250104 property='m4-management-explain-view-invariants.$m4propname' " <<<"$clean" || true)"
+      local m4plines
+      m4plines="$(grep -c . <<<"$m4pline" || true)"
+      [[ "$m4plines" -eq 1 ]] \
+        || { echo "verify: M4 law '$m4propname' has $m4plines exact lines for '$m4kind' (expected exactly 1) (M4 coverage)" >&2; return 1; }
+      grep -qE "passed=true succeeded=[0-9]+ discarded=0$" <<<"$m4pline" \
+        || { echo "verify: M4 law '$m4propname' line for '$m4kind' is not a clean pass (passed=true, discarded=0)" >&2; return 1; }
+      local m4psucc
+      m4psucc="$(grep -oE "succeeded=[0-9]+" <<<"$m4pline" | cut -d= -f2 | sort -n | head -1)"
+      [[ -n "$m4psucc" && "$m4psucc" -ge 30 ]] \
+        || { echo "verify: M4 law '$m4propname' ran fewer than 30 generated examples on '$m4kind' (min succeeded=$m4psucc)" >&2; return 1; }
+    done
+  done
+
+  echo "verify: M4 coverage — M4ConformanceSpec (both stores, seed 20250104, ALL 8 named laws individually exactly-once >=30 generated, zero discards), management/explanation/view-filter/rich-history suites per interpreter, M4RestoreSpec default phase, server M4 suites + core/wire M4 suites (JVM+JS) all present"
+}
+
+# M3-J-R3 (ADDITIVE — executor J; reviewed corrections over R2): fresh M3 suite XML inventory.
+# The unfiltered root aggregate writes one JUnit XML per suite per platform report tree. This
+# check (a) requires the XML of every M3 suite to be STRICTLY FRESHER than the marker touched
+# JUST BEFORE `sbt test` (`[[ file -nt marker ]]` — a stale-or-equal named suite XML is refused,
+# never accepted); (b) requires plain NON-SYMLINK files for the marker and every suite XML;
+# (c) requires the root element to be exactly <testsuite> and ALL FOUR root attributes
+# (tests/errors/failures/skipped) to be PRESENT — no defaults that could turn an omission into a
+# pass — read with `python3 -B` (no bytecode) using ONLY the Python standard library
+# (xml.etree; never the properties/env/output sections; no raw XML output); and (d) fails closed
+# on a missing file, a zero-test suite, or ANY error/failure/skip. core/wire are cross-built:
+# ONE source set reported into TWO platform trees (jvm + js) — each platform tree is checked
+# SEPARATELY. Inventory ONLY: no XML is deleted and no existing enforcement/lock/timing altered.
+verify_m3_xml() {
+  local marker="$1"
+  [[ -f "$marker" ]] || { echo "verify: M3 XML fresh marker '$marker' is absent — failing closed" >&2; return 1; }
+  if [[ -L "$marker" ]]; then echo "verify: M3 XML fresh marker '$marker' is a SYMLINK — failing closed" >&2; return 1; fi
+  command -v python3 >/dev/null 2>&1 \
+    || { echo "verify: python3 is required by the M3 XML attribute check but was not found — failing closed" >&2; return 1; }
+
+  local checked=0
+  local xroot suite x counts t e f sk
+  for xroot in core/jvm core/js wire/jvm wire/js server memory postgres laws; do
+    local -a suites=()
+    case "$xroot" in
+      core/jvm|core/js)
+        suites=(darkforest.core.CreationSpec
+          darkforest.core.ingest.IngestRunSpec darkforest.core.ingest.IngestClockSpec
+          darkforest.core.ingest.IngestReplaySpec darkforest.core.ingest.IngestValidateSpec
+          darkforest.core.ingest.IngestProjectionSpec) ;;
+      wire/jvm|wire/js)
+        suites=(darkforest.wire.M3CodecSpec darkforest.wire.NodeIdExceptionSpec
+          darkforest.wire.m3.M3SessionSpec darkforest.wire.ingest.ProducerJsonSpec) ;;
+      server)
+        suites=(darkforest.server.M3WsSessionSpec darkforest.server.IngestHttpSpec
+          darkforest.server.HttpRoutesSpec darkforest.server.CreationWorkerSpec
+          darkforest.server.CanvasAdapterSpec darkforest.server.PrivateCanvasAdapterSpec) ;;
+      memory)   suites=(darkforest.memory.MemoryCreationSpec darkforest.memory.MemoryIngestSpec) ;;
+      postgres) suites=(darkforest.postgres.PgCreationSpec darkforest.postgres.PgIngestSpec) ;;
+      laws)     suites=(darkforest.laws.M3ConformanceSpec) ;;
+    esac
+    for suite in "${suites[@]}"; do
+      x="$ROOT/$xroot/target/test-reports/TEST-$suite.xml"
+      [[ -f "$x" ]] \
+        || { echo "verify: M3 suite XML '$x' is MISSING (marker taken just before sbt test)" >&2; return 1; }
+      if [[ -L "$x" ]]; then echo "verify: M3 suite XML '$x' is a SYMLINK — failing closed" >&2; return 1; fi
+      [[ "$x" -nt "$marker" ]] \
+        || { echo "verify: M3 suite XML '$x' is NOT strictly fresher than the pre-test marker — refusing a stale named suite" >&2; return 1; }
+      counts="$(python3 -B -c 'import sys, xml.etree.ElementTree as ET
+r = ET.parse(sys.argv[1]).getroot()
+if r.tag != "testsuite":
+    print("BADROOT")
+    sys.exit(1)
+vals = [r.get(k) for k in ("tests", "errors", "failures", "skipped")]
+if any(v is None for v in vals):
+    print("MISSING")
+    sys.exit(1)
+print(" ".join(vals))' "$x" 2>/dev/null)" \
+        || { case "$counts" in
+               BADROOT) echo "verify: M3 suite XML '$x' root element is not <testsuite> — failing closed" >&2; return 1 ;;
+               MISSING) echo "verify: M3 suite XML '$x' lacks a required root attribute (tests/errors/failures/skipped) — failing closed" >&2; return 1 ;;
+               *) echo "verify: M3 suite XML '$x' could not be parsed with the Python standard library (root attributes only)" >&2; return 1 ;;
+             esac; }
+      read -r t e f sk <<<"$counts"
+      [[ "$t" =~ ^[0-9]+$ && "$e" =~ ^[0-9]+$ && "$f" =~ ^[0-9]+$ && "$sk" =~ ^[0-9]+$ ]] \
+        || { echo "verify: M3 suite XML '$x' has non-numeric testsuite attributes" >&2; return 1; }
+      t=$((10#$t)); e=$((10#$e)); f=$((10#$f)); sk=$((10#$sk)) # decimal-safe (no octal)
+      (( t >= 1 )) || { echo "verify: M3 suite '$suite' XML reports ZERO tests" >&2; return 1; }
+      (( e == 0 && f == 0 && sk == 0 )) \
+        || { echo "verify: M3 suite '$suite' XML reports errors=$e failures=$f skipped=$sk" >&2; return 1; }
+      checked=$((checked + 1))
+    done
+  done
+  echo "verify: M3 XML freshness — $checked suite reports strictly fresher than the pre-test marker (non-symlink, expected <testsuite> root, all four attributes present), non-zero, zero errors/failures/skips (python3 -B stdlib only)"
+}
+
+# M4-O2 (ADDITIVE — executor O; the M3-J-R3 discipline extended to the M4 suites): fresh M4 suite
+# XML inventory. Same rules as verify_m3_xml: (a) every M4 suite XML STRICTLY FRESHER than the
+# marker touched JUST BEFORE `sbt test` (stale-or-equal refused); (b) plain NON-SYMLINK files;
+# (c) root element exactly <testsuite> with ALL FOUR root attributes (tests/errors/failures/
+# skipped) PRESENT — read with `python3 -B` stdlib only (no raw output); (d) fail closed on a
+# missing file, a zero-test suite, or ANY error/failure/skip. core/wire are cross-built: ONE
+# source set reported into TWO platform trees (jvm + js) — each platform tree checked SEPARATELY.
+# EXTRA M4-only check: darkforest.postgres.M4RestoreSpec must carry its DEFAULT-phase testcase
+# token (`phase=default` — the plain `sbt test` phase; the gated seed/verify phases live in
+# tools/engine/m4-restore.sh and are NOT part of this gate), verified with a bounded grep over
+# the XML FILE ONLY (no raw XML output, nothing deleted). Inventory ONLY: no XML is deleted and
+# no existing enforcement/lock/timing is altered.
+verify_m4_xml() {
+  local marker="$1"
+  [[ -f "$marker" ]] || { echo "verify: M4 XML fresh marker '$marker' is absent — failing closed" >&2; return 1; }
+  if [[ -L "$marker" ]]; then echo "verify: M4 XML fresh marker '$marker' is a SYMLINK — failing closed" >&2; return 1; fi
+  command -v python3 >/dev/null 2>&1 \
+    || { echo "verify: python3 is required by the M4 XML attribute check but was not found — failing closed" >&2; return 1; }
+
+  local checked=0
+  local xroot suite x counts t e f sk
+  for xroot in core/jvm core/js wire/jvm wire/js server memory postgres laws; do
+    local -a suites=()
+    case "$xroot" in
+      core/jvm|core/js)
+        suites=(darkforest.core.ManagementSpec
+          darkforest.core.management.ExplanationSpec darkforest.core.ViewFilterSpec
+          darkforest.core.ingest.RichHistorySpec darkforest.core.M4RunInfoSpec
+          darkforest.screen.m4.M4ScreenSpec darkforest.screen.m4.M4JobsScreenSpec) ;;
+      wire/jvm|wire/js)
+        suites=(darkforest.wire.M4CodecSpec darkforest.wire.M4ViewCodecSpec) ;;
+      server)
+        suites=(darkforest.server.M4SessionSpec darkforest.server.M4WorkerSpec
+          darkforest.server.M4WsSessionSpec darkforest.server.M4ReadsSpec
+          darkforest.server.M4ReadsSessionSpec darkforest.server.M4ReadsConfigSpec
+          darkforest.server.M4ServerConfigSpec darkforest.server.PgM4IntegrationSpec) ;;
+      memory)
+        suites=(darkforest.memory.MemoryManageSpec darkforest.memory.MemoryExplanationSpec
+          darkforest.memory.MemoryViewFilterSpec darkforest.memory.MemoryRichHistorySpec) ;;
+      postgres)
+        suites=(darkforest.postgres.PgManagementSpec darkforest.postgres.PgExplanationSpec
+          darkforest.postgres.PgViewFilterSpec darkforest.postgres.PgRichHistorySpec
+          darkforest.postgres.M4RestoreSpec) ;;
+      laws)     suites=(darkforest.laws.M4ConformanceSpec) ;;
+    esac
+    for suite in "${suites[@]}"; do
+      x="$ROOT/$xroot/target/test-reports/TEST-$suite.xml"
+      [[ -f "$x" ]] \
+        || { echo "verify: M4 suite XML '$x' is MISSING (marker taken just before sbt test)" >&2; return 1; }
+      if [[ -L "$x" ]]; then echo "verify: M4 suite XML '$x' is a SYMLINK — failing closed" >&2; return 1; fi
+      [[ "$x" -nt "$marker" ]] \
+        || { echo "verify: M4 suite XML '$x' is NOT strictly fresher than the pre-test marker — refusing a stale named suite" >&2; return 1; }
+      counts="$(python3 -B -c 'import sys, xml.etree.ElementTree as ET
+r = ET.parse(sys.argv[1]).getroot()
+if r.tag != "testsuite":
+    print("BADROOT")
+    sys.exit(1)
+vals = [r.get(k) for k in ("tests", "errors", "failures", "skipped")]
+if any(v is None for v in vals):
+    print("MISSING")
+    sys.exit(1)
+print(" ".join(vals))' "$x" 2>/dev/null)" \
+        || { case "$counts" in
+               BADROOT) echo "verify: M4 suite XML '$x' root element is not <testsuite> — failing closed" >&2; return 1 ;;
+               MISSING) echo "verify: M4 suite XML '$x' lacks a required root attribute (tests/errors/failures/skipped) — failing closed" >&2; return 1 ;;
+               *) echo "verify: M4 suite XML '$x' could not be parsed with the Python standard library (root attributes only)" >&2; return 1 ;;
+             esac; }
+      read -r t e f sk <<<"$counts"
+      [[ "$t" =~ ^[0-9]+$ && "$e" =~ ^[0-9]+$ && "$f" =~ ^[0-9]+$ && "$sk" =~ ^[0-9]+$ ]] \
+        || { echo "verify: M4 suite XML '$x' has non-numeric testsuite attributes" >&2; return 1; }
+      t=$((10#$t)); e=$((10#$e)); f=$((10#$f)); sk=$((10#$sk)) # decimal-safe (no octal)
+      (( t >= 1 )) || { echo "verify: M4 suite '$suite' XML reports ZERO tests" >&2; return 1; }
+      (( e == 0 && f == 0 && sk == 0 )) \
+        || { echo "verify: M4 suite '$suite' XML reports errors=$e failures=$f skipped=$sk" >&2; return 1; }
+      # M4-only: the restore spec's DEFAULT phase must be the one that ran under the plain
+      # unfiltered `sbt test` (bounded grep over the file; no raw output, nothing deleted).
+      if [[ "$suite" == "darkforest.postgres.M4RestoreSpec" ]]; then
+        grep -qF "phase=default" "$x" \
+          || { echo "verify: M4RestoreSpec XML lacks the 'phase=default' testcase token — the gated phases are NOT part of this gate" >&2; return 1; }
+      fi
+      checked=$((checked + 1))
+    done
+  done
+  echo "verify: M4 XML freshness — $checked suite reports strictly fresher than the pre-test marker (non-symlink, expected <testsuite> root, all four attributes present; M4RestoreSpec phase=default token), non-zero, zero errors/failures/skips (python3 -B stdlib only)"
 }
 
 run_laws() {
   [[ -x "$LIFECYCLE" ]] || die "pg-lifecycle.sh is absent or not executable"
   [[ -x "$MUTATION" ]]  || die "mutation-controls.sh is absent or not executable"
+  # Precheck: the bounded guards require GNU timeout — fail closed BEFORE any lock or fixture.
+  command -v timeout >/dev/null 2>&1 || die "verify: GNU timeout is required by the bounded laws guards but was not found — failing closed before lock/fixture"
   mkdir -p "$REPORT_DIR"
+
+  # Overall clock starts HERE (bash builtin — no external process): elapsed INCLUDES the
+  # 600s lock acquisition below, per the deadline directive.
+  SECONDS=0
 
   # Serialization guard (coordinator directive): hold the shared build lock (fd 9 over
   # project/build.properties) for the whole gate — PG lifecycle, mutation controls and the
@@ -138,32 +719,125 @@ run_laws() {
   exec 9<"$ROOT/project/build.properties"
   flock -w 600 9 || { echo "verify: could not acquire build lock on project/build.properties" >&2; exit 1; }
 
-  "$LIFECYCLE" start
-  # Guarantee teardown of the run-owned fixture even on failure.
-  trap "\"$LIFECYCLE\" stop || true" EXIT
+  # Admission (BEFORE any PG start): refuse if the remaining overall budget cannot cover
+  # the three bounded steps plus the teardown reserve plus ONE kill grace (a timeout exits
+  # the whole gate, so one grace suffices). Refusing here means NO fixture was started, so
+  # there is nothing to tear down. Fail closed; never proceeds to launch.
+  local need=$(( STAINLESS_MAX_S + MUTATION_MAX_S + SBT_TEST_MAX_S + TEARDOWN_MARGIN_S + TIMEOUT_GRACE_S ))
+  if (( SECONDS + need > OVERALL_BOUND_S )); then
+    echo "verify: laws admission REFUSED — elapsed ${SECONDS}s (incl. lock wait) + required ${need}s exceeds overall bound ${OVERALL_BOUND_S}s; no fixture started" >&2
+    exit 1
+  fi
+
+  # After the lock and BEFORE any fixture launch / status probe: refuse any
+  # pre-existing tracking (left alone, no auto-clean).
+  refuse_prior_pg_tracking || die "pre-existing PG run tracking (pg.run and/or pg.env) detected — refusing to launch; state left alone (no auto-clean); resolve it manually (verified stop or cleanup)"
+
+  # A failed/partial start exits here (set -e) BEFORE any stop is armed; A's start
+  # path cleans its own run-scoped partial, so a partial start never arms a stop.
+  "$LIFECYCLE" start || die "pg-lifecycle start failed"
+  # Arm the verified teardown ONLY after a successful start. A missing/duplicate/
+  # malformed/symlink post-start state makes record_owned_run fail NONZERO — halt here
+  # and NEVER proceed to use an unexpected fixture (no env sourcing, no gate steps).
+  record_owned_run || die "post-start fixture state invalid — halting; not using this fixture; pointer KEPT"
+  # Safe teardown: single verified attempt (never retried, never swallowed) on
+  # EXIT/INT/TERM; the laws gate's own exit codes are preserved by on_exit.
+  trap on_exit EXIT
+  trap 'trap_signal 130' INT
+  trap 'trap_signal 143' TERM
   [[ -f "$ENV_FILE" ]] || die "pg-lifecycle start did not produce $ENV_FILE"
   set -a; # shellcheck disable=SC1090
   source "$ENV_FILE"; set +a
 
+  # Bounded foreground children ONLY (see the constants block): per-step cap =
+  # min(step maximum, remaining overall budget minus the teardown reserve and the kill
+  # grace); caps stay nonzero integers (rem >= 1, step maxima >= 230). Refusing a step
+  # AFTER the fixture is armed exits nonzero; on_exit performs the single verified stop.
+  # GNU timeout runs each child in its OWN process group and sends TERM at the cap (KILL
+  # after --kill-after=20s): this reaches children still in that group, but a child that
+  # changes its own process group is NOT covered, and the timeout wrapper itself and the
+  # teardown path are unbounded. Never around trap/lifecycle/guard or Docker; never nested
+  # locks; never suppressing a failure (any nonzero rc fails closed).
+  local cap=0 rem=0
+  rem=$(( OVERALL_BOUND_S - SECONDS - TEARDOWN_MARGIN_S - TIMEOUT_GRACE_S ))
+  if (( rem <= 0 )); then
+    echo "verify: refusing Stainless step — remaining overall budget exhausted after ${SECONDS}s (bound ${OVERALL_BOUND_S}s)" >&2
+    exit 1
+  fi
+  cap=$STAINLESS_MAX_S
+  if (( rem < cap )); then cap=$rem; fi
   # 1. Stainless on the exact production decision (fresh; named proofs must be valid).
-  verify_stainless || exit 1
+  #    The bound applies INSIDE verify_stainless, around the child command ONLY — every
+  #    existing check (fresh removal, report existence, six named obligations, invalid/
+  #    unknown summaries) is retained unchanged.
+  verify_stainless "$cap" || exit 1
 
+  rem=$(( OVERALL_BOUND_S - SECONDS - TEARDOWN_MARGIN_S - TIMEOUT_GRACE_S ))
+  if (( rem <= 0 )); then
+    echo "verify: refusing mutation-controls step — remaining overall budget exhausted after ${SECONDS}s (bound ${OVERALL_BOUND_S}s)" >&2
+    exit 1
+  fi
+  cap=$MUTATION_MAX_S
+  if (( rem < cap )); then cap=$rem; fi
   # 2. Scratch-source mutation negative controls (repo sources untouched).
-  "$MUTATION" || exit 1
+  local msc=0
+  timeout --signal=TERM --kill-after=20s "$cap" "$MUTATION" || msc=$?
+  if (( msc != 0 )); then
+    echo "verify: mutation-controls step FAILED or exceeded its ${cap}s bound (rc=$msc) — failing closed" >&2
+    exit 1
+  fi
 
+  rem=$(( OVERALL_BOUND_S - SECONDS - TEARDOWN_MARGIN_S - TIMEOUT_GRACE_S ))
+  if (( rem <= 0 )); then
+    echo "verify: refusing unfiltered root test — remaining overall budget exhausted after ${SECONDS}s (bound ${OVERALL_BOUND_S}s)" >&2
+    exit 1
+  fi
+  cap=$SBT_TEST_MAX_S
+  if (( rem < cap )); then cap=$rem; fi
   # 3. UNFILTERED root aggregate test (gate-compatible; not a partial target). Extra args forwarded.
-  local rc=0
+  #    Timeout bounds the foreground sbt child (and its forked test JVMs while they remain
+  #    in that process group); tee is NOT bounded and a tee failure ALSO fails closed
+  #    (saved PIPESTATUS[1]).
+  #    The FULL PIPESTATUS array is captured ONCE immediately after the pipeline (a bare
+  #    assignment is a command that can reset PIPESTATUS before the second read).
+  # M3-J-R2 (ADDITIVE): fresh XML marker taken JUST BEFORE the unfiltered sbt test — the M3
+  # XML inventory below compares each suite report's mtime against this marker, so a stale
+  # named suite XML can never be accepted. touch only: nothing is deleted, no timing/lock
+  # behavior changes (the marker lives inside REPORT_DIR, never in a source tree).
+  touch "$M3_XML_MARKER" || { echo "verify: could not touch the M3 XML fresh marker — failing closed" >&2; exit 1; }
+  # M4-O2 (ADDITIVE): the M4 XML fresh marker at the SAME point (just before the unfiltered
+  # sbt test; prior XML is NEVER deleted; nothing else about timing/lock behavior changes).
+  touch "$M4_XML_MARKER" || { echo "verify: could not touch the M4 XML fresh marker — failing closed" >&2; exit 1; }
+
+  local rc=0 trc=0
+  local -a pipe_rc
   set +e
-  sbt test "$@" 2>&1 | tee "$ROOT_TEST_LOG"
-  rc=${PIPESTATUS[0]}
+  timeout --signal=TERM --kill-after=20s "$cap" sbt test "$@" 2>&1 | tee "$ROOT_TEST_LOG"
+  pipe_rc=("${PIPESTATUS[@]}")
   set -e
-  if [[ $rc -ne 0 ]]; then
-    echo "verify: unfiltered root test FAILED (rc=$rc); see $ROOT_TEST_LOG" >&2
+  rc=${pipe_rc[0]}
+  trc=${pipe_rc[1]}
+  if [[ $rc -ne 0 || $trc -ne 0 ]]; then
+    echo "verify: unfiltered root test FAILED or exceeded its ${cap}s bound (sbt/timeout rc=$rc, tee rc=$trc); see $ROOT_TEST_LOG" >&2
     exit 1
   fi
 
   # 4. Fresh-result name check (interpreters / discipline / scenarios actually ran).
   verify_names "$ROOT_TEST_LOG" || exit 1
+
+  # 5. M3-J-R2 (ADDITIVE): fresh M3 suite XML inventory — per-platform trees, mtime >= the
+  #    pre-test marker, non-zero suites, zero errors/failures/skips (Python stdlib attributes).
+  verify_m3_xml "$M3_XML_MARKER" || exit 1
+
+  # 6. M4-O2 (ADDITIVE): fresh M4 suite XML inventory — same discipline as step 5, extended to
+  #    the M4 suites (incl. the M4RestoreSpec default-phase token); prior XML never deleted.
+  verify_m4_xml "$M4_XML_MARKER" || exit 1
+
+  # Single verified stop BEFORE any success report: a failed/ambiguous teardown must fail
+  # the gate HERE — "laws gate complete" is NEVER printed on a bad cleanup, and the
+  # run-owned pointer is KEPT for manual recovery (no reset of the failed state).
+  stop_owned_run_once || die "fixture teardown after the laws gate FAILED — failing closed; pointer KEPT"
+
   echo "verify: laws gate complete"
 }
 
@@ -178,5 +852,45 @@ case "${1:-}" in
   laws)   shift; run_laws "$@" ;;
   e2e)    shift; dispatch "$ROOT/e2e/run" "$@" ;;
   reload) shift; dispatch "$ROOT/tools/reload/run" "$@" ;;
-  *) echo "usage: ./verify {laws|e2e|reload} [args...]" >&2; exit 2 ;;
+  scale)  shift; dispatch "$ROOT/tools/scale/run" "$@" ;;
+  # M5 ADDITIVE dispatch (executor F draft — laws/e2e/reload/scale enforcement,
+  # locks, traps, bounds and internals are UNCHANGED above/below).
+  migration)
+    shift
+    (( $# == 0 )) || die "migration takes no arguments (tools/migration/run accepts none)"
+    dispatch "$ROOT/tools/migration/run" ;;
+  release)
+    shift
+    # M5 F9 (ADDITIVE, strict dispatch): the DEFAULT no-argument form is
+    # UNCHANGED (exact F3/F6/F7 behaviour — serial single process, no args).
+    # Two EXPLICIT finite checkpoint modes fit a ~3000 s release into bounded
+    # foreground sessions (~1800 s ceiling): --checkpoint starts ONE fresh
+    # chain and stops after laws at a clean idle PENDING checkpoint (rc 75,
+    # NOT green, seal printed); --continue <basename> <seal64> advances the
+    # SAME chain id (e2e+reload, then scale+migration+final recheck). NO
+    # argument can select/skip/reorder verbs, alter targets, reuse an old run,
+    # resume an arbitrary failure, or retry within a run.
+    case "${1:-}" in
+      "")
+        # F10: the DEFAULT release mode requires EXACTLY zero arguments —
+        # `./verify release "" other` is REFUSED, never silently accepted.
+        (( $# == 0 )) || die "release default mode takes NO arguments (explicit finite-checkpoint modes: --checkpoint | --continue <release-basename> <seal64>)"
+        dispatch "$ROOT/tools/release/run" ;;
+      --checkpoint)
+        (( $# == 1 )) || die "release --checkpoint takes no further arguments"
+        dispatch "$ROOT/tools/release/run" --checkpoint ;;
+      --continue)
+        (( $# == 3 )) || die "release --continue needs EXACTLY <release-basename> <seal64>"
+        [[ "$2" =~ ^m5-release-[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] \
+          || die "release --continue basename malformed (strict m5-release-<UTC>-<pid>)"
+        [[ "$3" =~ ^[0-9a-f]{64}$ ]] \
+          || die "release --continue seal malformed (64 lowercase hex)"
+        dispatch "$ROOT/tools/release/run" --continue "$2" "$3" ;;
+      *) die "release takes no arguments (or EXACTLY --checkpoint / --continue <release-basename> <seal64>)" ;;
+    esac ;;
+  smoke)
+    # STRICTLY separately authorized; the target script fail-closes (BLOCKED by
+    # default). Release NEVER invokes smoke. No environment variable can enable it.
+    shift; dispatch "$ROOT/tools/release/smoke" "$@" ;;
+  *) echo "usage: ./verify {laws|e2e|reload|scale|migration|release|smoke} [args...]" >&2; exit 2 ;;
 esac

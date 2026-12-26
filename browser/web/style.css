@@ -1,25 +1,164 @@
-/* DarkForest M1 screen styling. The production server serves its own compiled
-   bundle under /dark-forest/; this file is the dev-shell stylesheet and the
-   reference for the mounted page's appearance (selectors in browser/contract.md §7). */
+/* DarkForest screen styling — M1 base + M2 progressive forest + M3 plant +
+   M4 control strip, palettes and responsive layout + M6 desktop shell
+   (milestone 6 UI parity; the `.m6-*` shell block at the end replaces the
+   injected draft sheet M6ShellStyles). The production server serves its own
+   compiled bundle under /dark-forest/; this file is the dev-shell stylesheet
+   and the reference for the mounted page's appearance (selectors in
+   browser/contract.md §7 and browser/m4-controls.md).
+
+   THEMES (M4-B2, M6-aligned): six COMPLETE palettes on the same token
+   contract, ALL using the ORIGINAL dashboard colors (darkforest/web/static/
+   style.css data-theme blocks): forest (default; canvas #101817, surface
+   #17231e, toolbar #1b2923, line #394b42, text #ebf3ee, muted #b7c8bf,
+   accent #9de5c8, warning #f3cf83 — the WebGL clear color is the scene
+   palette on the Scala side), gruv-light, gruv-dark, paper, ink, crt. Each
+   theme redefines the --forest-* tokens and color-scheme; every component
+   below consumes the tokens ONLY, so a theme is a real, complete recolor —
+   never a token swap on half the UI. The data-theme attribute is set by
+   M4Palette.apply (persistence: the original darkforest.theme localStorage
+   key, mirrored in UiState). */
+
+* {
+  box-sizing: border-box;
+}
+
+/* The UA [hidden] rule is origin-subordinate to author display rules (the
+   M3 plant defect); the ORIGINAL dashboard's strong global guard wins
+   everywhere, including the M4 time-custom block and hidden clear buttons. */
+[hidden] {
+  display: none !important;
+}
 
 :root {
   color-scheme: dark;
-  --forest-bg: #0a120c;
-  --forest-panel: #101b13;
-  --forest-card: #16241a;
-  --forest-card-selected: #1d3324;
-  --forest-edge: #24382b;
-  --forest-text: #cfe3d4;
-  --forest-muted: #7fa189;
-  --forest-accent: #58c98a;
-  --forest-warn: #d9a441;
+  --forest-bg: #101817;
+  --forest-panel: #17231e;
+  --forest-card: #1b2923;
+  --forest-card-selected: #23382e;
+  --forest-edge: #394b42;
+  --forest-text: #ebf3ee;
+  --forest-muted: #b7c8bf;
+  --forest-accent: #9de5c8;
+  --forest-warn: #f3cf83;
+  --forest-toolbar: #1b2923;
+}
+
+/* forest: explicit, complete (the default :root values above, re-declared so
+   the attribute-driven theme block is real for every palette). */
+:root[data-theme="forest"] {
+  color-scheme: dark;
+  --forest-bg: #101817;
+  --forest-panel: #17231e;
+  --forest-card: #1b2923;
+  --forest-card-selected: #23382e;
+  --forest-edge: #394b42;
+  --forest-text: #ebf3ee;
+  --forest-muted: #b7c8bf;
+  --forest-accent: #9de5c8;
+  --forest-warn: #f3cf83;
+  --forest-toolbar: #1b2923;
+}
+
+/* gruv-light (original Gruvbox light): warm parchment, deep green accents. */
+:root[data-theme="gruv-light"] {
+  color-scheme: light;
+  --forest-bg: #fbf1c7;
+  --forest-panel: #f2e5bc;
+  --forest-card: #f2e5bc;
+  --forest-card-selected: #ebdbb2;
+  --forest-edge: #928374;
+  --forest-text: #282828;
+  --forest-muted: #504945;
+  --forest-accent: #427b58;
+  --forest-warn: #8f3f00;
+  --forest-toolbar: #ebdbb2;
+}
+
+/* gruv-dark (original Gruvbox dark): warm dark, olive/green accents. */
+:root[data-theme="gruv-dark"] {
+  color-scheme: dark;
+  --forest-bg: #282828;
+  --forest-panel: #32302f;
+  --forest-card: #32302f;
+  --forest-card-selected: #3c3836;
+  --forest-edge: #665c54;
+  --forest-text: #ebdbb2;
+  --forest-muted: #bdae93;
+  --forest-accent: #b8bb26;
+  --forest-warn: #fabd2f;
+  --forest-toolbar: #3c3836;
+}
+
+/* paper (original high-contrast light): pure black on white. */
+:root[data-theme="paper"] {
+  color-scheme: light;
+  --forest-bg: #ffffff;
+  --forest-panel: #ffffff;
+  --forest-card: #ffffff;
+  --forest-card-selected: #f0f0f0;
+  --forest-edge: #555555;
+  --forest-text: #000000;
+  --forest-muted: #555555;
+  --forest-accent: #000000;
+  --forest-warn: #000000;
+  --forest-toolbar: #ffffff;
+}
+
+/* ink (original high-contrast dark): pure white on black. */
+:root[data-theme="ink"] {
+  color-scheme: dark;
+  --forest-bg: #000000;
+  --forest-panel: #000000;
+  --forest-card: #000000;
+  --forest-card-selected: #1a1a1a;
+  --forest-edge: #555555;
+  --forest-text: #ffffff;
+  --forest-muted: #aaaaaa;
+  --forest-accent: #ffffff;
+  --forest-warn: #ffffff;
+  --forest-toolbar: #000000;
+}
+
+/* crt (original phosphor): green-on-black terminal. */
+:root[data-theme="crt"] {
+  color-scheme: dark;
+  --forest-bg: #061009;
+  --forest-panel: #061009;
+  --forest-card: #061009;
+  --forest-card-selected: #0d1f12;
+  --forest-edge: #345733;
+  --forest-text: #9dfb85;
+  --forest-muted: #72bd66;
+  --forest-accent: #9dfb85;
+  --forest-warn: #9dfb85;
+  --forest-toolbar: #061009;
+}
+
+html,
+body {
+  /* M4-Y2: disable browser scroll anchoring. A mid-gesture reflow (an
+     indicator/badge/label text change above the viewport) must NEVER nudge the
+     page scroll and shift the canvas rect under a pointer-anchored zoom — that
+     sub-pixel shift, divided by the zoomed-out scale, was the m2-zoom
+     pointer-anchoring world-drift (Y=2.26 > 2). The camera canvas keeps an
+     INVARIANT rect across gestures. */
+  overflow-anchor: none;
 }
 
 body {
   margin: 0;
   background: var(--forest-bg);
   color: var(--forest-text);
-  font: 14px/1.45 system-ui, sans-serif;
+  /* M6: the ORIGINAL dashboard font stack (Fira Sans / Fira Code per
+     html[data-font]; token defined in the M6 shell block below). */
+  font: 15px/1.5 var(--m6-font);
+}
+
+/* Accessible focus: every interactive element gets a visible ring on the
+   theme accent (roving treeitem traversal included). */
+:focus-visible {
+  outline: 2px solid var(--forest-accent);
+  outline-offset: 2px;
 }
 
 .darkforest-screen {
@@ -31,6 +170,45 @@ body {
   padding: 16px;
 }
 
+/* ---- M4-Y2: desktop two-column workspace (>= 900px) with an INVARIANT
+   camera canvas. The forest (canvas + band list) owns the LEFT column and
+   STICKS at the top while the controls / inspector / jobs / notices grow and
+   scroll in the RIGHT column — so the canvas never moves out from under
+   pointer/wheel gestures even as jobs / history / claim badges / toolbar grow
+   (the m2-zoom offscreen-canvas + wheel-miss + pointer-drift family). The
+   forest is ALONE in its column, so sticking never overlaps the right column
+   (no click interception). The span makes the sticky area as tall as the
+   right column, so the canvas stays pinned through the whole scroll. Narrow
+   screens (< 900px) keep the single-column flow; < 640px keeps the original
+   mobile layout. ---- */
+@media (min-width: 900px) {
+  .darkforest-screen {
+    display: grid;
+    /* LEFT column (forest/canvas) is the WIDE one: the frozen clip-edge
+     * evidence samples a gap-control band at x >= 760px, so the canvas MUST
+     * stay wider than ~761 CSS px or that band falls off-canvas (gap.total=0).
+     * 2fr:1fr at a 1280px viewport yields an ~820px canvas (comfortable margin
+     * over the 761px floor) with the controls/inspector/jobs in the ~410px
+     * right column. The forest still owns the sticky left column (invariant
+     * canvas); only the split ratio changed. */
+    grid-template-columns: minmax(340px, 2fr) minmax(300px, 1fr);
+    align-items: start;
+    max-width: 1280px;
+    gap: 16px;
+  }
+  #forest {
+    grid-column: 1;
+    grid-row: 1 / span 40;
+    align-self: start;
+    position: sticky;
+    top: 12px;
+    z-index: 2;
+  }
+  .darkforest-screen > :not(#forest) {
+    grid-column: 2;
+  }
+}
+
 .connection {
   font-size: 12px;
   color: var(--forest-muted);
@@ -38,7 +216,16 @@ body {
 .connection[data-connection="connected"] { color: var(--forest-accent); }
 .connection[data-connection="disconnected"] { color: var(--forest-warn); }
 
-.toolbar { display: flex; gap: 8px; min-height: 0; }
+/* Toolbars stay COMPACT (the camera canvas keeps its target): small type,
+   modest padding, wrapping; touch targets are lifted to 44 px below without
+   inflating the strip's visual weight. */
+.toolbar {
+  display: flex;
+  gap: 8px;
+  min-height: 0;
+  flex-wrap: wrap;
+  align-items: center;
+}
 .toolbar .control { color: var(--forest-muted); font-size: 12px; }
 
 .forest {
@@ -68,7 +255,8 @@ body {
 }
 .card:hover { border-color: var(--forest-accent); }
 .card:focus-visible { outline: 2px solid var(--forest-accent); outline-offset: 2px; }
-.card[data-selected="true"] {
+.card[data-selected="true"],
+.card[aria-selected="true"] {
   background: var(--forest-card-selected);
   border-color: var(--forest-accent);
 }
@@ -92,10 +280,43 @@ body {
   padding: 12px;
 }
 
+/* Inspector summary pane: .inspector-summary is the OUTER container (the
+   selection line and the M4 run-info block are siblings); the INNER div
+   keeps BOTH .summary and .summary-selection so .summary carries only the
+   selection sentence. font-size cascade preserved from the pre-M4 layout. */
+.inspector-summary { font-size: 13px; }
 .summary { font-size: 13px; }
+.summary-selection { color: var(--forest-text); }
+
+/* M4-B4: the bounded PUBLIC run summary (RunInfo) rendered in the inspector
+   — label/value rows of escaped text only (never raw JSON, never innerHTML). */
+.run-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  border-top: 1px solid var(--forest-edge);
+  padding-top: 8px;
+}
+.run-info-row {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.run-info-label {
+  color: var(--forest-muted);
+  flex: 0 0 auto;
+  min-width: 72px;
+}
+.run-info-value { color: var(--forest-text); }
 
 .history { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
 .history-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: baseline;
   font-family: ui-monospace, monospace;
   font-size: 12px;
   color: var(--forest-muted);
@@ -103,6 +324,24 @@ body {
   padding-left: 8px;
   overflow-wrap: anywhere;
 }
+/* M4-B4 rich history row structure: time / kind / bounded data + explain seam.
+   The `data-history-row` selector and the kind label are preserved fixtures. */
+.history-row-time { color: var(--forest-muted); flex: 0 0 auto; }
+.history-row-kind { color: var(--forest-accent); flex: 0 0 auto; }
+.history-row-data { flex: 1 1 100%; color: var(--forest-muted); }
+.history-explain {
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+.history-explain:hover { border-color: var(--forest-accent); }
+.history-explain:focus-visible { outline: 2px solid var(--forest-accent); outline-offset: 2px; }
 
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
@@ -126,7 +365,1974 @@ body {
   color: var(--forest-warn);
 }
 
+/* ---- M2 progressive forest (additive; M1 rules above are unchanged) ---- */
+
+.m2-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.m2-controls .control {
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font: inherit;
+  cursor: pointer;
+  min-width: 44px; /* touch target */
+}
+.m2-controls .control:hover { border-color: var(--forest-accent); }
+.m2-controls .control:focus-visible { outline: 2px solid var(--forest-accent); outline-offset: 2px; }
+
+.progressive { position: relative; display: flex; flex-direction: column; gap: 4px; }
+
+.indicators { display: flex; gap: 8px; align-items: center; }
+.indicators .new-root {
+  background: var(--forest-accent);
+  color: var(--forest-panel);
+  border: none;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+.indicators .new-root:focus-visible { outline: 2px solid var(--forest-text); outline-offset: 2px; }
+.indicators .scrolled { font-size: 12px; color: var(--forest-warn); }
+.indicators .scrolled::before { content: "scrolled: " attr(data-value); }
+
+/* The camera canvas target stays CLEAR: block-level, full width, no
+   overlay except the pointer-events:none marquee box; the accessible band
+   list renders below it (never on top of the gesture surface). */
+.progressive-canvas {
+  width: 100%;
+  height: 320px;
+  display: block;
+  touch-action: none; /* the camera owns pointer gestures */
+}
+
+.band-list { display: flex; flex-direction: column; gap: 4px; }
+.band-list .card { min-height: 48px; }
+.band-list .card:focus-visible { outline: 2px solid var(--forest-accent); outline-offset: 2px; }
+
+/* Aggregate count/activity (accessible representation of an aggregate row:
+   no GL label, no badge — the counts live here). */
+.aggregate-info {
+  font-size: 12px;
+  color: var(--forest-muted);
+}
+.aggregate-info:empty { display: none; }
+
+/* The progressive surface is reachable and interactive: the region owns the
+   gestures (threshold-based drag never swallows clicks) and the band list is
+   the real, keyboard-accessible representation. */
+.progressive { touch-action: none; }
+.band-list .card { cursor: pointer; }
+
+.history-paging {
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font: inherit;
+  cursor: pointer;
+  margin-right: 8px;
+}
+.history-paging:hover:not(:disabled) { border-color: var(--forest-accent); }
+.history-paging:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.m2-notice { color: var(--forest-warn); }
+
+/* ---- M3 plant form (browser/m3-contract.md §5) ---- */
+
+.m3-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.control.plant {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  background: var(--forest-panel);
+}
+.plant .plant-title { font-size: 13px; color: var(--forest-muted); }
+.plant .plant-options { display: flex; gap: 6px; flex-wrap: wrap; }
+.plant .plant-option {
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+.plant .plant-option:hover { border-color: var(--forest-accent); }
+.plant .plant-option:focus-visible { outline: 2px solid var(--forest-accent); outline-offset: 2px; }
+.plant .plant-option[data-selected="true"] {
+  border-color: var(--forest-accent);
+  background: var(--forest-accent);
+  color: var(--forest-panel);
+}
+.plant .plant-submit {
+  background: var(--forest-accent);
+  color: var(--forest-panel);
+  border: none;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+.plant .plant-submit:focus-visible { outline: 2px solid var(--forest-text); outline-offset: 2px; }
+.plant .plant-submit:disabled { opacity: 0.45; cursor: not-allowed; }
+.plant .plant-status { font-size: 12px; color: var(--forest-muted); display: flex; gap: 10px; flex-wrap: wrap; }
+.plant .plant-status:empty { display: none; }
+.plant .plant-reason { color: var(--forest-warn); }
+
+/* M3-G-R3 defect fix (independent e2e 21:55:37Z, 21/22): the scoped
+   [hidden] override (kept for the historical record; the strong global
+   [hidden] guard above now covers every region). */
+.control.plant[hidden],
+.control.plant [hidden],
+[data-region="plant"][hidden],
+[data-region="plant"] [hidden],
+.m3-controls[hidden] { display: none !important; }
+
+/* ---- M4 control strip (browser/m4-controls.md) ---- */
+
+/* The M4 strip is a .toolbar (compact, wrapping); every control inside it
+   is a 44 px touch target with the theme tokens. */
+.m4-controls { gap: 6px; }
+.m4-controls .control {
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  min-height: 44px;
+  min-width: 44px;
+}
+.m4-controls .control:hover { border-color: var(--forest-accent); }
+
+/* Search: the authorized-run search field + clear (original #run-search /
+   #clear-search identity; "/" focuses). */
+.m4-search { display: flex; gap: 6px; align-items: center; flex: 1 1 220px; min-width: 180px; }
+.m4-search-label { font-size: 12px; color: var(--forest-muted); }
+.m4-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 8px 12px;
+  font: inherit;
+  font-size: 13px;
+}
+.m4-search-input::placeholder { color: var(--forest-muted); }
+.m4-search-input:focus-visible { outline: 2px solid var(--forest-accent); outline-offset: 1px; }
+
+/* Workspace / outcome / activity filter groups: toggle chips (role=checkbox
+   for outcome/activity, aria-pressed for workspaces). Checked (shown) uses
+   the accent; excluded (unchecked) stays muted with a dashed edge. */
+.m4-workspaces,
+.m4-filter-group { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.m4-workspace[aria-pressed="false"],
+.m4-filter-option[aria-checked="false"] {
+  border-style: dashed;
+  color: var(--forest-muted);
+}
+.m4-workspace[aria-pressed="true"],
+.m4-filter-option[aria-checked="true"] {
+  border-color: var(--forest-accent);
+}
+.m4-failed-only .control[aria-pressed="true"],
+.m4-unclaimed-only .control[aria-pressed="true"],
+.m4-marquee .control[aria-pressed="true"],
+.m4-multi-select .control[aria-pressed="true"] {
+  background: var(--forest-accent);
+  color: var(--forest-panel);
+  border-color: var(--forest-accent);
+}
+
+/* Time range: closed select + the original custom range fields
+   (datetime-local, validated on apply; errors are role=alert). */
+.m4-time-range { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.m4-time-label { font-size: 12px; color: var(--forest-muted); }
+.m4-time-select {
+  min-height: 44px;
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12px;
+}
+.m4-time-custom { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.m4-time-custom-label { font-size: 12px; color: var(--forest-muted); }
+.m4-time-input {
+  min-height: 44px;
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12px;
+}
+.m4-time-error {
+  font-size: 12px;
+  color: var(--forest-warn);
+  min-height: 0;
+}
+.m4-time-error:empty { display: none; }
+
+/* Palettes: six closed options (aria-pressed); the active one is filled. */
+.m4-palette { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+.m4-palette-option[aria-pressed="true"] {
+  background: var(--forest-accent);
+  color: var(--forest-panel);
+  border-color: var(--forest-accent);
+}
+
+/* Summary + reset (original #filter-summary / #clear-filters identity). */
+.m4-summary { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.m4-filter-summary {
+  font-size: 12px;
+  color: var(--forest-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Marquee overlay: the live selection rectangle (canvas-local + region
+   offset). Purely visual — picking resolves through the drawn card rects;
+   pointer-events stay NONE so the camera/click targets are never blocked. */
+.marquee-box {
+  position: absolute;
+  border: 1px dashed var(--forest-accent);
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 3;
+}
+/* The style binding hides the box when no gesture is live (display:none);
+   [data-marquee] stays the honest e2e probe of the gesture state. */
+.marquee-box[data-marquee="false"] { display: none; }
+
+/* M4 announcements (role=status kinds). OWN classes ONLY — the M4 areas no
+   longer carry the shared `.notice` base class, so the frozen legacy notice
+   selector `.notice:not(.m2-notice)` resolves to EXACTLY the M1 notice area.
+   The `.notice` base layout rules (min-height/font-size/color) are carried
+   here verbatim so the visual style is unchanged. */
+.m4-notice,
+.m4-jobs-notice {
+  min-height: 20px;
+  font-size: 13px;
+  color: var(--forest-warn);
+}
+
+/* ---- Responsive / indented mobile (M4: narrow below 640 px, the
+   ORIGINAL dashboard's mobile breakpoint; the app also indents rows via
+   the .narrow class and inline depth margins) ---- */
+
 @media (max-width: 640px) {
-  .darkforest-screen { padding: 10px; }
+  .darkforest-screen { padding: 10px; gap: 10px; }
   .card { min-height: 48px; }
+  .toolbar { gap: 6px; }
+  .toolbar .control { font-size: 12px; }
+  /* Full-width search on narrow screens; chips wrap to whole rows. */
+  .m4-search { flex-basis: 100%; }
+  .m4-workspaces,
+  .m4-filter-group,
+  .m4-palette,
+  .m4-time-custom { flex-basis: 100%; }
+  .m4-time-select { flex: 1 1 auto; }
+  .m4-time-input { flex: 1 1 40%; }
+  .indicators .new-root { min-height: 44px; }
+  /* M4-B4: run summary + rich history stay readable on a narrow screen —
+     label/value rows wrap, the bounded data line takes the full width. */
+  .run-info-label { min-width: 64px; }
+  .run-info-row { flex-wrap: wrap; }
+  .history-row-data { flex-basis: 100%; }
+  .history-explain { flex: 0 0 auto; }
+}
+
+/* Touch targets: every interactive control is at least 44 px in BOTH
+   dimensions on coarse pointers (the original M2 min-width rule, extended
+   to the M4 strip, history paging and new-root indicator). */
+@media (pointer: coarse) {
+  .m2-controls .control,
+  .m4-controls .control,
+  .actions button,
+  .history-paging,
+  .history-explain,
+  .plant .plant-option,
+  .plant .plant-submit,
+  .indicators .new-root {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .m4-search-input,
+  .m4-time-select,
+  .m4-time-input { min-height: 44px; }
+}
+
+/* Reduced motion: the app already snaps the camera; the shell adds no
+   animations of its own — keep transitions off for sensitivity. */
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+/* ---- M4 jobs surface (browser/m4-jobs.md, M4-K1) ----
+   The guarded management / my-claims / explanation panels. Token-only
+   consumption (every theme recolors it completely); stable selectors from
+   the closed darkforest.screen.m4.M4JobsScreen vocabulary; mobile-first
+   wrapping and 44px coarse-pointer targets like the rest of the surface. */
+.m4-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--forest-panel);
+  border: 1px solid var(--forest-edge);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.m4-jobs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.m4-jobs-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--forest-text);
+}
+
+.m4-manage-buttons,
+.m4-claims-controls,
+.m4-manage-confirm-buttons {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.m4-jobs .control {
+  background: var(--forest-card);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.m4-jobs .control:hover:not(:disabled) { border-color: var(--forest-accent); }
+.m4-jobs .control:focus-visible {
+  outline: 2px solid var(--forest-accent);
+  outline-offset: 2px;
+}
+.m4-jobs .control:disabled {
+  color: var(--forest-muted);
+  cursor: default;
+  opacity: 0.6;
+}
+
+.m4-manage-excluded,
+.m4-manage-note {
+  color: var(--forest-muted);
+  font-size: 12px;
+}
+
+.m4-manage-review-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--forest-warn);
+  border-radius: 6px;
+  padding: 8px;
+  background: var(--forest-card);
+}
+
+.m4-manage-review-heading {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--forest-warn);
+}
+
+.m4-manage-targets,
+.m4-job-results,
+.m4-claim-list,
+.m4-explain-warning-list,
+.m4-explain-evidence-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.m4-manage-target,
+.m4-job-target,
+.m4-claim {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: var(--forest-card);
+  border: 1px solid var(--forest-edge);
+  font-size: 12px;
+}
+
+.m4-manage-target-id,
+.m4-job-target-id,
+.m4-claim-id { font-weight: 600; color: var(--forest-text); }
+
+.m4-manage-target-rev,
+.m4-job-target-rev,
+.m4-claim-rev,
+.m4-job-replayed,
+.m4-job-refused { color: var(--forest-muted); }
+
+.m4-job-refused { color: var(--forest-warn); }
+
+.m4-job {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 8px;
+}
+
+.m4-job-head {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 12px;
+}
+
+.m4-job-action { font-weight: 600; color: var(--forest-accent); }
+
+.m4-job-target-outcome { color: var(--forest-text); }
+.m4-job-target-jobstate { color: var(--forest-muted); }
+
+.m4-claims-status,
+.m4-jobs-status,
+.m4-explain-status {
+  font-size: 12px;
+  color: var(--forest-muted);
+}
+
+.m4-explain-report {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  padding: 8px;
+  background: var(--forest-card);
+  font-size: 12px;
+}
+
+.m4-explain-report-heading,
+.m4-explain-warnings-heading,
+.m4-explain-evidence-heading {
+  font-weight: 600;
+  color: var(--forest-text);
+}
+
+.m4-explain-summary { color: var(--forest-text); white-space: pre-wrap; }
+.m4-explain-warning,
+.m4-explain-evidence { color: var(--forest-muted); }
+.m4-explain-more { color: var(--forest-warn); }
+
+/* Narrow screens (mobile): the jobs panels stack full-width; rows wrap. */
+@media (max-width: 640px) {
+  .m4-jobs { padding: 8px; }
+  .m4-manage-buttons,
+  .m4-claims-controls,
+  .m4-manage-confirm-buttons { flex-basis: 100%; }
+  .m4-manage-target,
+  .m4-job-target,
+  .m4-claim { flex-basis: 100%; }
+}
+
+/* Touch targets: every interactive jobs control is at least 44 px in BOTH
+   dimensions on coarse pointers (the same rule as the M4 strip). */
+@media (pointer: coarse) {
+  .m4-jobs .control {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   M5 ISOLATED DEMO (server/m5-demo.md §4.1; [M5-DEMO-CREATOR-20261224-0859]
+   decision 1). Scoped to .df-demo-* classes ONLY — the demo shell reuses this
+   same stylesheet, and nothing here may leak into the normal/private stack.
+   NOT authentication: an isolated mock demo identity for the Dark Forest
+   demo only; the private deployment stays fail-closed with no picker.
+   --------------------------------------------------------------------------- */
+.df-demo-picker {
+  max-width: 26rem;
+  margin: 12vh auto 0;
+  padding: 1.5rem 2rem;
+  border: 1px solid var(--forest-edge);
+  border-radius: 10px;
+  background: var(--forest-card);
+  color: var(--forest-text);
+}
+
+.df-demo-title {
+  margin-top: 0;
+  font-size: 1.1rem;
+}
+
+.df-demo-note {
+  color: var(--forest-muted);
+  font-size: 12px;
+  margin: 4px 0 12px;
+}
+
+.df-demo-error {
+  color: var(--forest-warn);
+  font-size: 12px;
+  margin: 4px 0;
+}
+
+.df-demo-status {
+  color: var(--forest-muted);
+  font-size: 12px;
+  margin: 4px 0;
+}
+
+.df-demo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.df-demo-label {
+  font-size: 12px;
+  color: var(--forest-text);
+}
+
+.df-demo-select {
+  min-height: 36px;
+  padding: 6px 8px;
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  font-size: 13px;
+}
+
+/* Touch targets: the demo select is at least 44 px on coarse pointers (the
+   same rule as the M4 strip). */
+@media (pointer: coarse) {
+  .df-demo-select { min-height: 44px; }
+}
+
+/* L2: the demo picker BAR — an INDEPENDENT strip in NORMAL document flow at the
+   top of the body (never an overlay: non-obstructive at small AND large widths).
+   The bar lives ALONGSIDE the full app once a demo account is bound; the inner
+   picker card styles are overridden to a slim flex row. Scoped .df-demo-* ONLY. */
+.df-demo-bar {
+  padding: 8px 14px;
+  background: var(--forest-panel);
+  border-bottom: 1px solid var(--forest-edge);
+}
+
+.df-demo-bar .df-demo-picker--bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.df-demo-bar .df-demo-picker--bar .df-demo-note { margin: 0; }
+
+.df-demo-bar .df-demo-picker--bar .df-demo-field {
+  flex-direction: row;
+  align-items: center;
+  margin: 0;
+}
+
+.df-demo-bar .df-demo-select { min-width: 180px; }
+
+@media (max-width: 640px) {
+  .df-demo-bar .df-demo-select { min-width: 0; flex: 1 1 140px; }
+}
+/* ---- M6 brand marks (GENERATED BLOCK — do not hand-edit) ----
+   The six ORIGINAL project logo marks darkforest/web/static/logos/darkforest/
+   <theme>.png, embedded as CSS data URIs on the .m6-logo background via the
+   --m6-logo theme variable (no extra assets, no server changes). Mechanical
+   base64 transform of the source PNGs; verified 2026-12-25: all six marks share
+   an identical alpha mask and are painted in a single color equal to the theme
+   text token, so a shared alpha mask would be pixel-equivalent if shrinking
+   this block ever matters. Provenance: 192x192 RGBA PNGs, unchanged.
+   ---------------------------------------------------------------------- */
+:root {
+  --m6-logo: url("data:image/png;base64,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");
+}
+:root[data-theme="gruv-light"] {
+  --m6-logo: url("data:image/png;base64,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");
+}
+:root[data-theme="gruv-dark"] {
+  --m6-logo: url("data:image/png;base64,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");
+}
+:root[data-theme="paper"] {
+  --m6-logo: url("data:image/png;base64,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");
+}
+:root[data-theme="ink"] {
+  --m6-logo: url("data:image/png;base64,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");
+}
+:root[data-theme="crt"] {
+  --m6-logo: url("data:image/png;base64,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");
+}
+/* =========================================================================
+   M6 DESKTOP SHELL (milestone 6 — pre-cutover UI parity).
+
+   Parity reference: the ORIGINAL dashboard (darkforest/web/static/index.html
+   + style.css; reference capture docs/images/themes/forest.png). These rules
+   REPLACE the injected draft sheet (M6ShellStyles.scala — disabled in a
+   followup): same `.m6-*` class vocabulary, real stylesheet home.
+
+   Layout contract (original): full-height flex column — masthead on the page
+   background; the compact toolbar / filter / status strip sits at the TOP of
+   the GRAPH column (panel chrome, rounded border, toolbar tone, no padded
+   diagnostics); the camera canvas is full-height and unobstructed below it;
+   a 10px panel gap to the resizable inspector column; below 760px the
+   original stacked narrow flow.
+
+   Accessible synchronized row view: `.darkforest-screen.m6[data-list-view=
+   "true"]` restores the band list (frozen 320px canvas + fully interactive,
+   scrollable rows below it, no clipping). The default desktop keeps the
+   graph full-height with NO visible duplicate list: the list stays mounted,
+   focusable and screen-reader exposed but is clipped out of the visual flow
+   and pointer-inert — never a fake 1px click target over the canvas.
+   ========================================================================= */
+
+/* Dashboard typography: the ORIGINAL `darkforest.font` preference tokens
+   (html[data-font] via M4Palette.applyFont). */
+:root {
+  --m6-font: "Fira Sans", system-ui, sans-serif;
+  /* Alias of the ORIGINAL dashboard font variable so WebGL/scene-side
+     consumers of --dashboard-font resolve to the same stack. */
+  --dashboard-font: var(--m6-font);
+}
+:root[data-font="monospace"] {
+  --m6-font: "Fira Code", ui-monospace, monospace;
+}
+
+.darkforest-screen.m6 {
+  display: flex;
+  flex-direction: column;
+  /* The frozen M4-Y2 >=900px rule sets align-items:start on
+     .darkforest-screen; in this flex column that shrank the masthead,
+     control strip and workspace to content width. The M6 shell always
+     stretches full width. */
+  align-items: stretch;
+  gap: 0;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  height: 100dvh;
+  font-family: var(--m6-font);
+  background: var(--forest-bg);
+  color: var(--forest-text);
+}
+
+/* ---- Brand masthead (original .masthead/.brand parity) ---- */
+.m6-masthead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 14px clamp(12px, 3vw, 32px);
+  flex: 0 0 auto;
+}
+.m6-brand {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  align-items: center;
+  column-gap: 4px;
+  min-width: 0;
+}
+/* The brand mark is the per-theme ORIGINAL logo PNG (data URI on the
+   --m6-logo theme variable, generated block above). */
+.m6-logo {
+  display: block;
+  width: 52px;
+  height: 52px;
+  background: var(--m6-logo) center / contain no-repeat;
+}
+/* Bridge while the masthead still renders the inline stroked SVG inside
+   .m6-logo: the background carries the mark, so any inner stroke is
+   suppressed (the element is reported as an empty decorative node). */
+.m6-logo :where(path, circle) {
+  stroke: none;
+  fill: none;
+}
+.m6-brand-text { min-width: 0; }
+.m6-brand-title {
+  margin: 0;
+  font-size: clamp(18px, 3vw, 24px);
+  font-weight: 700;
+  line-height: 1.25;
+}
+.m6-brand-quote {
+  margin: 3px 0 0;
+  color: var(--forest-muted);
+  font-size: 14px;
+  font-style: italic;
+  overflow-wrap: anywhere;
+}
+.m6-masthead-actions {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* The frozen [data-connection] readout restyled as the original "Live" pill. */
+.m6-masthead .connection {
+  display: grid;
+  align-items: center;
+  min-block-size: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--forest-edge);
+  border-radius: 20px;
+  background: var(--forest-panel);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.m6-icon-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 28px;
+  block-size: 28px;
+  min-block-size: 0;
+  padding: 0;
+  border: 1px solid var(--forest-edge);
+  border-radius: 50%;
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  cursor: pointer;
+}
+.m6-icon-btn:hover { border-color: var(--forest-accent); }
+
+/* ---- Settings dialog (original #theme-dialog parity) ---- */
+.m6-settings-host { display: contents; }
+/* Original #theme-dialog parity: 350px wide, bounded height, scrollable. */
+.m6-settings {
+  inline-size: min(350px, calc(100% - 24px));
+  max-block-size: min(680px, calc(100dvh - 24px));
+  border: 1px solid var(--forest-edge);
+  border-radius: 10px;
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  padding: 16px;
+  overflow: auto;
+}
+.m6-settings::backdrop { background: rgba(0, 0, 0, 0.55); }
+.m6-settings-title { margin: 0 0 8px; font-size: 16px; }
+.m6-settings fieldset {
+  border: 0;
+  margin: 4px 0;
+  padding: 4px 8px;
+}
+.m6-settings legend {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--forest-text);
+  padding: 0 4px;
+}
+/* Palette choices as stacked radio rows (original .theme-options labels):
+   pseudo bullet via aria-pressed, active row background, larger type. */
+.m6-settings .m4-palette {
+  display: grid;
+  gap: 2px;
+  padding: 2px 0;
+}
+.m6-settings .m4-palette-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 12px;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  color: var(--forest-text);
+  font-size: 15px;
+  text-align: left;
+  cursor: pointer;
+}
+.m6-settings .m4-palette-option:hover,
+.m6-settings .m4-palette-option[aria-pressed="true"] {
+  background: var(--forest-card);
+}
+.m6-settings .m4-palette-option::before {
+  content: "\25CB"; /* ○ */
+  flex: none;
+  inline-size: 1.2em;
+  text-align: center;
+  font-size: 14px;
+  color: var(--forest-muted);
+}
+.m6-settings .m4-palette-option[aria-pressed="true"]::before {
+  content: "\25CF"; /* ● */
+  color: var(--forest-accent);
+}
+.m6-font-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 12px;
+  border-radius: 5px;
+  font-size: 15px;
+  cursor: pointer;
+}
+.m6-font-option:hover { background: var(--forest-card); }
+.m6-font-option input {
+  accent-color: var(--forest-accent);
+}
+.m6-settings-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+.m6-settings-done {
+  background: var(--forest-accent);
+  color: var(--forest-panel);
+  border: none;
+  border-radius: 6px;
+  padding: 6px 16px;
+  min-height: 44px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* ---- Filter dialog (original dialog/#filter-dialog parity, style.css:878):
+   480px (max 90vw), bounded scrollable height, dark backdrop, vertically
+   stacked checkbox rows with aria-checked marks, visible keyboard-reachable
+   Done. ---- */
+.m6-filter-dialog {
+  inline-size: min(480px, 90vw);
+  max-block-size: min(680px, calc(100dvh - 24px));
+  padding: 0;
+  border: 1px solid var(--forest-edge);
+  border-radius: 12px;
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  overflow: hidden;
+}
+.m6-filter-dialog::backdrop { background: #05100ccb; }
+/* The nested frozen #m6-filters strip becomes the scrollable options body. */
+.m6-filter-dialog #m6-filters,
+.m6-filter-dialog .m6-filter-row {
+  min-block-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 16px 0;
+}
+.m6-filter-dialog .m4-workspaces,
+.m6-filter-dialog .m4-filter-group,
+.m6-filter-dialog .m4-time-range,
+.m6-filter-dialog .m4-time-custom,
+.m6-filter-dialog .m4-failed-only,
+.m6-filter-dialog .m4-unclaimed-only,
+.m6-filter-dialog .m4-marquee,
+.m6-filter-dialog .m4-multi-select {
+  display: grid;
+  gap: 2px;
+}
+/* Vertically stacked 44px rows; the state mark comes from aria-checked /
+   aria-pressed (the controls themselves stay visible and focusable). */
+.m6-filter-dialog .m4-filter-option,
+.m6-filter-dialog .m4-workspace,
+.m6-filter-dialog .m4-time-select,
+.m6-filter-dialog .m4-time-input {
+  width: 100%;
+  min-height: 44px;
+  text-align: left;
+}
+.m6-filter-dialog [role="checkbox"],
+.m6-filter-dialog .m4-filter-option,
+.m6-filter-dialog .m4-workspace {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  font-size: 14px;
+}
+.m6-filter-dialog [role="checkbox"]:hover,
+.m6-filter-dialog .m4-filter-option:hover,
+.m6-filter-dialog .m4-workspace:hover { background: var(--forest-card); }
+.m6-filter-dialog [role="checkbox"]::before,
+.m6-filter-dialog .m4-filter-option::before,
+.m6-filter-dialog .m4-workspace::before {
+  content: "\25CB"; /* ○ unchecked */
+  flex: none;
+  inline-size: 1.2em;
+  text-align: center;
+  font-size: 15px;
+  color: var(--forest-muted);
+}
+.m6-filter-dialog [aria-checked="true"]::before,
+.m6-filter-dialog [aria-pressed="true"]::before {
+  content: "\2713"; /* ✓ checked */
+  color: var(--forest-accent);
+  font-weight: 700;
+}
+.m6-filter-dialog fieldset {
+  border: 1px solid var(--forest-edge);
+  border-radius: 7px;
+  margin: 0 0 10px;
+  padding: 2px 8px 5px;
+}
+.m6-filter-dialog legend { font-weight: 600; }
+.m6-filter-dialog footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--forest-edge);
+  background: var(--forest-panel);
+}
+.m6-filter-done {
+  background: var(--forest-accent);
+  color: var(--forest-bg);
+  border: none;
+  border-radius: 7px;
+  padding: 6px 16px;
+  min-height: 44px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+/* Footer secondary buttons (Show all etc.) get the theme control look; the
+   Done button keeps the primary mint. */
+.m6-filter-dialog footer button:not(.m6-filter-done) {
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 7px;
+  min-height: 44px;
+  padding: 6px 12px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+/* Height-limited responsive dialog: proper flex column so the footer (Done /
+   Show all) is ALWAYS visible in view — only the options body scrolls. */
+.m6-filter-dialog {
+  display: flex;
+  flex-direction: column;
+}
+.m6-filter-dialog > :is(header, footer) { flex: 0 0 auto; }
+.m6-filter-dialog footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+}
+.m6-filter-dialog #m6-filters,
+.m6-filter-dialog .m6-filter-row {
+  flex: 1 1 auto;
+  min-block-size: 0;
+}
+/* Native closed state stays native (no author display when closed). */
+.m6-filter-dialog:not([open]) { display: none; }
+
+/* ---- G7 polish ---- */
+
+/* Inspector initially closed until the first selection (B toggles
+   `details-folded` on the workspace or `hidden` on the column): the graph
+   column then takes the FULL available space (the hidden column also works
+   via the frozen [hidden] guard). */
+.m6-workspace.details-folded .m6-inspector-col,
+.m6-workspace[data-inspector="closed"] .m6-inspector-col,
+.m6-workspace.details-folded .m6-resizer,
+.m6-workspace[data-inspector="closed"] .m6-resizer { display: none; }
+
+/* Expand control in the inspector head (original #expand-inspector parity:
+   transparent chip, accent text, compact). */
+.m6-inspector-head button {
+  margin-inline-start: auto;
+  border-color: transparent;
+  background: transparent;
+  color: var(--forest-accent);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px;
+}
+.m6-inspector-head button:hover {
+  background: var(--forest-card);
+  border-color: transparent;
+}
+
+/* De-duplication ([M7-NEW-TREE-WEBGL-20261226]): the WebGL-drawn planner
+   tile IS the real visible entry point and the sr-only proxy's [hidden]
+   state is linked to its intersection, so while the tile intersects the
+   viewport the toolbar plant opener is redundant and MUST stay hidden
+   (new tests: no toolbar opener while the tile intersects; it toggles
+   back on precisely when the proxy is hidden — offscreen, list mode, or
+   unauthorized — so there is never a duplicate AND never a missing
+   entry). NEVER hidden in list mode (no control hiding there). */
+.darkforest-screen.m6:not([data-list-view="true"]):has(.m6-planner:not([hidden]))
+  .m6-toolbar [data-action="open-plant"] { display: none; }
+
+/* Mobile: pack the toolbar into three rows incl. search (smaller gaps and
+   padding; 44px targets kept) instead of four with an orphan details row. */
+@media (max-width: 760px) {
+  .m6-toolbar { padding: 6px 8px 0; gap: 4px 5px; }
+  .m6-toolbar .control { padding: 6px 7px; }
+  /* Closed inspector on mobile: the graph fills the freed height. The
+     screen (.m6) is an ANCESTOR of the workspace, so scope from the screen;
+     list mode is excluded (frozen 320px canvas there); with the inspector
+     OPEN the 240px floor from the block above is preserved. Flexible with a
+     sensible responsive minimum, not the list fallback. */
+  .m6-workspace.details-folded .m6-forest-col { flex: 1 1 auto; }
+  .darkforest-screen.m6:not([data-list-view="true"])
+    .m6-workspace.details-folded .progressive-canvas {
+    flex: 1 1 auto;
+    height: auto;
+    min-block-size: 230px;
+  }
+}
+
+/* Tiny unstyled native buttons (notably Clear filters) join the theme
+   controls; inside the status row they keep the original transparent
+   accent-text look. */
+.darkforest-screen.m6 button:not([class]),
+.m6-filter-dialog button:not([class]) {
+  background: var(--forest-panel);
+  color: var(--forest-accent);
+  border: 1px solid var(--forest-edge);
+  border-radius: 7px;
+  min-height: 44px;
+  padding: 6px 11px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.m6-statusrow button:not([class]) {
+  background: transparent;
+  border-color: transparent;
+  min-height: 44px;
+}
+
+/* [M7-NEW-TREE-WEBGL-20261226]: the per-theme monochrome glyph filter
+   rules are REMOVED — the visible planner is drawn by the WebGL renderer
+   now; the DOM proxy carries no glyph (see the sr-only rule below). */
+
+/* ---- G9 FINAL: trailing cascade authority, NARROW ONLY ----
+   The base .m6-toolbar rules sit AFTER the earlier narrow media block in
+   this file and overrode it (4 rows + ~56px shift). These trailing rules
+   re-assert the three-row packing at <=760px with screen-scoped specificity
+   (desktop and every other selector untouched). At 390px the groups pack
+   as: row 1 search (full width); row 2 Filters + Collapse all + Failed runs
+   (~300px + small gaps); row 3 List + zoom group (-, level, +) + Reset +
+   details toggle; natural wrap below that. Every action stays visible with
+   >=44px targets. */
+@media (max-width: 760px) {
+  .darkforest-screen.m6 .m6-toolbar {
+    padding: 6px 8px 0;
+    gap: 4px 6px;
+  }
+  /* Physical controls ONLY: the wrapper divs (.control.m4-search /
+     .control.m4-failed-only) keep their unboxed padding:0 / min-height:0 —
+     the previous .control form re-gave them 44px + 12px padding (~19.5px
+     extra toolbar height in r14). Three rows and >=44px buttons kept. */
+  .darkforest-screen.m6 .m6-toolbar :is(button, input, select).control {
+    padding: 6px 7px;
+    min-height: 44px;
+  }
+  .darkforest-screen.m6 .m6-toolbar .m4-search { flex: 1 1 100%; }
+  .darkforest-screen.m6 .m6-zoom { gap: 3px; }
+  .darkforest-screen.m6 .m6-zoom-level { min-width: 4ch; padding: 0 3px; }
+}
+
+/* ---- Control strip: toolbar row + collapsible filter row + plant dock +
+   status row (compact; the frozen .toolbar/.m4-controls chip styling is
+   reused inside the rows). ---- */
+.m6-controls {
+  flex: 0 0 auto;
+  background: var(--forest-toolbar);
+}
+/* Primary mount: the strip is the TOP of the forest panel (graph column). */
+.m6-forest-col > .m6-controls {
+  border-bottom: 1px solid var(--forest-edge);
+}
+/* Transition bridge: while the strip is still a full-width sibling above the
+   workspace, it carries its own panel chrome. */
+.darkforest-screen.m6 > .m6-controls {
+  border: 1px solid var(--forest-edge);
+  border-radius: 12px;
+}
+.m6-toolbar {
+  padding: 9px 14px 0;
+  gap: 6px 12px;
+}
+.m6-toolbar .toolbar { min-height: 0; }
+/* Reference toolbar typography: bold 14px buttons, 44px high, tight. */
+.m6-toolbar .control {
+  font-size: 14px;
+  font-weight: 600;
+  padding: 6px 11px;
+  border-radius: 7px;
+}
+.m6-toolbar .m4-search-label { font-size: 13px; font-weight: 600; }
+/* The frozen .m4-controls .control chip border boxes the WRAPPER divs
+   (search group, failed/unclaimed toggles, filter groups) AROUND the real
+   inputs/buttons. In the M6 strip those wrappers are layout groups: no
+   outer box, no reserved chip height — the inner controls keep theirs. */
+.m6-controls .control.m4-search,
+.m6-controls .control.m4-failed-only,
+.m6-controls .control.m4-unclaimed-only,
+.m6-controls .control.m4-time-range,
+.m6-controls .control.m4-workspaces,
+.m6-controls .control.m4-palette,
+.m6-controls .control.m4-marquee,
+.m6-controls .control.m4-multi-select {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  min-height: 0;
+}
+/* Original #run-search cap: the field never grows past 26rem (~416px). */
+.m6-toolbar .m4-search-input { max-inline-size: 26rem; }
+/* Original #toggle-details parity: square 44px icon button. */
+.m6-toolbar [data-action="toggle-details"] {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 44px;
+  padding: 0;
+}
+/* Compact single-row action bar (claim/release/etc.), wraps when narrow. */
+.m6-claim-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.m6-primary-controls { display: contents; }
+.m6-filter-row { padding: 0 14px 8px; }
+.m6-controls .m3-controls { padding: 0 14px 8px; }
+.m6-statusrow {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 12px;
+  padding: 0 14px;
+  color: var(--forest-muted);
+  font-size: 13px;
+}
+.m6-statusrow .m4-summary { flex: 1 1 auto; }
+.m6-statusrow .m4-filter-summary { font-size: 13px; }
+
+/* Zoom group (original .zoom-controls / #zoom-level parity). */
+.m6-zoom {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 4px;
+}
+.m6-zoom .control { padding: 6px 8px; }
+.m6-zoom-level {
+  display: grid;
+  place-items: center;
+  min-width: 4.25ch;
+  padding: 0 5px;
+  border-block: 1px solid var(--forest-edge);
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Forest help (original .forest-help summary + absolutely positioned
+   .help-content popover). */
+.m6-forest-help { margin-inline-start: auto; }
+.m6-forest-help > summary {
+  min-height: 44px;
+  padding: 11px 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--forest-accent);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.m6-forest-help > summary:hover { background: var(--forest-card); }
+.m6-help-content {
+  position: absolute;
+  z-index: 5;
+  inset-inline-end: 8px;
+  top: calc(100% + 6px);
+  inline-size: min(390px, calc(100% - 16px));
+  max-block-size: calc(100dvh - 180px);
+  overflow: auto;
+  padding: 12px;
+  color: var(--forest-text);
+  background: var(--forest-toolbar);
+  border: 1px solid var(--forest-edge);
+  border-radius: 8px;
+  box-shadow: 0 10px 24px #0007;
+}
+.m6-help-content p { margin: 0; }
+.m6-help-content p + p { margin-top: 8px; }
+
+/* ---- Workspace: graph column + width separator + inspector column ---- */
+.m6-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  gap: 0;
+  padding: 0 clamp(8px, 2vw, 22px) 12px;
+}
+.m6-forest-col {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--forest-edge);
+  border-radius: 12px;
+  background: var(--forest-panel);
+  overflow: hidden;
+}
+.m6-forest-col .forest {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+/* Same legacy bleed on #forest itself (frozen #forest id rule: align-self
+   start + sticky top): the M6 graph column keeps the canvas block
+   stretched and statically positioned (no clipping, no sticky offset). */
+.m6-forest-col > #forest {
+  align-self: stretch;
+  position: relative;
+  top: auto;
+  z-index: auto;
+}
+/* Default desktop: the camera canvas fills the graph column. overflow
+   hidden keeps the camera-panned planner tile inside the canvas area.
+   (Screen-scoped: the screen root IS `.m6`.) */
+.darkforest-screen.m6 .progressive {
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+/* ---- [M7-NEW-TREE-WEBGL-20261226] Planner PROXY: the visible planner
+   tile is drawn by the WebGL renderer (which also draws its visible
+   focus ring). The app keeps a NATIVE, visually hidden, accessible
+   keyboard/AT button .m6-planner[data-action=open-planner] (no children),
+   shown semantically only while the GL tile intersects the viewport and
+   the plant flow is authorized. Minimal screen-reader-only clipping:
+   1px, out of flow, invisible, pointer-inert — NO visible duplicate DOM
+   tile, no sizing impact, no overflow (any stale children F3 has not yet
+   dropped stay clipped away). The global [hidden] guard
+   (display:none !important) still hides the proxy whenever the app hides
+   it (offscreen / list mode / unauthorized); the toolbar open-plant
+   fallback is shown ONLY then (de-dup rule above hides it while the tile
+   intersects). Keyboard focus is unaffected
+   by pointer-events:none; NO CSS focus ring here — the renderer draws
+   the visible one. ---- */
+.darkforest-screen.m6 .m6-planner {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  background: transparent;
+  pointer-events: none; /* keyboard/AT only; the GL tile owns pointers */
+}
+
+/* ---- Plant dock inside the inspector (original #plant-panel parity):
+   full-width vertical labeled choices + full-width primary action,
+   no clipping inside the scrollable column. ---- */
+.m6-inspector-col .plant,
+#m3-plant {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.plant .plant-title { font-weight: 600; }
+.plant .plant-options {
+  display: grid;
+  gap: 6px;
+}
+.plant .plant-option {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  text-align: left;
+}
+.plant .plant-submit {
+  width: 100%;
+  min-height: 44px;
+}
+.darkforest-screen.m6 .progressive-canvas {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+.m6-notices {
+  flex: 0 0 auto;
+  padding: 0 14px;
+}
+/* Empty notice areas must not reserve a strip: the canvas fills the column. */
+.m6-notices .notice,
+.m6-notices .m4-notice,
+.m6-notices .m4-jobs-notice { min-height: 0; }
+/* The selection/status diagnostic stays aria-live (role=status) for screen
+   readers but is visually collapsed; genuine warnings (.notice/.m2-notice/
+   jobs notice) keep their visible text. */
+.m6-notices .m4-notice {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+/* Width separator (original #resize-details grip parity). */
+.m6-resizer {
+  flex: 0 0 10px;
+  display: grid;
+  place-items: center;
+  cursor: col-resize;
+  touch-action: none;
+  color: var(--forest-muted);
+}
+.m6-resizer::after {
+  content: "";
+  width: 1px;
+  height: 18px;
+  border-radius: 1px;
+  background: currentColor;
+  box-shadow: -3px 0 currentColor, 3px 0 currentColor;
+}
+.m6-resizer:hover { color: var(--forest-accent); }
+
+/* Inspector column (column chrome only — internal details/history CSS is
+   owned by M6Inspector). */
+.m6-inspector-col {
+  /* Original inspector width contract; B's inline --m6-inspector-w still
+     wins for separator resizing (its 360px seed until B reseeds ~24vw). */
+  flex: 0 0 var(--m6-inspector-w, clamp(280px, 24vw, 60vw));
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--forest-edge);
+  border-radius: 12px;
+  background: var(--forest-panel);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.m6-inspector-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 15px;
+}
+.m6-inspector-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.m6-inspector-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+}
+/* The column carries the panel chrome inside the column. */
+.m6-inspector-col .inspector {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+}
+
+/* ---- Accessible row list: hidden by default on the graph surface ---- */
+/* The list stays mounted, focusable and screen-reader exposed, but is
+   clipped out of the visual flow and pointer-inert (NOT a click target). */
+.darkforest-screen.m6 .band-list {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+/* Diagnostics: the visible "scrolled" readout is clipped out of the visual
+   flow but STAYS in the a11y tree (the [data-indicator="scrolled"]
+   [data-value] probe element remains for e2e and screen readers). */
+.darkforest-screen.m6 .indicators .scrolled {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+/* ---- Synchronized row view ([data-list-view="true"]): the frozen 320px
+   canvas plus the fully interactive, scrollable band list below it. ---- */
+.darkforest-screen.m6[data-list-view="true"] .m6-forest-col {
+  overflow-y: auto;
+}
+.darkforest-screen.m6[data-list-view="true"] .m6-controls {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+/* F5: the LIST replaces the graph — the progressive surface fills the
+   column and the band list scrolls inside it. (The former rule here was
+   `.darkforest-screen.m6[data-list-view="true"] .m6 .progressive`, an
+   IMPOSSIBLE selector: the screen root IS `.m6` and can never be its own
+   descendant, so it never matched.) */
+.darkforest-screen.m6[data-list-view="true"] .progressive {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+/* F5: the canvas occupies NO visible space in list view — absolutely
+   positioned inside .progressive (position:relative), visibility:hidden,
+   pointer-events:none. It keeps a REAL laid-out rect (inset:0 of the
+   region) so rect-based virtualization/picking geometry stays honest;
+   it never reserves flow space and the rows own the full height. */
+.darkforest-screen.m6[data-list-view="true"] .progressive-canvas {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  flex: 0 0 auto;
+  visibility: hidden;
+  pointer-events: none;
+}
+.darkforest-screen.m6[data-list-view="true"] .band-list {
+  position: static;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  clip-path: none;
+  pointer-events: auto;
+  /* Full-height, internally scrollable rows (the real scroll drives the
+     virtual window). */
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* ---- B REAL-7: explicit List card grid (2 rows, no overflow) — scoped to
+   the synchronized row view ONLY ([data-list-view="true"]: opened list OR
+   the WebGL-disabled fallback). Graph/default view, the frozen 320px
+   strip, M1 rows and every palette/layout surface elsewhere are UNTOUCHED.
+   Row 1: heading spans cols 1..2; row 2: aggregate counts (col 1), the
+   detailed human status and the claim badge inline to the right; the fold
+   control owns the last column across both rows (>=28px button).
+   minmax(0,1fr) + min-width:0 keep narrow ellipsis safe; flex-shrink:0
+   stops the column squeezing cards into overflow; overflow:hidden ends the
+   claim-badge spill; the strong global [hidden] guard still hides (no
+   display is set on card children here); the native focus-visible outline
+   and the compact card height (<= 80px pitch) are preserved. ---- */
+.darkforest-screen.m6[data-list-view="true"] .band-list .card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.darkforest-screen.m6[data-list-view="true"] .band-list .card-heading {
+  grid-column: 1 / 3;
+  grid-row: 1;
+  min-width: 0;
+}
+.darkforest-screen.m6[data-list-view="true"] .band-list .aggregate-info {
+  grid-column: 1;
+  grid-row: 2;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.darkforest-screen.m6[data-list-view="true"] .band-list .m6-list-status {
+  grid-column: 1;
+  grid-row: 2;
+  min-width: 0;
+}
+.darkforest-screen.m6[data-list-view="true"] .band-list .claim-badge {
+  grid-column: 2;
+  grid-row: 2;
+  justify-self: end;
+  min-width: 0;
+  margin-top: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.darkforest-screen.m6[data-list-view="true"] .band-list .claim-badge:empty {
+  display: none;
+}
+.darkforest-screen.m6[data-list-view="true"] .band-list .fold-control {
+  grid-column: 3;
+  grid-row: 1 / 3;
+  align-self: center;
+}
+.darkforest-screen.m6[data-list-view="true"] .band-list .fold-control button {
+  min-width: 28px;
+  min-height: 28px;
+}
+
+/* ---- Short desktop viewports (original max-height 559px parity) ---- */
+@media (max-height: 559px) and (min-width: 761px) {
+  .darkforest-screen.m6 { height: auto; }
+  .m6-workspace { min-height: 520px; }
+}
+
+/* ---- Narrow screens (< 760px, the ORIGINAL breakpoint): stacked flow ---- */
+@media (max-width: 760px) {
+  .darkforest-screen.m6 {
+    height: auto;
+    min-height: 100dvh;
+  }
+  .m6-masthead { padding: 10px clamp(12px, 3vw, 32px); }
+  .m6-workspace {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .m6-resizer { display: none; }
+  /* The graph column sizes to content so the camera canvas KEEPS a usable
+     height even when the wrapped control strip grows (the old 7/4 split
+     left ~169px); the inspector takes the remainder and the page scrolls
+     vertically — every control stays reachable (List/Plant/reset/...),
+     nothing hidden. List-view mode still gets the frozen 320px canvas
+     (higher-specificity rule). */
+  .m6-forest-col { flex: 0 0 auto; }
+  .darkforest-screen.m6 .progressive-canvas { flex: 0 0 240px; height: 240px; }
+  .m6-inspector-col { flex: 1 1 auto; min-height: 220px; }
+  /* Toolbar compaction values live ONCE in the consolidated tail block
+     (max-width 760px) below — single cascade authority. */
+  .m6-zoom-level { min-width: 4ch; padding: 0 3px; }
+  .m6-filter-row { padding: 0 10px 8px; }
+  .m6-statusrow { padding: 0 10px; }
+  .m6-notices { padding: 0 10px; }
+}
+
+/* ---- M7 zoom slider (draft m7-drafts/zoom.css promoted). Inserted by F3
+   between + and Reset in .m2Controls (`.toolbar.m2-controls.m6-zoom`):
+     .m6-zoom-slider-group > label.m6-zoom-slider-label ("Zoom")
+       + input.control.m6-zoom-slider[type=range][data-action=zoom-slider]
+   Domain min=0 max=1000 step=1, PIECEWISE to percent: [0,150] -> [5,20]
+   (5 + v*0.1), [150,850] -> [20,130] (20 + (v-150)*110/700),
+   [850,1000] -> [130,800] (130 + (v-850)*670/150). The 100% default sits
+   at v=659, i.e. the owner sets --m7-fill:65.9% on the input as the
+   colored filled portion (it must also keep value <-> camera synced both
+   ways; smooth continuous track, no snapping). Tokens used are defined on
+   :root and in every [data-theme] block of this file. The M6ShellStyles
+   injected sheet (M6Inspector.css) is scoped to inspector/history rules
+   and shares no selector with .m6-zoom — no cascade conflict. ---- */
+
+.m6-zoom .m6-zoom-slider-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  flex: 0 1 auto; /* never squeeze the sibling chips */
+}
+
+.m6-zoom .m6-zoom-slider-label {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--forest-text);
+  white-space: nowrap;
+  cursor: default;
+}
+
+/* Input box: no padding/border/margin of its own; the track is the only
+   visual. Flexible width: 180-230px where the row allows. */
+.m6-zoom input[data-action="zoom-slider"] {
+  appearance: none;
+  -webkit-appearance: none;
+  inline-size: clamp(180px, 16vw, 230px);
+  padding: 0;
+  border: none;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+  accent-color: var(--forest-accent);
+  touch-action: none; /* smooth drag; the group owns the gesture */
+}
+/* The M6 narrow tail block gives `.darkforest-screen.m6 .m6-toolbar
+   :is(button, input, select).control` 6px 7px padding + min-height, which
+   OUTSPECIFIES the base slider selector. Re-assert the zero-chrome box
+   (padding/border/background) with a higher-specificity selector so the
+   track stays the only visual everywhere. */
+.darkforest-screen.m6 .m6-toolbar .m6-zoom input.control[data-action="zoom-slider"] {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+/* Chromium/WebKit: filled portion left of the thumb via owner-set
+   --m7-fill (65.9% = the 100% default; neutral fallback before first
+   sync). */
+.m6-zoom input[data-action="zoom-slider"]::-webkit-slider-runnable-track {
+  block-size: 6px;
+  border-radius: 3px;
+  background: linear-gradient(
+    to right,
+    var(--forest-accent) 0 var(--m7-fill, 65.9%),
+    var(--forest-edge) var(--m7-fill, 65.9%) 100%
+  );
+}
+.m6-zoom input[data-action="zoom-slider"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: 18px;
+  block-size: 18px;
+  margin-block-start: -6px; /* center the thumb on the 6px track */
+  border-radius: 50%;
+  border: 2px solid var(--forest-panel);
+  background: var(--forest-accent);
+}
+
+/* Firefox: native progress pseudo fills to the thumb in accent. */
+.m6-zoom input[data-action="zoom-slider"]::-moz-range-track {
+  block-size: 6px;
+  border-radius: 3px;
+  background: var(--forest-edge);
+}
+.m6-zoom input[data-action="zoom-slider"]::-moz-range-progress {
+  block-size: 6px;
+  border-radius: 3px;
+  background: var(--forest-accent);
+}
+.m6-zoom input[data-action="zoom-slider"]::-moz-range-thumb {
+  inline-size: 18px;
+  block-size: 18px;
+  border-radius: 50%;
+  border: 2px solid var(--forest-panel);
+  background: var(--forest-accent);
+}
+
+/* Focus: ring around the whole control (the UA ring on a bare range can
+   hug only the track). */
+.m6-zoom input[data-action="zoom-slider"]:focus-visible {
+  outline: 2px solid var(--forest-accent);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+/* Pressed feedback. */
+.m6-zoom input[data-action="zoom-slider"]:active::-webkit-slider-thumb {
+  background: var(--forest-card-selected);
+  border-color: var(--forest-accent);
+}
+.m6-zoom input[data-action="zoom-slider"]:active::-moz-range-thumb {
+  background: var(--forest-card-selected);
+  border-color: var(--forest-accent);
+}
+
+/* % readout: FIXED explicit box width for 1-3 digits + "%" (tabular-nums
+   already on), so the box NEVER resizes mid-drag (99% -> 100% cannot
+   shift the slider). Wins over the base .m6-zoom-level and the narrow
+   tail-block 4ch/0 3px declarations. */
+.darkforest-screen.m6 .m6-zoom .m6-zoom-level {
+  width: calc(4ch + 10px);
+  min-width: calc(4ch + 10px);
+  inline-size: calc(4ch + 10px);
+  min-inline-size: calc(4ch + 10px);
+  box-sizing: border-box;
+  padding: 0 5px;
+}
+
+/* Narrow / mobile (<=760px, the ORIGINAL breakpoint; the 390px pack):
+   row 1 keeps - [%] + Reset TOGETHER (the slider group is ordered LAST so
+   Reset is never orphaned onto its own row); row 2 gives the slider the
+   full available width without squeezing the chips. The M6 tail block
+   already applies the 44px/compact treatment to `:is(button, input,
+   select).control`. */
+@media (max-width: 760px) {
+  /* M7 r2 REAL fix: display:contents dissolves the zoom wrapper so its
+     children (- [%] + Reset + the slider group) become DIRECT toolbar
+     flex items — row 3 can then interleave the details toggle and Plant
+     (orders in the F17 block below). The wrapper's own gap/align rules
+     stop applying; the toolbar gap (4px) governs. */
+  .darkforest-screen.m6 .m6-zoom { display: contents; }
+  .darkforest-screen.m6 .m6-zoom-slider-group {
+    order: 4; /* after row 3 (- [%] + Reset details Plant): alone on the
+                 last row at full available width */
+    flex: 1 1 100%; /* full available row, nothing squeezed */
+    min-height: 44px;
+    gap: 6px;
+  }
+  .darkforest-screen.m6 .m6-zoom input[data-action="zoom-slider"] {
+    inline-size: auto;
+    flex: 1 1 auto;
+    min-inline-size: 120px;
+  }
+  .darkforest-screen.m6 .m6-zoom .m6-zoom-slider-label {
+    font-size: 13px;
+    flex: 0 0 auto;
+  }
+  .darkforest-screen.m6 .m6-zoom-level {
+    flex: 0 0 auto; /* keep the % readout readable next to the slider */
+  }
+}
+
+/* ---- M7 F17 mobile compact toolbar (<=760px; the 390x844 REAL failure:
+   the graph started at y520 with an ORPHANED details-toggle row).
+   Deterministic packing (flex order; DOM order otherwise):
+     row 1  search (full width — the existing tail rule is kept);
+     row 2  Filters + Collapse all + Failed runs + List (natural order 0);
+     row 3  Plant + details toggle (order 1) + the zoom group (order 2:
+            - [%] + Reset stay together, slider is its own full-width
+            sub-row inside .m6-zoom via the order:1 rule above);
+     row 4  the slider sub-row (full available width).
+   Masthead trimmed (quote collapsed, 40px mark, tight padding) so the
+   brand stays but the graph top lands well under ~320px at 390x844.
+   44px touch targets kept; desktop untouched. ---- */
+@media (max-width: 760px) {
+  .darkforest-screen.m6 .m6-masthead {
+    padding: 6px clamp(12px, 3vw, 32px);
+    gap: 6px 12px;
+  }
+  .darkforest-screen.m6 .m6-brand {
+    grid-template-columns: 40px minmax(0, 1fr);
+  }
+  .darkforest-screen.m6 .m6-logo {
+    inline-size: 40px;
+    block-size: 40px;
+  }
+  .darkforest-screen.m6 .m6-brand-title { font-size: 18px; }
+  /* Nonessential masthead excess: the Berkeley quote collapses on narrow;
+     the brand (mark + title) and the Live pill / settings stay. */
+  .darkforest-screen.m6 .m6-brand-quote { display: none; }
+  /* An empty DSL toolbar div must not reserve a phantom gap. */
+  .darkforest-screen.m6 .m6-toolbar > .toolbar:empty { display: none; }
+  /* Row 3 (explicit order, r2 REAL): - [%] + Reset + details toggle +
+     Plant (when visible) together; the slider group (order 4) follows
+     alone at full width. Row 2 keeps Filters/Collapse/Failed/List;
+     measured r2 usage x17..327 leaves the 42px end gap unused — row 3
+     fits with ~130px slack at 390px, so nothing spills. Both Plant
+     variants (visible / [hidden]) are safe: hidden simply drops out. */
+  .darkforest-screen.m6 .m6-toolbar [data-action="zoom-out"],
+  .darkforest-screen.m6 .m6-toolbar .m6-zoom-level,
+  .darkforest-screen.m6 .m6-toolbar [data-action="zoom-in"],
+  .darkforest-screen.m6 .m6-toolbar [data-action="zoom-reset"],
+  .darkforest-screen.m6 .m6-toolbar [data-action="toggle-details"] {
+    order: 3;
+  }
+  .darkforest-screen.m6 .m6-toolbar .m6-plant-open { order: 4; }
+  /* The % readout keeps its tall bordered look now that the dissolved
+     zoom wrapper no longer stretches it. */
+  .darkforest-screen.m6 .m6-toolbar .m6-zoom-level {
+    align-self: stretch;
+  }
+  /* Tighter column gaps so rows 2/3 fit 390px without wrapping. */
+  .darkforest-screen.m6 .m6-toolbar { gap: 4px 4px; }
+}
+/* Sub-480 tightening (the 390px phone class): slightly smaller chip type
+   and padding so row 2 (Filters+Collapse+Failed+List) and row 3
+   (Plant+details+zoom) each fit one line; 44px heights kept. */
+@media (max-width: 480px) {
+  .darkforest-screen.m6 .m6-toolbar :is(button, input, select).control {
+    padding: 6px 6px;
+    font-size: 13px;
+  }
+}
+
+/* Coarse pointers: >=44px target, larger visual thumb for touch. */
+@media (pointer: coarse) {
+  .m6-zoom input[data-action="zoom-slider"] { min-block-size: 44px; }
+  .m6-zoom input[data-action="zoom-slider"]::-webkit-slider-thumb {
+    inline-size: 28px;
+    block-size: 28px;
+    margin-block-start: -11px;
+  }
+  .m6-zoom input[data-action="zoom-slider"]::-moz-range-thumb {
+    inline-size: 28px;
+    block-size: 28px;
+  }
+}
+
+/* ---- M7 remaining pass (F5 mobile list sizing, F12/F17 idle inspector,
+   F12/F15 toolbar legibility + pressed/focus, F11/F18 owner wrap, F3
+   hidden-selection alert, F4 claim owner/hint). Token-only; desktop graph
+   layout untouched; R3 mobile compact toolbar retained as-is. ---- */
+
+/* F5 mobile: the page scrolls in list view, so the row list needs a
+   BOUNDED height for its internal (virtual-window-driving) scroll to
+   exist; the WebGL-missing fallback rides the same [data-list-view=true]
+   rules and stays usable. */
+@media (max-width: 760px) {
+  .darkforest-screen.m6[data-list-view="true"] .band-list {
+    flex: 0 0 auto;
+    min-block-size: 320px;
+    max-block-size: 70dvh;
+  }
+}
+
+/* F12/F17 mobile idle: with NO selection (F3 binds [data-m7-idle="true"]
+   on .m6-workspace) the inspector column collapses and the graph consumes
+   the free space (not just the 240px floor). A selection (or plant flow —
+   F3 clears the attribute) restores the usable inspector; desktop keeps
+   the retained inspector untouched. */
+@media (max-width: 760px) {
+  .darkforest-screen.m6 .m6-workspace[data-m7-idle="true"] .m6-inspector-col,
+  .darkforest-screen.m6 .m6-workspace[data-m7-idle="true"] .m6-resizer {
+    display: none;
+  }
+  .darkforest-screen.m6 .m6-workspace[data-m7-idle="true"] .m6-forest-col {
+    flex: 1 1 auto;
+  }
+  .darkforest-screen.m6 .m6-workspace[data-m7-idle="true"] .progressive-canvas {
+    flex: 1 1 auto;
+    height: auto;
+    min-block-size: 240px;
+  }
+}
+
+/* F12/F15 toolbar: the search LABEL stays fully visible (never wrapped or
+   clipped) and the input keeps a readable minimum so the placeholder is
+   not cut; pressed (aria-pressed) fills for List and Failed runs; tactile
+   :active feedback; explicit focus rings. */
+.darkforest-screen.m6 .m6-toolbar .m4-search-label {
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.darkforest-screen.m6 .m6-toolbar .m4-search-input {
+  min-inline-size: 9rem;
+}
+.darkforest-screen.m6 .m6-toolbar .control:active:not(:disabled) {
+  background: var(--forest-card-selected);
+}
+.darkforest-screen.m6 .m6-toolbar .control:focus-visible {
+  outline: 2px solid var(--forest-accent);
+  outline-offset: 2px;
+}
+/* Persistent pressed state wins over the tactile :active flash. */
+.darkforest-screen.m6 .m6-toolbar .m6-list-view[aria-pressed="true"],
+.darkforest-screen.m6 .m6-toolbar .m4-failed-only .control[aria-pressed="true"],
+.darkforest-screen.m6 .m6-toolbar .m4-unclaimed-only .control[aria-pressed="true"],
+.darkforest-screen.m6 .m6-toolbar .m4-marquee .control[aria-pressed="true"],
+.darkforest-screen.m6 .m6-toolbar .m4-multi-select .control[aria-pressed="true"] {
+  background: var(--forest-accent);
+  color: var(--forest-panel);
+  border-color: var(--forest-accent);
+}
+
+/* F11/F18 owner wrap: long owner names / identity segments WRAP in the
+   inspector (never clip or push the pane); list rows keep their compact
+   single-line ellipsis (the B REAL-7 grid) and the live depth indent is
+   untouched (branch semantics preserved). NOTE: M6ShellStyles serves
+   M6Inspector.css AFTER this sheet — if E ever sets white-space on
+   .m6-identity/.m6-status-line, hers wins; flagged for integration. */
+.darkforest-screen.m6 .m6-identity {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.darkforest-screen.m6 .m6-status-line,
+.darkforest-screen.m6 .m6-status-note {
+  overflow-wrap: anywhere;
+}
+
+/* F3 warning: the hidden-selection alert (role=alert,
+   [data-testid="hidden-selection"]) stays VISIBLE in graph AND list view
+   (it must survive opening History): un-clipped, wrapping target text +
+   its Reveal/Clear actions, no overlap. F3 must mount it as a DIRECT
+   child of .m6-notices — NOT inside the clipped .m4-notice div (whose
+   inline clip in graph mode would hide any child). */
+.darkforest-screen.m6 .m6-notices [data-testid="hidden-selection"] {
+  position: static;
+  inline-size: auto;
+  block-size: auto;
+  overflow: visible;
+  clip-path: none;
+  white-space: normal;
+  pointer-events: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--forest-warn);
+  border-radius: 8px;
+  background: var(--forest-panel);
+  color: var(--forest-warn);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.darkforest-screen.m6 .m6-notices [data-testid="hidden-selection"] button {
+  background: var(--forest-panel);
+  color: var(--forest-text);
+  border: 1px solid var(--forest-edge);
+  border-radius: 6px;
+  min-height: 44px;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.darkforest-screen.m6 .m6-notices [data-testid="hidden-selection"] button:hover {
+  border-color: var(--forest-accent);
+}
+.darkforest-screen.m6 .m6-notices [data-testid="hidden-selection"] button:focus-visible {
+  outline: 2px solid var(--forest-accent);
+  outline-offset: 2px;
+}
+
+/* F4 claim surfaces: the owner and the refresh hint stay legible on every
+   palette (accent owner, readable muted hint; both wrap safely). */
+.darkforest-screen.m6 .m7-claim-owner {
+  color: var(--forest-accent);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.darkforest-screen.m6 .m7-claim-refresh-hint {
+  color: var(--forest-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }

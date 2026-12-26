@@ -73,6 +73,10 @@ export class CoordinatedWatcher {
 
   async start() {
     await this.#snapshotClasses().then((fresh) => { this.snapshot = fresh; });
+    // RE-CHECK stopped AFTER the await: stop() during the snapshot must never be
+    // defeated by a LATE ARM (a watcher installed after stop() would fire forever
+    // on a torn-down run).
+    if (this.stopped) return;
     this.armed = true;
     const dirs = ["browser/src", "wire/src", "core/src", "server/src"]
       .map((d) => path.join(this.root, d))
@@ -80,6 +84,13 @@ export class CoordinatedWatcher {
     for (const dir of dirs) {
       const w = watch(dir, { recursive: true }, () => this.#onChange());
       this.watchers.push(w);
+    }
+    // A stop() landing DURING the install loop must still close what was made.
+    if (this.stopped) {
+      for (const w of this.watchers) {
+        try { w.close(); } catch {}
+      }
+      this.watchers = [];
     }
   }
 
@@ -99,6 +110,12 @@ export class CoordinatedWatcher {
   async compileOnce() {
     this.compiling = true;
     const before = await this.#logText().catch(() => "");
+    // A stop() landing during the log read must prevent the LATE COMPILE WRITE:
+    // never send a build command to a session that is being torn down.
+    if (this.stopped) {
+      this.compiling = false;
+      return;
+    }
     const baseline = countMarkers(before);
     try {
       this.sbtProc.stdin.write(`${COMPILE_COMMAND}\n`);
@@ -127,7 +144,11 @@ export class CoordinatedWatcher {
     // edit during them queues as pendingChange instead of starting an overlapping
     // compile; compiles stay strictly serialized against reload completion.
     try {
-      if (!settled) {
+      if (this.stopped) {
+        // Stopped mid-compile: NO late reload actions (redefine RPC, structural
+        // restart) — the run is tearing down; the event is observability only.
+        await this.#event({ kind: "compile-abandoned", detail: "stop landed mid-compile; no reload actions" });
+      } else if (!settled) {
         await this.#event({ kind: "compile-timeout", detail: "no sbt completion sentinel within 600s" });
       } else if (failed) {
         // Failed compilation: the healthy app keeps running; nothing is reloaded.

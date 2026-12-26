@@ -23,8 +23,11 @@ class HttpRoutesSpec extends FunSuite:
     }
   }
 
-  test("ingest is an honest M1 boundary: 401 without credential, 501 with it") {
-    // Token configured: wrong/missing bearer ⇒ 401, correct bearer ⇒ 501 (never silent drop).
+  test("ingest gates: 401 without credential; 501 fallback ONLY for non-IngestStore stacks") {
+    // M3: the real producer boundary (auth-first / size / strict parse / atomic accept / 204)
+    // is exercised in IngestHttpSpec with an IngestStore-capable stack (server/m3-ingest.md).
+    // THIS stack's TestForest is NOT an IngestStore, so the honest M1 fallback must remain:
+    // wrong/missing bearer ⇒ 401, correct bearer ⇒ 501 (never silent drop, never 204).
     withServer(testConfig(ingestToken = Some("synthetic-ingest-token"))) { server =>
       for path <- List("/ingest", "/dark-forest/ingest") do
         val missing = httpPost(server, path, """{"events":[]}""")

@@ -27,7 +27,11 @@ object SyntheticSeed:
   /** The main target starts free at revision 7 (contract.md §5). */
   val targetRev: Long = 7L
 
-  val workerGrants: Set[StoreGrant] = Set(StoreGrant.Read, StoreGrant.Claim, StoreGrant.Plant)
+  // M4 (additive, spec tools/engine/m4-management.md §2.0): the management action grant joins
+  // the worker grant set — the M4 reference interpreters require the ACTUAL Read+Manage
+  // membership on the same (actor, workspace) pair. NO M1 policy logic changes.
+  val workerGrants: Set[StoreGrant] =
+    Set(StoreGrant.Read, StoreGrant.Claim, StoreGrant.Plant, StoreGrant.Manage)
   val readerGrants: Set[StoreGrant] = Set(StoreGrant.Read)
 
   def memberships: List[Membership] = List(

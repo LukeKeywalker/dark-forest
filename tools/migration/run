@@ -1,0 +1,681 @@
+#!/usr/bin/env bash
+# tools/migration/run — M5 migration rehearsal gate (worker H; STATIC DRAFT).
+#
+# Status: WRITTEN in a STATIC-only slot. NOTHING here has been built, run or
+# containerized; the first real execution awaits the coordinator's explicit
+# followup grant (the M5 build/test slot). Owned paths: NEW `tools/migration/run`
+# (this file, executable, NO arguments), NEW `tools/migration/harness/` (stdlib
+# python/shell helpers), NEW `tools/migration/gate.md` (normative contract).
+# Read-only consumed contracts: docs/dark-forest-rewrite.md §7, docs/dark-forest-e2e.md
+# (migration section), docs/milestones/m4.md FINAL handoff, tools/migration/legacy.md
+# (worker A), tools/migration/importer.md (worker B), the C rehearsal API declared in
+# server/src/test/scala/darkforest/server/M5Rehearsal*.scala, and the lifecycle
+# conventions of tools/engine/{pg-lifecycle.sh,pg-guard.sh,m4-restore.sh} (patterns
+# mirrored; NEVER modified).
+#
+# WHAT THIS GATE PROVES (rewrite §7 rehearsal; e2e.md "Reload, migration and deployment")
+#   ONE fail-closed foreground rehearsal of the M5 cutover over the REAL stack, in
+#   dependency order, with sanitized bounded evidence for worker F:
+#
+#   A-line  the synthetic legacy fixture runs TWICE (fresh unique slugs; 51/51
+#           self-checks each; WAL proof: 0 committed events main-only vs 34 via the
+#           backup API; seven artifacts byte-identical across runs, meta.json
+#           excluded), then the first run is RENAMED (no-overwrite) into
+#           RUN_DIR/legacy as the single migration source.
+#   B-line  the importer's offline control suites run; then the REAL guarded import
+#           runs TWICE — into `darkforest` and into the fresh `m5_shadow` database
+#           of ONE verified fixture — from the SAME pinned backup sha, with pinned
+#           defaults (forest main; workspaces oak+maple; grants ana/ben/rae), and
+#           `assert-equality` proves replay equality. Negative controls (changed
+#           source, malformed source, oracle-carrying run dir, foreign run-dir
+#           nesting, intentional constraint-failure transaction rollback leaving
+#           the stage EMPTY) all refuse/fail closed BEFORE the real imports.
+#   H-line  an INDEPENDENT SQL-rows-vs-SQLite comparison (arrival order, 34 event
+#           times/kinds/data + source refs/transcript, 18 node births + ALL winning
+#           clocks, 3 managed rows with local precedence/deletion tombstone, the
+#           1 pending queued-retry quarantine provenance, counts, NEW head 0 with
+#           an EMPTY journal, no fabricated effects, nearest-Canvas visibility),
+#           plus stage-digest equality around worker C's read-only shadow phase
+#           (shadow must write NOTHING), plus the pre-write rollback rehearsal:
+#           restore the disposable backup copy, integrity-verify, and drain
+#           queued.json through the REAL Python legacy reducer TWICE in an isolated
+#           synthetic env — proving exactly one fresh event commits once and
+#           duplicates are suppressed.
+#   C-line  the rehearsal executable (java -cp <server/Test/fullClasspath>
+#           darkforest.server.M5Rehearsal PHASE RUN_DIR — NO sbt testOnly) runs
+#           bootstrap (migrates BOTH databases), shadow (read-only old/new parity),
+#           write (darkforest-only: real queued dedup + claim + interrupted fake
+#           Canvas) and recover (post-write claim/receipt comparison, remote
+#           lookup NOT resent, explicit release restored only) phases; each PHASE
+#           report is gated (ok=true, zero failures, no skips).
+#   restore H creates `m5_restore` from template0 and streams
+#           `pg_dump -Fc | pg_restore --exit-on-error` PIPED INSIDE the same
+#           run-owned container (pipefail; NO raw dump file ever exists).
+#   post-write B re-check: the import into the WRITTEN darkforest stage is REFUSED
+#           (nonempty refusal, stage unchanged by the refused attempt), and the
+#           m5_shadow digest still equals its import report (darkforest writes
+#           never touch the shadow stage).
+#
+# USAGE
+#   tools/migration/run            (NO arguments; worker F dispatches this — later
+#                                   wired as `./verify migration` by F)
+#
+# SAFETY MODEL (mirrors m4-restore.sh / pg-guard.sh conventions; nothing novel):
+#   * The fixture is the EXISTING single guarded default lifecycle
+#     (tools/engine/pg-lifecycle.sh start): a UNIQUE LABELED run-owned container,
+#     bounded memory/cpu, run-owned tmpfs for PGDATA, loopback-only RANDOM host
+#     port, --rm. NO second container, NO other containers touched, NO image pull.
+#   * Run ownership verified EXACTLY (all three labels + exact run id + AutoRemove
+#     + running + single loopback mapping agreement with the dedicated fixture)
+#     BEFORE any database work; identity values are compared, NEVER echoed.
+#   * Teardown is the guard's SINGLE verified stop through pg-lifecycle.sh stop
+#     ONLY — never retried, never timeout-wrapped, never force-removed; m5_shadow
+#     and m5_restore die with the run-owned tmpfs (no standalone deletion, ever).
+#   * Fail closed on: supplied DB config / production URLs / DOCKER_HOST in the
+#     calling environment, pin drift, ANY pre-existing tracking (pg.run/pg.env/
+#     e2e.lock, incl. symlinks), a non-idle fixture, missing tools, an existing
+#     evidence dir, duplicate phase ids.
+#   * The build lock (flock -x on the pin file, fd 9, READ-ONLY fd — the pin file
+#     is NEVER opened for writing) is held through verified teardown and MUST be
+#     free after release or the run FAILS. No nested locks, no manual flock probes
+#     outside this helper, no outer timeout/flock wrapping (F invokes this script
+#     directly, exactly once).
+#   * Toolchain is explicit and pinned: Java 21.0.13.1 (/usr/lib/jvm/java-21-openjdk-amd64),
+#     Node v24.22.3 ($HOME/.nvm/versions/node/v24.22.3), sdkman sbt current 1.13.0.
+#     Bounded foreground children only (every phase under `timeout`); lifecycle and
+#     guard calls are NEVER timeout-wrapped and never interrupted.
+#   * No credential value ever appears on argv: every in-container PG client
+#     (psql -X -w, pg_dump -w, pg_restore -w) authenticates over the container's
+#     LOCAL UNIX SOCKET under local trust. pg.env is sourced INTERNALLY (verify-style
+#     set -a) exactly like m4-restore.sh; it is NEVER copied, displayed or parsed
+#     by any harness child (harness/importer children run under `env -i`).
+#   * Evidence is sanitized: pre/post source hash manifests (positive allowlist of
+#     source/script/doc extensions across ALL production trees + migration +
+#     abacus/ + tools/release when present; ledger docs/milestones and generated
+#     trees excluded), private per-phase logs (never displayed), a bounded
+#     stage.log (phase/rc/UTC lines only), a sanitized meta.txt and a summary.json
+#     with the stable named minimum inventory + bounded measurements for F.
+#     Missing / duplicate / skipped / errored phases FAIL the gate.
+#   * Synthetic-only: invented IDs, frozen clocks, fake Canvas. NO production
+#     data, NO live dashboard, NO network actions, NO real external effects.
+#
+# BOUNDS: every phase is one bounded foreground child (fixture 300s; offline 180s;
+#         sbt compile+export 900s; java phases 300s; imports 330s; controls 150s;
+#         compare 300s; drain 120s; create-db 60s; restore pipe 360s outer with
+#         300s per side). Lifecycle/guard calls carry NO timeout.
+set -euo pipefail
+umask 077
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+die() { echo "migration-run: $*" >&2; exit 1; }
+
+# --- usage: NO arguments (F dispatches ./verify migration -> this script) ---------
+(( $# == 0 )) || { echo "usage: tools/migration/run (no arguments)" >&2; exit 2; }
+
+# --- supplied DB config / production URLs / foreign docker host: refuse ------------
+# The gate owns the ONLY database configuration for this run (it starts the
+# run-owned fixture itself and sources pg.env internally). ANY of these in the
+# calling environment is a supplied-config violation and fails closed BEFORE any
+# side effect. Values are never echoed — only the variable NAME is reported.
+for _v in \
+    DF_PG_URL DF_PG_HOST DF_PG_PORT DF_PG_USER DF_PG_PASSWORD DF_PG_DB \
+    PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGURL \
+    DF_M5_URL DF_M5_PG_URL DF_M5_JDBC_URL DF_M5_REHEARSAL_URL \
+    DF_M5_DB DF_M5_SHADOW_DB DF_M5_RESTORE_DB DF_M4_RESTORE_URL \
+    CANVAS_ORIGIN \
+    DARKFOREST_STATE_DIR DARKFOREST_DB DARKFOREST_KEY_FILE DARKFOREST_MANAGE_SOCKET \
+    DARKFOREST_HOST DARKFOREST_PORT DARKFOREST_READ_CLIENTS DARKFOREST_PUBLIC_ORIGIN \
+    DARKFOREST_ENABLE_PLANT DARKFOREST_ENABLE_EXPLANATIONS \
+    DOCKER_HOST DOCKER_CONTEXT; do
+  [[ -z "${!_v:-}" ]] || die "supplied-db-config: $_v is set in the calling environment; refusing"
+done
+unset _v
+
+# --- explicit, bounded toolchain (identical pins to m4-restore.sh / ./verify) ------
+export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
+NODE_HOME="$HOME/.nvm/versions/node/v24.22.3"
+export PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$HOME/.sdkman/candidates/sbt/current/bin:$PATH"
+export SBT_OPTS="-Xmx1536m -XX:ActiveProcessorCount=2"
+
+VERIF="$ROOT/target/verification"
+LIFECYCLE="$ROOT/tools/engine/pg-lifecycle.sh"
+GUARD="$ROOT/tools/engine/pg-guard.sh"
+IMPORTER="$ROOT/tools/migration/importer/__main__.py"
+FIXTURE="$ROOT/tools/migration/legacy/fixture.py"
+HARNESS="$ROOT/tools/migration/harness"
+PIN_FILE="$ROOT/project/build.properties"
+PIN_INODE=2936910; PIN_SIZE=18
+PIN_SHA="5c151cfd124dfbc97684cabe1850778140273a2fdbd0a20072a1ab08d59c830e"
+
+# Bounded foreground phase timeouts (lifecycle/guard are NEVER wrapped).
+FIXTURE_MAX_S=300
+VALIDATE_MAX_S=60
+OFFLINE_MAX_S=180
+SBT_MAX_S=900
+EXTRACT_MAX_S=30
+CREATE_DB_MAX_S=60
+JAVA_MAX_S=300
+IMPORT_MAX_S=330
+PREFLIGHT_MAX_S=150
+CONTROL_MAX_S=150
+COMPARE_MAX_S=300
+DIGEST_MAX_S=150
+EQUALITY_MAX_S=60
+DRAIN_MAX_S=120
+RESTORE_MAX_S=360
+LOCK_WAIT_S=600
+
+# --- tool availability (fail closed BEFORE any side effect) ------------------------
+command -v timeout >/dev/null 2>&1 || die "GNU timeout required but not found"
+command -v flock >/dev/null 2>&1 || die "flock required but not found"
+command -v sha256sum >/dev/null 2>&1 || die "sha256sum required but not found"
+command -v sbt >/dev/null 2>&1 || die "sbt not on the pinned PATH"
+# Docker is pinned to the exact local binary; the CLI must work under the
+# stripped harness env (verified client-side, no HOME needed). NO daemon call
+# happens here: context verification (client-side only) runs FIRST below, and
+# the FIRST daemon contact is the image-pin inspect (fails closed if the
+# daemon is unreachable). DOCKER_HOST/DOCKER_CONTEXT are already refused in the
+# supplied-config section above, so no env override can redirect contact.
+DOCKER_BIN=/usr/bin/docker
+[[ -x "$DOCKER_BIN" ]] || die "/usr/bin/docker required but not found"
+command -v docker >/dev/null 2>&1 || die "docker is not available"
+[[ -x /usr/bin/python3 ]] || die "/usr/bin/python3 required (isolated harness env) but not found"
+# --- docker remote-context refusal (client-side, BEFORE any daemon/PG access) ----
+# context show + the default endpoint inspect read LOCAL config only (no daemon).
+DOCKER_CTX="$("$DOCKER_BIN" context show 2>/dev/null)" || die "docker context query failed"
+[[ "$DOCKER_CTX" == "default" ]] || die "docker context is not 'default' (remote contexts are refused)"
+DOCKER_EP="$("$DOCKER_BIN" context inspect default --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" \
+  || die "default docker context inspect failed"
+[[ "$DOCKER_EP" == "unix:///var/run/docker.sock" ]] \
+  || die "default docker endpoint is not the local unix socket — refused"
+PG_IMAGE="postgres:16-alpine"
+PG_IMAGE_ID="sha256:f67ed0fd71923a18e1e67a6a1a3592056b3b85616fdff9c8dc17ef2ea0ebc729"
+LOCAL_IMAGE_ID="$("$DOCKER_BIN" image inspect -f '{{.Id}}' "$PG_IMAGE" 2>/dev/null)" \
+  || die "postgres:16-alpine is not present locally — this gate NEVER pulls images"
+[[ "$LOCAL_IMAGE_ID" == "$PG_IMAGE_ID" ]] \
+  || die "local postgres:16-alpine image id is not the pinned digest — refusing (no pull permitted)"
+[[ -x "$LIFECYCLE" ]] || die "pg-lifecycle.sh absent or not executable"
+[[ -f "$GUARD" ]] || die "pg-guard.sh absent"
+[[ -f "$IMPORTER" ]] || die "importer CLI absent"
+[[ -f "$FIXTURE" ]] || die "legacy fixture CLI absent"
+[[ -d "$HARNESS" ]] || die "harness dir absent"
+[[ -x "$JAVA_HOME/bin/java" ]] || die "pinned JDK absent at $JAVA_HOME"
+[[ -x "$NODE_HOME/bin/node" ]] || die "pinned Node absent at $NODE_HOME"
+[[ -d "$HOME/.sdkman/candidates/sbt/current" ]] || die "sdkman sbt current absent"
+
+# --- explicit version pins (bounded checks; fail closed) ----------------------------
+JAVA_VER="$("$JAVA_HOME/bin/java" -version 2>&1 | head -1)"
+[[ "$JAVA_VER" == *"21.0.13.1"* ]] || die "unexpected Java version (expected 21.0.13.1)"
+NODE_VER="$("$NODE_HOME/bin/node" --version 2>/dev/null)"
+[[ "$NODE_VER" == "v24.22.3" ]] || die "unexpected Node version (expected v24.22.3)"
+SBT_TARGET="$(readlink "$HOME/.sdkman/candidates/sbt/current" 2>/dev/null || true)"
+[[ "$SBT_TARGET" == "1.13.0" ]] || die "sdkman sbt current is not 1.13.0"
+
+# --- preflight checks (m4-restore.sh pattern; return nonzero; callers decide) -------
+check_pin() {
+  local f="$PIN_FILE" ino sz sha
+  [[ -f "$f" && ! -L "$f" ]] || { echo "migration-run: pin file $f missing or symlinked" >&2; return 1; }
+  read -r ino sz <<<"$(stat -c '%i %s' "$f")"
+  [[ "$ino" == "$PIN_INODE" && "$sz" == "$PIN_SIZE" ]] \
+    || { echo "migration-run: pin file changed (inode $ino size $sz; expected $PIN_INODE/$PIN_SIZE)" >&2; return 1; }
+  sha="$(sha256sum "$f")"; sha="${sha%% *}"
+  [[ "$sha" == "$PIN_SHA" ]] || { echo "migration-run: pin file SHA256 mismatch" >&2; return 1; }
+}
+check_no_tracking() {
+  local f
+  for f in pg.run pg.env e2e.lock; do
+    [[ ! -e "$VERIF/$f" && ! -L "$VERIF/$f" ]] || {
+      echo "migration-run: pre-existing $VERIF/$f (incl. symlink) — refusing; state left alone (no auto-clean)" >&2
+      return 1; }
+  done
+}
+check_pg_idle() {
+  local out
+  out="$("$LIFECYCLE" status 2>/dev/null)" || {
+    echo "migration-run: pg-lifecycle status failed — cannot verify fixture is idle" >&2
+    return 1; }
+  [[ "$out" == "not running" ]] || { echo "migration-run: pg fixture status is not 'not running' — refusing" >&2; return 1; }
+}
+check_pin         || die "pin preflight failed"
+check_no_tracking || die "tracking preflight failed"
+check_pg_idle     || die "pg-idle preflight failed"
+
+# --- pre/post source hash manifests (m4-slot snapshot pattern, EXTENDED roots:
+# all production trees + migration + abacus/ + tools/release when present; ledger
+# docs/milestones and generated trees excluded; symlinks are not regular files and
+# are skipped). Evidence only; drift is a loud auxiliary failure.
+snapshot() {
+  local out="$1" f r; local -a roots=()
+  for r in core wire browser memory postgres server laws verification e2e \
+           characterization abacus darkforest tests deploy project docs tools; do
+    [[ -d "$r" ]] && roots+=("$r")
+  done
+  {
+    for f in build.sbt verify dev package.json package-lock.json README.md; do
+      [[ -f "$f" && ! -L "$f" ]] && sha256sum "$f"
+    done
+    find "${roots[@]}" -type f \
+      \( -name '*.scala' -o -name '*.sbt' -o -name '*.sh' -o -name '*.md' \
+         -o -name '*.py'  -o -name '*.mjs' -o -name '*.cjs' -o -name '*.js' \
+         -o -name '*.ts'  -o -name '*.json' -o -name '*.properties' \
+         -o -name '*.html' -o -name '*.css' -o -name '*.conf' \
+         -o -name '*.yml' -o -name '*.yaml' -o -name '*.sql' -o -name 'run' \
+         -o -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '.dockerignore' \
+         -o -name 'Makefile' -o -name 'LICENSE' -o -name 'NOTICE' \) \
+      -not -path '*/target/*'      -not -path '*/node_modules/*' \
+      -not -path '*/.git/*'        -not -path '*/dist/*' \
+      -not -path '*/cache/*'       -not -path '*/generated/*' \
+      -not -path 'tools/engine/stainless-dist/*' \
+      -not -path 'characterization/fixtures/*' -not -path '*/fixtures/*' \
+      -not -path 'docs/milestones/*' \
+      -not -name '*.log' -not -name '*.env' \
+      -not -name '*secret*' -not -name '*credential*' \
+      -print0 | sort -z | xargs -0 -r sha256sum
+  } > "$out"
+}
+
+# --- fresh evidence directory (refuse overwrite / symlinks); unique slugs ----------
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+TAG="${TS}-$$"
+RUN_ID="m5-migration-${TAG}"
+EVID="$VERIF/$RUN_ID"
+# --- no symlinked evidence path: target/verification AND every parent up to the
+# repo root must be real, non-symlink directories BEFORE the first write (the
+# mkdir below). Fail closed otherwise; nothing is written before this point. ---
+_evd="$VERIF"
+while :; do
+  [[ ! -L "$_evd" ]] || die "evidence path ancestor $_evd is a symlink — refusing"
+  [[ -d "$_evd" ]] || die "evidence path ancestor $_evd is missing or not a directory — refusing"
+  if [[ "$_evd" == "$ROOT" || "$_evd" == "/" ]]; then break; fi
+  _evd="$(dirname "$_evd")"
+done
+unset _evd
+[[ ! -e "$EVID" && ! -L "$EVID" ]] || die "$EVID already exists (or is a symlink) — refusing overwrite"
+mkdir "$EVID" || die "could not create $EVID"
+chmod 0700 "$EVID"
+mkdir "$EVID/log" "$EVID/markers"
+chmod 0700 "$EVID/log" "$EVID/markers"
+: > "$EVID/phases.rc"
+: > "$EVID/stage.log"
+
+# --- serialization lock (fd 9 over the pin file; READ-ONLY fd, NEVER truncated) ----
+exec 9<"$PIN_FILE"
+exec 8<"$PIN_FILE"                    # read-only probe fd
+flock -n 8 || die "build lock is BUSY before start — refusing"
+exec 8>&-
+flock -x -w "$LOCK_WAIT_S" 9 || die "could not acquire build lock within ${LOCK_WAIT_S}s"
+check_pin || die "pin re-check after lock acquisition failed"
+
+# --- PG fixture (guarded; NEVER timeout-wrapped; guard/lifecycle contract) ---------
+# shellcheck disable=SC1090
+source "$GUARD" || die "pg-guard contract violation"
+refuse_prior_pg_tracking || die "pre-existing PG run tracking — refusing to launch; state left alone"
+"$LIFECYCLE" start || die "pg-lifecycle start failed"
+record_owned_run || die "post-start fixture state invalid — halting; not using this fixture; pointer KEPT"
+
+on_exit() {
+  local rc=$?
+  stop_owned_run_once || true
+  (( rc != 0 )) && exit "$rc"
+  (( TEARDOWN_FAILED == 1 )) && exit 1
+  exit 0
+}
+trap_signal() { exit "$1"; }
+trap on_exit EXIT
+trap 'trap_signal 130' INT
+trap 'trap_signal 143' TERM
+
+[[ -f "$PG_ENV_FILE" ]] || die "pg-lifecycle start did not produce $PG_ENV_FILE"
+# Synthetic env sourced INTERNALLY only (m4-slot/verify pattern); never copied/read/displayed.
+set -a; # shellcheck disable=SC1090
+source "$PG_ENV_FILE"; set +a
+
+# --- EXACT container-identity verification BEFORE any database work ----------------
+# The verified container ID + all three labels + AutoRemove + running + the EXACT single
+# loopback port mapping + the run-owned bounded tmpfs must agree with the dedicated fixture
+# this gate started — scoped to the RUN-OWNED container ONLY (never another container).
+# Recorded identity values are compared, NEVER echoed (pg-guard contract).
+CID="$PG_OWNED_ID"
+[[ -n "$CID" ]] || die "guard recorded no container id — halting; pointer KEPT"
+container_running() { [[ "$("$DOCKER_BIN" inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" == "true" ]]; }
+container_label() { "$DOCKER_BIN" inspect -f "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null || true; }
+container_running "$CID" || die "tracked container is not running — halting; pointer KEPT"
+[[ "$(container_label "$CID" darkforest.m1)" == "1" ]] \
+  || die "container lacks the darkforest.m1 label — halting; pointer KEPT"
+[[ "$(container_label "$CID" darkforest.lifecycle)" == "pg" ]] \
+  || die "container lacks the darkforest.lifecycle=pg label — halting; pointer KEPT"
+[[ "$(container_label "$CID" darkforest.run)" == "$PG_OWNED_RUN" ]] \
+  || die "container run label does not match the recorded run — halting; pointer KEPT"
+[[ "$("$DOCKER_BIN" inspect -f '{{.HostConfig.AutoRemove}}' "$CID" 2>/dev/null || echo false)" == "true" ]] \
+  || die "container is not --rm (AutoRemove) — halting; pointer KEPT"
+[[ "$("$DOCKER_BIN" inspect -f '{{.Image}}' "$CID" 2>/dev/null || true)" == "$PG_IMAGE_ID" ]] \
+  || die "tracked container was not created from the pinned postgres:16-alpine image — halting; pointer KEPT"
+MAP_COUNT="$("$DOCKER_BIN" port "$CID" 5432/tcp 2>/dev/null | grep -c . || true)"
+[[ "$MAP_COUNT" == "1" ]] \
+  || die "expected EXACTLY one 5432/tcp port mapping (found ${MAP_COUNT:-0}) — ambiguous; halting; pointer KEPT"
+PORT_LINE="$("$DOCKER_BIN" port "$CID" 5432/tcp 2>/dev/null)" || PORT_LINE=""
+[[ "$PORT_LINE" == 127.0.0.1:* ]] \
+  || die "mapped port is not loopback-only (refusing a non-loopback fixture) — halting; pointer KEPT"
+[[ "${PORT_LINE##*:}" == "${DF_PG_PORT:-}" && -n "${DF_PG_PORT:-}" ]] \
+  || die "mapped loopback port does not agree with the dedicated fixture record — halting; pointer KEPT"
+TMPFS_SPEC="$("$DOCKER_BIN" inspect -f '{{index .HostConfig.Tmpfs "/var/lib/postgresql/data"}}' "$CID" 2>/dev/null || true)"
+[[ -n "$TMPFS_SPEC" ]] \
+  || die "no run-owned tmpfs at /var/lib/postgresql/data — halting; pointer KEPT"
+[[ "$TMPFS_SPEC" == *noexec* && "$TMPFS_SPEC" == *nosuid* && "$TMPFS_SPEC" == *size=256m* ]] \
+  || die "tmpfs bounds/flags unexpected for the default profile — halting; pointer KEPT"
+MOUNT_COUNT="$("$DOCKER_BIN" inspect -f '{{len .Mounts}}' "$CID" 2>/dev/null || echo -1)"
+[[ "$MOUNT_COUNT" == "0" ]] \
+  || die "unexpected mount(s) beyond the run-owned tmpfs on the tracked container — halting; pointer KEPT"
+
+echo "migration-run: fixture verified (labels + single loopback mapping + run-owned tmpfs agree; identity values not echoed)"
+
+# Pre-run source manifest (drift baseline; the postlude re-snapshots and compares).
+START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+snapshot "$EVID/manifest-pre.sha256"
+
+# --- phase bookkeeping (duplicate phases FAIL; skipped phases are recorded) ---------
+declare -A PH_DONE
+GATE_FAILED=0
+AUX_FAILED=0
+POSTLUDE_OK=1
+
+step() { # id maxsecs -- command...
+  local id="$1" max="$2"; shift 2
+  [[ "$1" == "--" ]] || { echo "migration-run: step '$id' missing -- separator" >&2; return 1; }
+  shift
+  if [[ -n "${PH_DONE[$id]+x}" ]]; then
+    echo "migration-run: DUPLICATE phase '$id' — failing closed" >&2
+    echo "$id dup" >> "$EVID/phases.rc"
+    GATE_FAILED=1
+    return 0
+  fi
+  PH_DONE[$id]=1
+  local log="$EVID/log/${id}.log" rc=0
+  echo "step=$id start utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$EVID/stage.log"
+  set +e
+  timeout --signal=TERM --kill-after=20s "$max" "$@" >"$log" 2>&1
+  rc=$?
+  set -e
+  echo "$rc" > "$EVID/markers/${id}.rc"
+  echo "$id $rc" >> "$EVID/phases.rc"
+  echo "step=$id rc=$rc utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$EVID/stage.log"
+  echo "migration-run: phase $id rc=$rc (private log: $log)"
+  if (( rc != 0 )); then GATE_FAILED=1; fi
+  return 0
+}
+skip_phase() { # id — recorded as NOT RUN after an upstream failure (never silent)
+  local id="$1"
+  if [[ -z "${PH_DONE[$id]+x}" ]]; then
+    PH_DONE[$id]=1
+    echo "$id skip" >> "$EVID/phases.rc"
+    echo "step=$id skipped utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$EVID/stage.log"
+    echo "migration-run: phase $id SKIPPED (upstream failure)" >&2
+  fi
+  return 0
+}
+phase() { # id maxsecs -- command... (skip-on-failure accounting)
+  local id="$1" max="$2"; shift 2
+  if (( GATE_FAILED == 1 )); then
+    skip_phase "$id"
+    return 0
+  fi
+  step "$id" "$max" "$@"
+}
+
+# isolated harness children: EXACT stripped env `env -i PATH=/usr/bin:/bin` as an
+# executable+args ARRAY (never a shell function — `timeout` runs EXTERNAL programs
+# only; a function name here would fail with rc 127). Verified: /usr/bin/docker
+# works under this stripped env with no HOME (client + daemon query, rc 0).
+ISO_ENV=(env -i PATH=/usr/bin:/bin)
+
+# --- A-line: the synthetic legacy fixture, run TWICE (fresh unique slugs) ----------
+LEGACY_R1="$EVID/m5-legacy-${TAG}-r1"
+LEGACY_R2="$EVID/m5-legacy-${TAG}-r2"
+phase fixture_r1 "$FIXTURE_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$FIXTURE" "$LEGACY_R1"
+phase fixture_r2 "$FIXTURE_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$FIXTURE" "$LEGACY_R2"
+
+# No-overwrite rename of the fixture runs into the evidence dir (r1 -> legacy/ is
+# the migration source C and B consume; r2 -> legacy-r2/ is the byte-identity
+# comparison evidence). Both target names are fresh; nothing is deleted.
+if (( GATE_FAILED == 0 )); then
+  for _pair in "$LEGACY_R1:$EVID/legacy" "$LEGACY_R2:$EVID/legacy-r2"; do
+    _src="${_pair%%:*}"; _dst="${_pair##*:}"
+    [[ -d "$_src" && ! -L "$_src" && ! -e "$_dst" && ! -L "$_dst" ]] \
+      || die "rename precondition failed for $_dst"
+    mv -- "$_src" "$_dst"
+  done
+  unset _pair _src _dst
+fi
+
+BACKUP="$EVID/legacy/backup.sqlite"
+BACKUP_SHA=""
+verify_backup_sha() { # the evidence backup must never change under a consumer
+  local now
+  [[ -f "$BACKUP" && ! -L "$BACKUP" ]] || die "evidence backup missing or symlinked"
+  now="$(sha256sum "$BACKUP")"; now="${now%% *}"
+  [[ -z "$BACKUP_SHA" || "$now" == "$BACKUP_SHA" ]] || die "evidence backup sha256 CHANGED (source tamper)"
+  BACKUP_SHA="$now"
+}
+if (( GATE_FAILED == 0 )); then
+  verify_backup_sha
+fi
+
+phase fixture_validate "$VALIDATE_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$HARNESS/validate_fixture.py" \
+  --run "$EVID/legacy" --run "$EVID/legacy-r2" --out "$EVID/fixture-validate.json"
+
+# --- B-line: offline controls (no docker, no PG, no network) ------------------------
+phase offline_check "$OFFLINE_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$ROOT/tools/migration/importer/offline_check.py"
+
+B3_DIR="$VERIF/m5-B3-${TAG}"
+if (( GATE_FAILED == 0 )); then
+  [[ ! -e "$B3_DIR" && ! -L "$B3_DIR" ]] || die "$B3_DIR already exists — refusing"
+  mkdir "$B3_DIR"; chmod 0700 "$B3_DIR"
+  cp "$BACKUP" "$B3_DIR/backup.sqlite"; chmod 0600 "$B3_DIR/backup.sqlite"
+fi
+phase offline_transform "$OFFLINE_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B \
+  "$ROOT/tools/migration/importer/offline_transform_check.py" \
+  --run-dir "$B3_DIR" --expect-sha-prefix "${BACKUP_SHA:0:16}" \
+  --report-out "$EVID/offline-transform-report.json"
+
+# --- build: ONE bounded sbt child (compile + classpath export); NO sbt testOnly -----
+phase sbt_classpath "$SBT_MAX_S" -- sbt -batch 'server/Test/compile' 'export server/Test/fullClasspath'
+phase extract_classpath "$EXTRACT_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$HARNESS/extract_classpath.py" \
+  --raw "$EVID/log/sbt_classpath.log" --out "$EVID/classpath.txt"
+
+# --- the fresh shadow database beside darkforest (H owns ALL DB lifecycle) ----------
+phase create_shadow_db "$CREATE_DB_MAX_S" -- "$DOCKER_BIN" exec -i "$CID" \
+  psql -X -w -U "$DF_PG_USER" -d "$DF_PG_DB" -v ON_ERROR_STOP=1 \
+  -c "CREATE DATABASE m5_shadow TEMPLATE template0"
+
+# --- C-line: bootstrap migrates BOTH databases --------------------------------------
+# Connection env: DF_M5_SYNTHETIC=1 + the fixture-only DF_PG_* from the guarded
+# lifecycle (sourced internally above; NEVER echoed, never on argv). The C
+# rehearsal's own override variables are unset defensively (its gate fails closed
+# on them; the caller-env refusal above already covers this).
+export DF_M5_SYNTHETIC=1
+unset DF_M5_URL DF_M5_PG_URL DF_M5_JDBC_URL DF_M5_REHEARSAL_URL \
+      DF_M5_DB DF_M5_SHADOW_DB DF_M5_RESTORE_DB DF_M4_RESTORE_URL 2>/dev/null || true
+
+run_java_phase() { # id phase-name
+  local id="$1" mphase="$2"
+  phase "$id" "$JAVA_MAX_S" -- bash -c '
+    java_bin="$1"; evid="$2"; harness="$3"; phase="$4"
+    set -e
+    # Bounded foreground JVM: explicit processor cap + heap (never host-wide).
+    cp="$(<"$evid/classpath.txt")"
+    "$java_bin" -XX:ActiveProcessorCount=2 -Xmx768m -cp "$cp" \
+      darkforest.server.M5Rehearsal "$phase" "$evid"
+    /usr/bin/python3 -B "$harness/check_phase.py" --phase "$phase" \
+      --report "$evid/$phase.json" --out "$evid/check-$phase.json"
+  ' _ "$JAVA_HOME/bin/java" "$EVID" "$HARNESS" "$mphase"
+}
+run_java_phase bootstrap bootstrap
+
+# --- B-line negative controls on the EMPTY stage (all refuse/fail closed) -----------
+TOKEN_FILE="$EVID/guard.token"
+if (( GATE_FAILED == 0 )); then
+  [[ ! -e "$TOKEN_FILE" && ! -L "$TOKEN_FILE" ]] || die "guard token path exists — refusing"
+  # Grant token for the B importer handshake (importer.md §3): slug = the guarded
+  # run id, container id = the tracked run-owned id. Written fresh 0600; NEVER
+  # echoed. The importer re-validates raw bytes at start AND end of every call.
+  printf 'darkforest-m5-importer-grant %s %s\n' "$PG_OWNED_RUN" "$PG_OWNED_ID" > "$TOKEN_FILE"
+  chmod 0600 "$TOKEN_FILE"
+fi
+neg_control() { # control-id control-name extra-args...
+  local id="$1" cname="$2"; shift 2
+  phase "$id" "$CONTROL_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$HARNESS/negative_controls.py" \
+    --control "$cname" --verification-dir "$VERIF" --container-id "$CID" \
+    --run-id "$PG_OWNED_RUN" --token "$TOKEN_FILE" --tag "$TAG" --backup "$BACKUP" "$@" \
+    --out "$EVID/neg-${cname}.json"
+}
+neg_control neg_changed_source changed-source
+neg_control neg_malformed_source malformed-source
+neg_control neg_oracle_present oracle-present --oracle "$EVID/legacy/oracle.json"
+neg_control neg_nested_run_dir nested-run-dir --nested-parent "$EVID"
+neg_control neg_constraint_rollback constraint-rollback
+
+# --- B-line: the two REAL imports (SAME pinned backup sha; pinned defaults) ---------
+IMPORT_MAIN_DIR="$VERIF/m5-import-darkforest-${TAG}"
+IMPORT_SHADOW_DIR="$VERIF/m5-import-shadow-${TAG}"
+if (( GATE_FAILED == 0 )); then
+  for _d in "$IMPORT_MAIN_DIR" "$IMPORT_SHADOW_DIR"; do
+    [[ ! -e "$_d" && ! -L "$_d" ]] || die "$_d already exists — refusing"
+    mkdir "$_d"; chmod 0700 "$_d"
+    cp "$BACKUP" "$_d/backup.sqlite"; chmod 0600 "$_d/backup.sqlite"
+  done
+  unset _d
+fi
+phase preflight_darkforest "$PREFLIGHT_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" preflight \
+  --run-dir "$IMPORT_MAIN_DIR" --guard-token "$TOKEN_FILE" --pg-container-id "$CID" \
+  --database darkforest --expect-source-sha256 "$BACKUP_SHA" --timeout-seconds 120
+phase import_darkforest "$IMPORT_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" import \
+  --run-dir "$IMPORT_MAIN_DIR" --guard-token "$TOKEN_FILE" --pg-container-id "$CID" \
+  --database darkforest --expect-source-sha256 "$BACKUP_SHA" \
+  --report-out "$EVID/import-report-darkforest.json" --timeout-seconds 300
+phase preflight_m5_shadow "$PREFLIGHT_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" preflight \
+  --run-dir "$IMPORT_SHADOW_DIR" --guard-token "$TOKEN_FILE" --pg-container-id "$CID" \
+  --database m5_shadow --expect-source-sha256 "$BACKUP_SHA" --timeout-seconds 120
+phase import_m5_shadow "$IMPORT_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" import \
+  --run-dir "$IMPORT_SHADOW_DIR" --guard-token "$TOKEN_FILE" --pg-container-id "$CID" \
+  --database m5_shadow --expect-source-sha256 "$BACKUP_SHA" \
+  --report-out "$EVID/import-report-m5_shadow.json" --timeout-seconds 300
+phase assert_equality "$EQUALITY_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" assert-equality \
+  "$EVID/import-report-darkforest.json" "$EVID/import-report-m5_shadow.json"
+
+if (( GATE_FAILED == 0 )); then
+  verify_backup_sha
+fi
+
+# --- H-line: independent SQL-rows-vs-SQLite comparison (darkforest) -----------------
+phase compare_sqlite_pg "$COMPARE_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$HARNESS/compare_sqlite_pg.py" \
+  --backup "$BACKUP" --container-id "$CID" --run-id "$PG_OWNED_RUN" \
+  --verification-dir "$VERIF" --database darkforest \
+  --out "$EVID/compare-sqlite-pg.json"
+
+# --- C shadow (read-only old/new parity) with stage-digest equality around it -------
+phase digest_pre "$DIGEST_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" digest \
+  --run-dir "$IMPORT_MAIN_DIR" --guard-token "$TOKEN_FILE" --pg-container-id "$CID" \
+  --database darkforest --report-out "$EVID/digest-pre.json" --timeout-seconds 120
+run_java_phase shadow shadow
+phase digest_post "$DIGEST_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" digest \
+  --run-dir "$IMPORT_MAIN_DIR" --guard-token "$TOKEN_FILE" --pg-container-id "$CID" \
+  --database darkforest --report-out "$EVID/digest-post.json" --timeout-seconds 120
+phase digest_compare "$VALIDATE_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$HARNESS/digest_compare.py" \
+  --a "$EVID/digest-pre.json" --b "$EVID/digest-post.json" --out "$EVID/digest-compare.json"
+
+# --- H-line pre-write rollback rehearsal: restore the disposable backup, integrity,
+#     drain queued.json through the REAL Python reducer TWICE (one fresh, dupes out) --
+phase drain_rollback "$DRAIN_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$HARNESS/drain_queued.py" \
+  --backup "$BACKUP" --queued "$EVID/legacy/queued.json" \
+  --work "$EVID/rollback-drain" --out "$EVID/drain-summary.json"
+if (( GATE_FAILED == 0 )); then
+  verify_backup_sha
+fi
+
+# --- C write (darkforest ONLY: real queued dedup + claim + interrupted fake Canvas) --
+run_java_phase write write
+
+# --- post-write B re-checks: nonempty refusal (stage unchanged) + shadow untouched ---
+neg_control_nonempty() {
+  phase nonempty_refusal "$CONTROL_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$HARNESS/negative_controls.py" \
+    --control nonempty-refusal --verification-dir "$VERIF" --container-id "$CID" \
+    --run-id "$PG_OWNED_RUN" --token "$TOKEN_FILE" --tag "$TAG" --backup "$BACKUP" \
+    --out "$EVID/neg-nonempty-refusal.json"
+}
+neg_control_nonempty
+phase digest_shadow_postwrite "$DIGEST_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" digest \
+  --run-dir "$IMPORT_SHADOW_DIR" --guard-token "$TOKEN_FILE" --pg-container-id "$CID" \
+  --database m5_shadow --report-out "$EVID/digest-shadow-postwrite.json" --timeout-seconds 120
+phase equality_shadow_postwrite "$EQUALITY_MAX_S" -- "${ISO_ENV[@]}" /usr/bin/python3 -B "$IMPORTER" assert-equality \
+  "$EVID/import-report-m5_shadow.json" "$EVID/digest-shadow-postwrite.json"
+
+# --- H restore: m5_restore from template0 + piped dump/restore INSIDE the container --
+phase restore_create "$CREATE_DB_MAX_S" -- "$DOCKER_BIN" exec -i "$CID" \
+  psql -X -w -U "$DF_PG_USER" -d "$DF_PG_DB" -v ON_ERROR_STOP=1 \
+  -c "CREATE DATABASE m5_restore TEMPLATE template0"
+# pipefail: a nonzero pg_dump OR pg_restore (--exit-on-error) fails the pipe. The
+# custom-format stream stays in memory between the two `docker exec` children —
+# never a file, never a terminal. No secret value on argv (local trust socket).
+phase restore_pipe "$RESTORE_MAX_S" -- bash -c '
+  cid="$1"; user="$2"; docker_bin="$3"
+  set -o pipefail
+  timeout 300 "$docker_bin" exec -i "$cid" pg_dump -w -Fc -U "$user" -d darkforest \
+    | timeout 300 "$docker_bin" exec -i "$cid" pg_restore -w -U "$user" -d m5_restore --exit-on-error
+' _ "$CID" "$DF_PG_USER" "$DOCKER_BIN"
+
+# --- C recover: post-write claim/receipt comparison, lookup NOT resent, release only -
+run_java_phase recover recover
+
+# --- postlude — ALWAYS runs (success OR failure); nothing masks rc ------------------
+# Single verified stop BEFORE any success report (never retried; guard contract).
+stop_owned_run_once || { echo "migration-run: fixture teardown FAILED — pointer KEPT" >&2; AUX_FAILED=1; }
+check_pin         || { echo "migration-run: POST pin check FAILED" >&2; POSTLUDE_OK=0; }
+check_no_tracking || { echo "migration-run: POST tracking check FAILED" >&2; POSTLUDE_OK=0; }
+check_pg_idle     || { echo "migration-run: POST pg-status check FAILED" >&2; POSTLUDE_OK=0; }
+# Release the lock; a NON-FREE lock afterwards is a hard failure, never a warn.
+flock -u 9 2>/dev/null || { echo "migration-run: lock release failed" >&2; POSTLUDE_OK=0; }
+exec 8<"$PIN_FILE"
+if flock -n 8; then
+  echo "migration-run: build lock confirmed FREE after release"
+else
+  echo "migration-run: build lock NOT free after release — FAILING closed" >&2
+  POSTLUDE_OK=0
+fi
+exec 8>&-
+
+END_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Source drift between pre/post manifests is a loud auxiliary failure (evidence only).
+snapshot "$EVID/manifest-post.sha256"
+if ! cmp -s "$EVID/manifest-pre.sha256" "$EVID/manifest-post.sha256"; then
+  echo "migration-run: SOURCE DRIFT DETECTED between pre/post manifests (bounded diff):" >&2
+  { diff "$EVID/manifest-pre.sha256" "$EVID/manifest-post.sha256" | head -20 >&2; } || true
+  AUX_FAILED=1
+fi
+
+# Sanitized meta (run slug / phase outcomes / UTC ONLY; never container id, PG run
+# id, port, password). Phase attempts are explicit in phases.rc / stage.log.
+GATE_PHASE_RC=0
+if (( GATE_FAILED == 1 )); then GATE_PHASE_RC=1; fi
+{
+  echo "run_id=$RUN_ID"
+  echo "start=$START_UTC end=$END_UTC"
+  echo "phases=$(grep -c . "$EVID/phases.rc" || true)"
+  echo "gate_phase_rc=$GATE_PHASE_RC aux_failed=$AUX_FAILED postlude_ok=$POSTLUDE_OK"
+  echo "evidence=$EVID"
+} > "$EVID/meta.txt"
+
+# Summary for F: stable named minimum inventory + bounded measurements. Missing,
+# duplicate, skipped or errored phases FAIL here (summary.py enforces the fixed
+# inventory against the phase ledger).
+SUMMARY_RC=0
+"${ISO_ENV[@]}" /usr/bin/python3 -B "$HARNESS/summary.py" \
+  --evid "$EVID" --phases "$EVID/phases.rc" \
+  --gate-rc "$GATE_PHASE_RC" --start "$START_UTC" --end "$END_UTC" \
+  --out "$EVID/summary.json" || SUMMARY_RC=$?
+
+final_rc=0
+(( GATE_PHASE_RC == 0 && SUMMARY_RC == 0 && AUX_FAILED == 0 && POSTLUDE_OK == 1 )) || final_rc=1
+echo "migration-run: gate complete (run_id=$RUN_ID phase_rc=$GATE_PHASE_RC summary_rc=$SUMMARY_RC aux=$AUX_FAILED postlude=$POSTLUDE_OK final=$final_rc); evidence: $EVID"
+exit "$final_rc"

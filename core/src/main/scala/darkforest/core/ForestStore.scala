@@ -97,7 +97,10 @@ final case class AuditEntry(
     revAfter: Long,
 )
 
-/** A durable change-journal row; batches commit together with the `forest_head` increment. */
+/** A durable change-journal row; batches commit together with the `forest_head` increment.
+ *  `commitHead` is the head value AFTER this commit's increment — the per-forest journal
+ *  position used by [[ForestReadStore.covers]] (never a sequence number; 0 for rows written
+ *  before the commit_head migration, which are therefore never "covered"). */
 final case class JournalEntry(
     seq: Long,
     forestId: ForestId,
@@ -106,6 +109,7 @@ final case class JournalEntry(
     revBefore: Long,
     revAfter: Long,
     ownerAfter: Option[ActorId],
+    commitHead: Long = 0L,
 )
 
 /** One readable synthetic history row for a conversation (visible to authorized readers). */

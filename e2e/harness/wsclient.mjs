@@ -14,6 +14,7 @@ export class RawWsClient {
   #buffer = Buffer.alloc(0);
   #messageWaiters = [];
   #closeWaiters = [];
+  #observers = [];
   #closed = false;
   #closeInfo = null;
   // Diagnostic ring of recently received text frames (type + key ids only, never
@@ -86,6 +87,10 @@ export class RawWsClient {
           ? `<unparseable ${text.length}B>`
           : `${String(obj.type ?? "?")}${obj.commandId !== undefined ? `/${String(obj.commandId).slice(0, 24)}` : ""}`);
         if (this.#recentFrames.length > 12) this.#recentFrames.shift();
+        // Continuous observers (ADDITIVE): every text frame is delivered to
+        // matching observers EXACTLY ONCE, immediately and in arrival order —
+        // independently of the one-shot waiters below (no missed-message race).
+        this.#dispatchObservers(obj, text);
         const remaining = [];
         for (const w of this.#messageWaiters) {
           if (w.settled) continue;
@@ -244,6 +249,75 @@ export class RawWsClient {
   }
 
   get closed() { return this.#closed; }
+
+  /**
+   * OPT-IN continuous frame observer (ADDITIVE, executor E scale harness).
+   * Registers a PERSISTENT receiver that sees every text frame from the
+   * moment it is installed — INCLUDING frames that arrive back-to-back before
+   * any one-shot nextText waiter can register (welcome/supported races) — and
+   * delivers each matching frame to `onFrame(obj, text)` EXACTLY ONCE,
+   * immediately, in arrival order. Observers coexist with the one-shot
+   * waiters (both are notified; neither starves the other).
+   *
+   * Bounded: `onFrame` may be async; its in-flight count is tracked and the
+   * record flips `overflow = true` when pending exceeds `maxPending` — the
+   * harness must treat overflow as a hard measurement failure (never a
+   * silently dropped frame). Errors in onFrame are counted, never thrown
+   * into the socket read path.
+   *
+   * Returns a record: { delivered, pending, overflow, errors, stopped, stop() }.
+   */
+  observeFrames({ predicate = () => true, onFrame, maxPending = 4096 } = {}) {
+    const record = {
+      delivered: 0,
+      pending: 0,
+      overflow: false,
+      errors: 0,
+      stopped: false,
+      predicate,
+      onFrame,
+      maxPending,
+      stop() { record.stopped = true; },
+    };
+    this.#observers.push(record);
+    return record;
+  }
+
+  /** Numeric summary of all live observers (harness verification). */
+  observerStats() {
+    return this.#observers.map((o) => ({
+      delivered: o.delivered, pending: o.pending, overflow: o.overflow,
+      errors: o.errors, stopped: o.stopped,
+    }));
+  }
+
+  #dispatchObservers(obj, text) {
+    if (this.#observers.length === 0) return;
+    const target = obj ?? {};
+    for (const record of this.#observers.slice()) {
+      if (record.stopped) continue;
+      let matched = false;
+      try { matched = record.predicate(target) === true; } catch { record.errors += 1; }
+      if (!matched) continue;
+      record.delivered += 1;
+      record.pending += 1;
+      try {
+        const result = record.onFrame(target, text);
+        if (result && typeof result.then === "function") {
+          result.then(
+            () => { record.pending -= 1; },
+            () => { record.pending -= 1; record.errors += 1; },
+          );
+        } else {
+          record.pending -= 1;
+        }
+      } catch {
+        record.pending -= 1;
+        record.errors += 1;
+      }
+      if (record.pending > record.maxPending) record.overflow = true;
+    }
+  }
 
   close() {
     if (!this.#closed && this.#socket) {

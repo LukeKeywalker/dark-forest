@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# DarkForest M2 scale/load entry (owned by executor E). Invoked by ./verify scale.
+#
+#   ./verify scale                  default: the EXACT full acceptance profile
+#                                     (100k nodes / 1M events / 20 sockets /
+#                                     50 ev/s / stalled reader / 10 min per
+#                                     phase + 10x offscreen repeat)
+#   ./verify scale --quick          DIAGNOSTIC, NON-ACCEPTANCE: shorter hold
+#                                     ONLY (time-only; data + budgets identical)
+#   ./verify scale --seed <int>     recorded seed (jitter/wait bounds only)
+#   ./verify scale --selftest       pure-logic tests only (no docker/build/PG)
+#
+# Lifecycle (tools/scale/contract.md):
+#   1. pinned bounded toolchain: Java 21, Node v24.22.3, sbt (project 1.10.7);
+#   2. the SAME shared build lock as every other entry (fd 9 over
+#      project/build.properties), held for the WHOLE isolated run — never
+#      nested, never interrupting another worker;
+#   3. ONE build phase per run: sbt browser/fullLinkJS + export
+#      server/Runtime/fullClasspath (bounded Xmx1536m, ActiveProcessorCount=2).
+#      The installed Java 21 runtime is a JRE (NO javac): there is NO JVM
+#      launcher — BOTH phases build the projection with the bounded-batch
+#      set-based SQL builder (harness/seed.mjs), validated against independent
+#      expected order/aggregates;
+#   4. run-owned disposable PostgreSQL via tools/engine/pg-lifecycle.sh
+#      --profile scale (opt-in; defaults unchanged): 1g/1.0 cpu, an ephemeral
+#      isolated fresh Docker ANONYMOUS volume for PGDATA (--rm asserted,
+#      >=16 GiB free-disk guard on the Docker backing fs before start),
+#      never foreign containers, never pulled images. Fixture safety uses the
+#      SHARED source-only guard (tools/engine/pg-guard.sh) exactly like
+#      e2e/run: refuse_prior_pg_tracking after the lock AND before launch,
+#      record_owned_run scale after a VERIFIED start, and a SINGLE verified
+#      stop_owned_run_once on every path (trap, signals, main flow) — never
+#      retried, never masked, pointer KEPT on failure. The lifecycle `status`
+#      verb is NOT used as an exclusivity probe ("not running" can still mean
+#      RETAINED stale tracking state).
+#   5. sanitized machine-readable evidence under target/verification/<run-id>/;
+#      gates fail closed on missing measurements, wrong counts, skips,
+#      timeouts or exceeded limits — no retry laundering.
+#
+# Synthetic-only: no production URL, credential or external service; the
+# suite refuses external arguments and non-loopback targets.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+die() { echo "scale/run: $*" >&2; exit 1; }
+
+# --- argument parsing (strict: refuse external args/credentials/URLs) ---------
+QUICK=0
+SELFTEST=0
+SEED="21627"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --quick)    QUICK=1; shift ;;
+    --selftest) SELFTEST=1; shift ;;
+    --seed)     [[ $# -ge 2 ]] || die "--seed needs a value"; SEED="$2"; shift 2 ;;
+    *) die "unknown scale argument: $1 (supported: --quick, --selftest, --seed <int>); \
+external URLs/credentials/hosts are refused" ;;
+  esac
+done
+[[ "$SEED" =~ ^[0-9]+$ ]] || die "--seed must be an integer"
+
+# --- selftest mode: pure-logic tests only (no docker/build/PG/network) --------
+if [[ "$SELFTEST" == "1" ]]; then
+  NODE_HOME="${NODE_HOME:-$HOME/.nvm/versions/node/v24.22.3}"
+  export PATH="$NODE_HOME/bin:$PATH"
+  NODE_VERSION="$(node --version)"
+  [[ "$NODE_VERSION" == "v24.22.3" ]] || die "explicit Node v24.22.3 required (found $NODE_VERSION)"
+  echo "scale/run: selftest — pure-logic tests (NON-ACCEPTANCE: no stack is touched)"
+  # Explicit file list: the directory form is not portable across Node invocations.
+  exec node --test tools/scale/tests/config.test.mjs tools/scale/tests/seed.test.mjs \
+    tools/scale/tests/budgets.test.mjs tools/scale/tests/windowcheck.test.mjs \
+    tools/scale/tests/server-contract.test.mjs tools/scale/tests/sample-evidence.test.mjs \
+    tools/scale/tests/lifecycle.test.mjs tools/scale/tests/load.test.mjs \
+    tools/scale/tests/deadline.test.mjs tools/scale/tests/run-contract.test.mjs \
+    tools/scale/tests/wsTelemetry.test.mjs tools/scale/tests/routingMetrics.test.mjs \
+    tools/scale/tests/badgeVisibility.test.mjs tools/scale/tests/frameCorrelation.test.mjs \
+    tools/scale/tests/attemptStage.test.mjs
+fi
+
+# --- overall MONOTONIC foreground deadline (STRICTLY before the external kill) --
+# The clock starts HERE — before the build-slot lock wait (up to 600s), the
+# prerequisites, the build, PG start, populate, holds and teardown: the TOTAL
+# whole duration INCLUDING lock acquisition is bounded. The tool invocation is
+# killed EXTERNALLY at 1800 s (the first live quick attempt died that way WITH
+# the disposable fixture attached and cleanup blocked). The harness watchdog
+# fires at RUN_WATCHDOG_S (< 1650 s), leaving ~CLEANUP_RESERVE_S untouched for
+# the bounded monitored teardown and the ownership-verified lifecycle stop. A
+# bash `timeout` backstop around the harness guarantees a NONZERO exit even if
+# the harness itself hangs, and the EXIT trap performs the fixture stop
+# EXACTLY ONCE (no repeat STOP).
+RUN_WATCHDOG_S=1620
+CLEANUP_RESERVE_S=180          # 1620 + 180 = 1800 (the external hard kill)
+HARD_KILL_S=1800
+START_EPOCH_S=$(date +%s)
+DEADLINE_EPOCH_S=$((START_EPOCH_S + RUN_WATCHDOG_S))
+
+declare_deadline_remaining() {
+  echo $((DEADLINE_EPOCH_S - $(date +%s)))
+}
+
+# --- pinned, bounded toolchain (coordinator directive) -------------------------
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}"
+NODE_HOME="${NODE_HOME:-$HOME/.nvm/versions/node/v24.22.3}"
+export PATH="$JAVA_HOME/bin:$NODE_HOME/bin:$HOME/.sdkman/candidates/sbt/current/bin:$PATH"
+export SBT_OPTS="-Xmx1536m -XX:ActiveProcessorCount=2 ${SBT_OPTS:-}"
+
+# --- PG fixture lifecycle safety (shared source-only guard; SAME as e2e/run) -----
+# The lifecycle `status` verb is NOT a safe exclusivity probe: "not running" can
+# still mean RETAINED state (stale pg.run/pg.env pointers from a crashed run).
+# The shared guard (tools/engine/pg-guard.sh) therefore (a) refuses ANY
+# pre-existing tracking AFTER the internal lock and BEFORE any launch — and
+# again immediately before the fixture start — and (b) tears the run-owned
+# fixture down with a SINGLE verified attempt that is never retried, never
+# swallowed and never repeated on signals. The guard is SOURCE-ONLY: no traps,
+# no side effects, no tracking I/O until a function is called. Caller contract:
+# ROOT + LIFECYCLE must be ABSOLUTE before sourcing.
+LIFECYCLE="$ROOT/tools/engine/pg-lifecycle.sh"
+source "$ROOT/tools/engine/pg-guard.sh" || exit 1
+
+# --- build-slot serialization guard (SAME lock as every other entry) -----------
+# Held for the ENTIRE isolated scale run (build + PG + load), never nested.
+# A busy slot aborts THIS run; it never interrupts another worker's build.
+if [ ! -r "$ROOT/project/build.properties" ]; then
+  echo "scale/run: project/build.properties missing/unreadable — cannot serialize on the build slot" >&2
+  exit 1
+fi
+exec 9<"$ROOT/project/build.properties"
+if ! flock -x -w 600 9; then
+  echo "scale/run: build-slot lock busy for 600s (active build?) — aborting; never interrupting another worker" >&2
+  exit 1
+fi
+
+# AFTER the internal lock and BEFORE any fixture launch / status probe: refuse
+# ANY pre-existing tracking on either pointer (regular file, symlink or dangling
+# symlink). Pre-existing/partial state is LEFT ALONE: never adopted, never
+# auto-cleaned, never deleted — reclamation is an explicit verified stop or
+# manual resolution only.
+refuse_prior_pg_tracking || die "pre-existing PG run tracking (pg.run and/or pg.env) detected — refusing to launch over it; state left alone (no auto-clean); resolve it manually (verified stop or cleanup)"
+
+# --- prerequisites (BOUNDED + fail on missing, never silently skip) -------------
+# NOTE: the installed Java 21 is a JRE (java/jpackage/keytool/rmiregistry only —
+# NO javac), so this run must never depend on compiling Java. The server runs
+# from the exported sbt classpath with `java`; the projection is pure SQL.
+# Every probe is BOUNDED (timeout 30): a hung daemon/runtime probe fails closed
+# instead of burning the foreground budget before the run starts.
+command -v java >/dev/null 2>&1 || die "java not on PATH (Java 21 runtime required)"
+JAVA_MAJOR="$(timeout 30 java -version 2>&1 | head -1 | sed -n 's/.*version "\([0-9]*\).*/\1/p')"
+[[ "$JAVA_MAJOR" == "21" ]] || die "Java 21 required (found major ${JAVA_MAJOR:-<probe failed>})"
+command -v node >/dev/null 2>&1 || die "node not on PATH"
+NODE_VERSION="$(node --version)"
+[[ "$NODE_VERSION" == "v24.22.3" ]] || die "explicit Node v24.22.3 required (found $NODE_VERSION)"
+command -v timeout >/dev/null 2>&1 || die "timeout(1) not on PATH (bounded sbt build requires coreutils timeout)"
+command -v sbt >/dev/null 2>&1 || die "sbt not on PATH (~/.sdkman/candidates/sbt)"
+command -v docker >/dev/null 2>&1 || die "docker not available (pg-lifecycle prerequisite)"
+timeout 30 docker info >/dev/null 2>&1 || die "docker daemon not reachable (bounded probe)"
+timeout 30 docker image inspect postgres:16-alpine >/dev/null 2>&1 \
+  || die "image postgres:16-alpine not available locally (this run does not pull images)"
+[[ -x "$ROOT/tools/engine/pg-lifecycle.sh" ]] || die "tools/engine/pg-lifecycle.sh is absent or not executable"
+[[ -f "$ROOT/tools/scale/harness/main.mjs" ]] || die "tools/scale/harness/main.mjs is absent"
+[[ -d "$ROOT/node_modules/playwright" ]] || die "root-locked Playwright is absent (npm ci at repo root)"
+
+node -e '
+const { chromium } = require("playwright");
+const fs = require("fs");
+const path = require("path");
+const exe = chromium.executablePath();
+const revDir = path.basename(path.dirname(path.dirname(exe)));
+const cacheRoot = path.dirname(path.dirname(path.dirname(exe)));
+const headlessShell = path.join(cacheRoot,
+  revDir.replace(/^chromium-/, "chromium_headless_shell-"),
+  "chrome-headless-shell-linux64", "chrome-headless-shell");
+const missing = [exe, headlessShell].filter((p) => !fs.existsSync(p));
+if (missing.length > 0) {
+  console.error("scale/run: missing Playwright Chromium binaries:\n" + missing.join("\n"));
+  process.exit(3);
+}
+' || die "Playwright Chromium binaries missing — install once with: npx playwright install chromium chromium-headless-shell"
+
+# (PG fixture exclusivity is enforced by the shared guard's
+# refuse_prior_pg_tracking — after the lock, above — and again immediately
+# before the fixture start below. The lifecycle `status` verb is NOT used as
+# an exclusivity probe: "not running" can still mean RETAINED stale tracking.)
+
+# The clock started BEFORE the lock wait + prerequisites: fail closed NOW if
+# the TOTAL budget (including lock acquisition) is already consumed.
+DEADLINE_REMAINING_S=$(declare_deadline_remaining)
+if [[ $DEADLINE_REMAINING_S -le 0 ]]; then
+  die "overall foreground deadline (INCLUDING lock acquisition + prerequisites, +${RUN_WATCHDOG_S}s budget) already consumed — failing closed before any launch (hard kill at +${HARD_KILL_S}s)"
+fi
+
+# --- run directory + SINGLE verified teardown (shared guard; no own helper) -----
+PROFILE_LABEL="full"
+[[ "$QUICK" == "1" ]] && PROFILE_LABEL="quick-NON-ACCEPTANCE"
+RUN_ID="scale-$(date -u +%Y%m%dT%H%M%SZ)-seed${SEED}-${PROFILE_LABEL}"
+RUN_DIR="$ROOT/target/verification/$RUN_ID"
+mkdir -p "$ROOT/target/verification"
+mkdir -p "$RUN_DIR"
+
+# Teardown on EXIT/INT/TERM: the guard's SINGLE verified stop attempt ONLY while
+# a verified run is still pending (crash/signal before the main-flow stop) —
+# never a retry (the guard marks ATTEMPTED before invoking the helper, so a
+# signal arriving DURING the stop can never repeat it). Releases nothing else:
+# the build lock is released by process exit. Preserves any original nonzero
+# failure and fails on a teardown failure so a broken cleanup never looks
+# successful. NO own replacement-prone duplicate stop helper exists: the guard
+# verifies the tracked state against the recorded run identity internally.
+on_exit() {
+  local rc=$?
+  stop_owned_run_once || true
+  if [[ "$rc" -ne 0 ]]; then exit "$rc"; fi
+  if [[ "$TEARDOWN_FAILED" == "1" ]]; then exit 1; fi
+  exit 0
+}
+trap_signal() { exit "$1"; }
+trap on_exit EXIT
+trap 'trap_signal 130' INT
+trap 'trap_signal 143' TERM
+
+# --- ONE build phase per run (optimized Scala.js + server classpath) -----------
+CLASSPATH_RAW="$RUN_DIR/server-classpath.raw"
+BUILD_LOG="$RUN_DIR/sbt-build.log"
+echo "scale/run: build phase — browser/fullLinkJS + server classpath export (log: $BUILD_LOG)"
+# Bounded like the other grants: TERM after 570s, KILL 20s later. The shared
+# build lock (fd 9) is ALREADY held by this script — sbt runs under it, never
+# nested, never re-locking.
+if ! timeout -k 20 570 sbt --batch 'browser/fullLinkJS' 'export server/Runtime/fullClasspath' \
+     > "$CLASSPATH_RAW" 2> "$BUILD_LOG"; then
+  die "sbt build phase failed or exceeded the 570s+20s bound (browser/fullLinkJS or server classpath export); see $BUILD_LOG"
+fi
+if ! grep -qE '\.jar|/classes' "$CLASSPATH_RAW"; then
+  die "sbt export did not produce a JVM classpath; see $CLASSPATH_RAW and $BUILD_LOG"
+fi
+CP_LINE="$(grep -E '\.jar|/classes' "$CLASSPATH_RAW" | tail -1)"
+printf '%s\n' "$CP_LINE" > "$CLASSPATH_RAW"
+[[ -f "$ROOT/browser/web/dist/main.js" ]] || die "browser/fullLinkJS did not emit browser/web/dist/main.js"
+
+# --- PREFLIGHT (AFTER the build, BEFORE startup): BOTH phase holds + the
+# post-hold reserve MUST fit the remaining foreground budget. A profile whose
+# holds can never complete is refused BEFORE any expensive work — holds are
+# NEVER shortened. full = 600s/phase, quick = 120s/phase (harness/config.mjs
+# PROFILES); post-hold reserve = 90s (harness/deadline.mjs POST_HOLD_RESERVE).
+HOLD_S=600
+[[ "$QUICK" == "1" ]] && HOLD_S=120
+POST_HOLD_RESERVE_S=90
+REQUIRED_S=$((2 * HOLD_S + POST_HOLD_RESERVE_S))
+DEADLINE_REMAINING_S=$(declare_deadline_remaining)
+if [[ $DEADLINE_REMAINING_S -lt $REQUIRED_S ]]; then
+  die "remaining budget ${DEADLINE_REMAINING_S}s < required ${REQUIRED_S}s (2 holds x ${HOLD_S}s + ${POST_HOLD_RESERVE_S}s post-hold reserve) — refusing to start a run whose holds can never complete (holds are never shortened)"
+fi
+
+# --- start the run-owned scale-profile fixture ---------------------------------
+# RECHECK tracking absence IMMEDIATELY before start (guard API): foreign
+# tracking could have appeared during the build window. The lifecycle START
+# ALSO refuses any prior tracking (require_no_prior_tracking) — we never start
+# over it either; state is left alone.
+refuse_prior_pg_tracking || die "pre-existing PG run tracking before launch — state left alone (no auto-clean); resolve it manually (verified stop or cleanup)"
+echo "scale/run: starting run-owned disposable PostgreSQL (profile: scale)"
+# A failed/partial start exits here (set -e) BEFORE any stop is armed; the
+# lifecycle's own run-scoped startup-failure cleanup (abort_started_run) is
+# the only reclaim path there — a failed start never arms our stop.
+"$LIFECYCLE" start --profile scale
+# Arm the verified teardown ONLY after a successful start: the guard verifies
+# the post-start state (both pointers regular nonsymlink files, exactly one
+# ID=/RUN= field, valid 12/64-hex container id, scale run format) and records
+# the run identity. A missing/duplicate/malformed/symlink state makes
+# record_owned_run fail NONZERO — halt here and NEVER use this fixture.
+record_owned_run scale || die "post-start fixture state invalid — halting before the harness; not using this fixture; pointer KEPT"
+# The exact run-owned container id (guard-verified 12/64-hex; recorded values
+# are never echoed by the guard).
+PG_CID="$PG_OWNED_ID"
+PG_PORT="$(sed -n 's/^DF_PG_PORT=//p' "$PG_ENV_FILE")"
+[[ -n "$PG_PORT" ]] || die "pg.env did not report DF_PG_PORT after start"
+tcp_ready=0
+for _ in $(seq 1 60); do
+  if (exec 3<>/dev/tcp/127.0.0.1/$PG_PORT) 2>/dev/null; then tcp_ready=1; break; fi
+  sleep 0.5
+done
+[[ $tcp_ready -eq 1 ]] || die "disposable PostgreSQL did not accept TCP connections on 127.0.0.1:$PG_PORT within the bounded wait"
+
+# The Docker backing directory the lifecycle recorded for the bounded disk
+# monitor (the container id was verified + recorded by the guard above).
+PG_BACKING="$(sed -n 's/^BACKING=//p' "$PG_RUN_FILE" 2>/dev/null || true)"
+[[ -n "$PG_BACKING" ]] || die "pg.run lacks BACKING=<dir> (scale lifecycle must record the Docker backing dir for the bounded disk monitor)"
+
+# --- the scale run ---------------------------------------------------------------
+PROFILE="full"
+[[ "$QUICK" == "1" ]] && PROFILE="quick"
+echo "scale/run: profile=$PROFILE seed=$SEED — harness starting (evidence: $RUN_DIR; watchdog at +${RUN_WATCHDOG_S}s, hard kill at +${HARD_KILL_S}s)"
+# Backstop bound: the harness is killed at DEADLINE_EPOCH_S + 60 s AT THE
+# LATEST (timeout TERM; -k 20 adds the kill grace). 1620 + 60 + 20 = 1700 —
+# this WIDENS the margin to ~100 s before the 1800 s external hard kill so the
+# SINGLE verified PG stop (trap/main-flow) always has bounded time left.
+NODE_BOUND_S=$((DEADLINE_EPOCH_S + 60 - $(date +%s)))
+if [[ $NODE_BOUND_S -le 0 ]]; then
+  die "overall foreground deadline already consumed by build/startup (+${RUN_WATCHDOG_S}s budget) — failing closed BEFORE the harness starts"
+fi
+set +e
+timeout -k 20 "$NODE_BOUND_S" node "$ROOT/tools/scale/harness/main.mjs" \
+  --profile "$PROFILE" \
+  --seed "$SEED" \
+  --run-dir "$RUN_DIR" \
+  --repo-root "$ROOT" \
+  --classpath-file "$CLASSPATH_RAW" \
+  --pg-env-file "$PG_ENV_FILE" \
+  --asset-root "$ROOT/browser/web" \
+  --pg-container-id "$PG_CID" \
+  --pg-backing-dir "$PG_BACKING" \
+  --deadline-epoch-ms "$((DEADLINE_EPOCH_S * 1000))"
+rc=$?
+set -e
+if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+  die "scale harness exceeded the overall foreground deadline backstop (+$((DEADLINE_EPOCH_S + 60 - START_EPOCH_S))s) — killed BEFORE the ${HARD_KILL_S}s external hard kill (progress evidence: $RUN_DIR/progress.json)"
+fi
+
+# SINGLE verified stop of our run through the guard (never retried; the trap
+# no-ops once done/attempted/failed). A failed/ambiguous teardown must exit
+# NONZERO here — a broken cleanup can never slide into a "successful" exit.
+stop_owned_run_once || die "fixture teardown FAILED after the harness — failing closed; pointer KEPT (resolve manually with ownership verification; do NOT reuse)"
+
+if [[ $rc -ne 0 ]]; then
+  die "scale harness exited non-zero (rc=$rc); evidence under $RUN_DIR (gates fail closed)"
+fi
+[[ -f "$RUN_DIR/gates.json" ]] || die "scale run produced no gates.json — missing evidence fails closed"
+# Diagnostic vs acceptance decision (fail closed, no masking):
+#   FULL  — succeeds iff g.ok === true (gatesOk AND acceptance).
+#   QUICK — ALWAYS non-acceptance (g.ok is false BY DESIGN: ok = gatesOk &&
+#           acceptance, and quick acceptance is false). The diagnostic status
+#           may succeed ONLY when gatesOk === true AND the evidence EXPLICITLY
+#           says quick/NON-ACCEPTANCE — never for full, never for missing or
+#           inconsistent evidence.
+node -e '
+const fs = require("fs");
+const g = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const mode = process.argv[2];
+if (mode === "quick") {
+  const explicitlyQuick = g.acceptance === false &&
+    /NON-ACCEPTANCE/.test(String(g.acceptanceNote ?? ""));
+  if (!explicitlyQuick) process.exit(1); // wrong/inconsistent evidence: fail
+  process.exit(g.gatesOk === true ? 0 : 1);
+}
+process.exit(g.ok === true ? 0 : 1);
+' "$RUN_DIR/gates.json" "$([[ "$QUICK" == "1" ]] && echo quick || echo full)" \
+  || die "scale $([[ "$QUICK" == "1" ]] && echo 'quick diagnostic: gates FAILED' || echo 'gates FAILED (see gates.json); refusing to mask a failed gate')"
+
+if [[ "$QUICK" == "1" ]]; then
+  echo "scale/run: quick diagnostic run complete — NON-ACCEPTANCE (evidence under $RUN_DIR)"
+else
+  echo "scale/run: FULL acceptance profile PASSED; evidence under $RUN_DIR"
+fi

@@ -1,6 +1,7 @@
 # M0 characterization fixtures
 
-Behavioral baseline for the DarkForest rewrite. Everything here is
+Behavioral baseline for the DarkForest rewrite ([plan](../docs/dark-forest-rewrite.md),
+runbook [docs/dark-forest-e2e.md](../docs/dark-forest-e2e.md)). Everything here is
 synthetic: invented event IDs, node IDs and UUIDs in throwaway temporary databases.
 No production data, services, credentials or the live dashboard state are read or written.
 
@@ -21,6 +22,8 @@ No production data, services, credentials or the live dashboard state are read o
 ```sh
 characterization/run.sh          # needs node 24 via nvm and CHROME_BIN (defaults to google-chrome)
 ```
+
+The recorded results for this milestone are in [docs/milestones/m0.md](../docs/milestones/m0.md).
 
 ## Why these behaviors matter for M1
 

@@ -91,10 +91,20 @@ final class CardScene(canvas: js.Dynamic):
     gl.linkProgram(prog)
     if !gl.getProgramParameter(prog, gl.LINK_STATUS).asInstanceOf[Boolean] then
       js.Dynamic.global.console.error("card scene link failed")
+    // A linked program keeps its own compiled copy, so the shader objects are only
+    // needed until the link completes. Dispose them here instead of leaking them for
+    // the life of the context (WebGL keeps a shader alive until deleteShader even once
+    // the program drops its references). c9 counts shader create/delete, so a shader
+    // that is never deleted would surface as allocated - freed > 3.
+    gl.deleteShader(vertex)
+    CardScene.bumpFree("shaders")
+    gl.deleteShader(fragment)
+    CardScene.bumpFree("shaders")
     prog
 
   private def compile(kind: js.Dynamic, source: String): js.Dynamic =
     val shader = gl.createShader(kind)
+    CardScene.bumpAlloc("shaders")
     gl.shaderSource(shader, source)
     gl.compileShader(shader)
     shader
@@ -170,24 +180,49 @@ final class CardScene(canvas: js.Dynamic):
 
 object CardScene:
   /** Real live-resource accounting exposed as window.__dfGl: the reload harness
-   *  (check c9) counts ACTUAL allocated/freed GL objects across HMR cycles, never
-   *  mere flags. allocated - freed == live buffers + programs at all times. */
-  private val live = scala.collection.mutable.Map[String, Int]("buffers" -> 0, "programs" -> 0)
-  private var allocatedCount = 0
-  private var freedCount = 0
+   *  (check c9) counts ACTUAL GL create/delete calls across HMR cycles, never mere
+   *  flags. allocated - freed == live buffers + programs + shaders at all times.
+   *
+   *  The counters are WINDOW-SCOPED on purpose. Every HMR hot replacement loads a
+   *  fresh ES module with a fresh CardScene companion object; keeping the counters in
+   *  the object (as an earlier revision did) reset them on every remount, so the old
+   *  scene's frees were invisible and c9 could never observe that a previous scene
+   *  leaked (freed stayed 0). One counters object shared on `window` makes
+   *  allocated/freed cumulative across every mount generation, so "the prior scene's
+   *  objects were really freed" (freed > 0, and allocated - freed == the 3 objects
+   *  the live scene retains: 2 buffers + 1 program) is measurable at the wire.
+   *  Shaders are counted too and disposed right after the link, so a shader that is
+   *  never deleted would push allocated - freed above 3. */
+  private def counters(): js.Dynamic =
+    val win = js.Dynamic.global.window
+    val existing = win.__dfGlCounters
+    if js.isUndefined(existing) then
+      val created = js.Dynamic.literal(buffers = 0, programs = 0, shaders = 0, allocated = 0, freed = 0)
+      win.__dfGlCounters = created
+      created
+    else
+      existing
+
+  private def num(d: js.Dynamic): Double = d.asInstanceOf[Double]
 
   private def publish(): Unit =
-    val w = js.Dynamic.global.window
-    w.__dfGl = js.Dynamic.literal(
-      buffers = live("buffers"), programs = live("programs"),
-      allocated = allocatedCount, freed = freedCount)
+    val c = counters()
+    js.Dynamic.global.window.__dfGl = js.Dynamic.literal(
+      buffers = c.buffers, programs = c.programs, shaders = c.shaders,
+      allocated = c.allocated, freed = c.freed)
 
   private def bumpAlloc(kind: String): Unit =
-    live(kind) = live(kind) + 1
-    allocatedCount += 1
+    val c = counters()
+    if kind == "buffers" then c.buffers = num(c.buffers) + 1.0
+    else if kind == "programs" then c.programs = num(c.programs) + 1.0
+    else c.shaders = num(c.shaders) + 1.0
+    c.allocated = num(c.allocated) + 1.0
     publish()
 
   private def bumpFree(kind: String): Unit =
-    live(kind) = live(kind) - 1
-    freedCount += 1
+    val c = counters()
+    if kind == "buffers" then c.buffers = num(c.buffers) - 1.0
+    else if kind == "programs" then c.programs = num(c.programs) - 1.0
+    else c.shaders = num(c.shaders) - 1.0
+    c.freed = num(c.freed) + 1.0
     publish()

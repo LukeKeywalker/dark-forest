@@ -14,6 +14,15 @@ import path from "node:path";
 
 export const BARRIER_KEY = 8641275; // test-only; distinct from PgStore's command keyspace
 
+// R1 (M3-I-R1): errors flagged synthetic are own bounded messages that are
+// evidence-safe (no queries/SQL payloads/credentials); every OTHER error must
+// be reduced to its class name at record boundaries (plant.mjs safeErrBrief).
+function markSynthetic(err) {
+  if (err && typeof err === "object") err.synthetic = true;
+  return err;
+}
+const holderSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 export class PgHarness {
   #repoRoot;
   #script;
@@ -51,14 +60,19 @@ export class PgHarness {
       let err = "";
       const timer = setTimeout(() => {
         child.kill("SIGKILL");
-        reject(new Error(`pg sql timed out: ${query.slice(0, 80)}`));
+        const e = new Error(`pg sql timed out: ${query.slice(0, 80)}`);
+        e.safeDetail = "timeout"; // additive, enum-safe (R1)
+        reject(e);
       }, timeoutMs);
       child.stdout.on("data", (d) => { out += d; });
       child.stderr.on("data", (d) => { err += d; });
       child.on("close", (code) => {
         clearTimeout(timer);
-        if (code !== 0) reject(new Error(`pg sql failed (rc=${code}): ${err.trim().slice(0, 300)}`));
-        else resolve(out.trimEnd());
+        if (code !== 0) {
+          const e = new Error(`pg sql failed (rc=${code}): ${err.trim().slice(0, 300)}`);
+          e.safeDetail = `rc=${code}`; // additive, numeric-only (R1)
+          reject(e);
+        } else resolve(out.trimEnd());
       });
     });
   }
@@ -69,6 +83,50 @@ export class PgHarness {
     const line = out.split("\n").find((l) => l.length > 0);
     if (!line) return null;
     return line.split("|");
+  }
+
+  /**
+   * Feed a MULTI-STATEMENT script through one psql stdin invocation (the script
+   * controls its own BEGIN/COMMIT). Used by the M2 fixture helpers for the
+   * commit-head + journal + notify transactions that mirror PgStore's topology
+   * hooks on the disposable synthetic fixture (single atomic visibility).
+   * Never touches production objects; same run-owned lifecycle as `sql`.
+   */
+  async sqlScript(script, { timeoutMs = 30000, retries = 3 } = {}) {
+    let lastError = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await this.#sqlScriptOnce(script, timeoutMs);
+      } catch (err) {
+        lastError = err;
+        if (!/connection|socket|terminating/i.test(String(err?.message ?? err))) throw err;
+        if (attempt < retries) await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+    throw lastError;
+  }
+
+  #sqlScriptOnce(script, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.#script, ["psql", "-At", "-q"], {
+        cwd: this.#repoRoot,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      let err = "";
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`pg script timed out: ${script.slice(0, 80)}`));
+      }, timeoutMs);
+      child.stdout.on("data", (d) => { out += d; });
+      child.stderr.on("data", (d) => { err += d; });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) reject(new Error(`pg script failed (rc=${code}): ${err.trim().slice(0, 400)}`));
+        else resolve(out.trimEnd());
+      });
+      child.stdin.end(script);
+    });
   }
 
   async count(query) {
@@ -144,6 +202,129 @@ export class PgHarness {
     const row = await this.sqlRow(
       `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND objid = ${BARRIER_KEY} AND granted = true LIMIT 1`);
     if (!row) throw new Error("barrier lock holder not found in pg_locks");
+    return parseInt(row[0], 10);
+  }
+
+  // --- M3 plant topology-lock holder (additive; M3 executor I) -----------------
+  //
+  // PgStore.lockTopology serialises plant/settle/topology mutations with
+  // pg_advisory_xact_lock(hashtext('darkforest-topology'), hashtext(forest)) — a
+  // SEPARATE advisory namespace from the single-arg claim-race barrier key and
+  // from the two-arg command keys. The M3 plant overlap case takes the SAME
+  // session-level lock from an independent psql session so two simultaneous
+  // plant transactions are OBSERVABLY blocked on it (pg_stat_activity +
+  // pg_blocking_pids) BEFORE the release. Test-only; no DDL; the lock is
+  // released by closing the session (stdin end) exactly like the barrier holder.
+
+  static safeForestId(value) {
+    if (!/^[A-Za-z0-9._:-]{1,64}$/.test(String(value ?? ""))) {
+      throw new Error(`pg.mjs: refusing unsafe forest id: ${String(value).slice(0, 60)}`);
+    }
+    return value;
+  }
+
+  /**
+   * Open a psql stdin session that takes the SESSION-level topology advisory
+   * lock for `forestId` (held until release()/terminate()). Bounded readiness
+   * wait, same discipline as openBarrierHolder.
+   *
+   * R1 (M3-I-R1) hardening:
+   *  - the holder pid is captured from THIS exact child's stdout
+   *    (SELECT pg_backend_pid()) — never guessed from pg_locks;
+   *  - the lock row is asserted EXACT (locktype/granted/classid/objid/
+   *    objsubid=2/pid) — the two-argument advisory form maps to objsubid=2;
+   *  - EVERY throw path releases/awaits the holder (bounded, SIGKILL on the
+   *    captured child ONLY — no process groups, no other pids);
+   *  - release() verifies the exit status; terminate() is the fail-closed
+   *    bounded path; stderr is drained but never recorded raw.
+   */
+  async openTopologyHolder(forestId = "main") {
+    const forest = PgHarness.safeForestId(forestId);
+    const child = spawn(this.#script, ["psql", "-At", "-q", "-v", "ON_ERROR_STOP=1"], {
+      cwd: this.#repoRoot,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", () => { /* drained; never recorded raw (R1) */ });
+    // ONE close listener — the single source of truth for the exit (no races).
+    const exited = new Promise((resolve) => child.on("close", (code, signal) => resolve({ code, signal })));
+    child.stdin.write(
+      `SELECT pg_backend_pid();\n` +
+      `SELECT pg_advisory_lock(hashtext('darkforest-topology'), hashtext('${forest}'));\n` +
+      `SELECT 'held';\n`);
+    // Bounded, EXACT-child-only teardown (re-aping is safe: exit fields checked).
+    const killChild = async () => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      const outcome = await Promise.race([exited, holderSleep(5000).then(() => "timeout")]);
+      if (outcome === "timeout") {
+        throw markSynthetic(new Error("topology holder child did not exit after SIGKILL within 5s"));
+      }
+      return outcome;
+    };
+    try {
+      const deadline = Date.now() + 15000;
+      while (!out.includes("held") && Date.now() < deadline) {
+        if (child.exitCode !== null || child.signalCode !== null) break;
+        await holderSleep(50);
+      }
+      if (!out.includes("held")) {
+        await killChild();
+        throw markSynthetic(new Error(`topology holder did not confirm (rc=${child.exitCode ?? "killed"})`));
+      }
+      const pidLine = out.split("\n").map((l) => l.trim()).find((l) => /^\d+$/.test(l));
+      const pid = pidLine ? parseInt(pidLine, 10) : null;
+      if (!pid || pid <= 0) {
+        await killChild();
+        throw markSynthetic(new Error("topology holder: pg_backend_pid() not captured"));
+      }
+      // EXACT pg_locks assertion for the CAPTURED pid (two-argument advisory
+      // form -> objsubid=2, classid/objid are the hashtext keys).
+      const lockRow = await this.sqlRow(
+        `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted = true ` +
+        `AND pid = ${pid} AND objsubid = 2 ` +
+        `AND classid = hashtext('darkforest-topology')::oid ` +
+        `AND objid = hashtext('${forest}')::oid`);
+      if (!lockRow || lockRow[0] !== "1") {
+        await killChild();
+        throw markSynthetic(new Error(`topology holder pid=${pid}: exact pg_locks row not found`));
+      }
+      return {
+        pid,
+        release: async () => {
+          // Graceful: EOF ends the psql session, which releases the lock.
+          try { child.stdin.end(); } catch { /* ignore */ }
+          const outcome = await Promise.race([exited, holderSleep(5000).then(() => "timeout")]);
+          if (outcome === "timeout") {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+            await Promise.race([exited, holderSleep(5000).then(() => "timeout")]);
+            throw markSynthetic(new Error("topology holder did not exit on EOF within 5s; SIGKILLed exact child"));
+          }
+          if (outcome.code !== 0) {
+            throw markSynthetic(new Error(`topology holder exited rc=${outcome.code} on release`));
+          }
+        },
+        terminate: async () => { await killChild(); },
+      };
+    } catch (err) {
+      // Fail-closed: NEVER leave a held topology lock behind on any throw path
+      // (PID validation, polling, or pg_locks assertion failures included).
+      try { await killChild(); } catch { /* already reaped */ }
+      throw err;
+    }
+  }
+
+  /** The pid holding the session-level topology lock for `forestId` (exact
+   *  pg_locks row). R1 fix: the two-argument advisory form maps to
+   *  objsubid=2 with classid/objid as the hashtext keys — the previous
+   *  objid/suboid mapping was wrong. Test-only cross-check helper. */
+  async topologyHolderPid(forestId = "main") {
+    const forest = PgHarness.safeForestId(forestId);
+    const row = await this.sqlRow(
+      `SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted = true AND objsubid = 2 ` +
+      `AND classid = hashtext('darkforest-topology')::oid ` +
+      `AND objid = hashtext('${forest}')::oid LIMIT 1`);
+    if (!row) throw markSynthetic(new Error("topology lock holder not found in pg_locks"));
     return parseInt(row[0], 10);
   }
 

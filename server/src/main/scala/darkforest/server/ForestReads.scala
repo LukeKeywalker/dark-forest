@@ -32,6 +32,31 @@ trait ForestReads:
    */
   def snapshot(actor: ActorId, rowLimit: Int): IO[WindowSnapshot]
 
+  /**
+   * M4 manage-access probe (server/m4-contract.md §5): the EXACT SET of workspaces in which
+   * the actor holds an ACTUAL `Read` AND `Manage` grant pair on the SAME `(actor,
+   * workspaceId)` membership in this forest — NEVER a global union across different
+   * workspaces. Used for the capability announcement AND announced-set tracking: losing ANY
+   * announced workspace (even while OTHER Read+Manage workspaces remain) is a detectable
+   * Manage-axis loss — a Boolean ANY-workspace probe could NOT see it (stale scoped results).
+   * DEFAULT: the EMPTY set (fail-closed) — only the production JDBC implementation queries
+   * SQL; every existing M1/M2/M3 harness implementation keeps compiling untouched and stays
+   * fail-closed (they never negotiate `m2:m3:m4:` anyway).
+   */
+  def manageWorkspacesFor(actor: ActorId): IO[Set[String]] = IO.pure(Set.empty)
+
+  /**
+   * M4 post-store PER-TARGET re-authorization (server/m4-contract.md §3/§5): true iff EVERY
+   * listed conversation currently resolves to a workspace inside the actor's exact
+   * same-workspace Read+Manage set ([[manageWorkspacesFor]]). A conversation that cannot be
+   * resolved (missing/unauthorized row) is NEVER authorizable. This is the receipt/job and
+   * batch disclosure guard: the post-store probe re-authorizes the SAME targets (not a
+   * blanket any-workspace check), so a grant lost mid-flight can never emit a stale scoped
+   * result for a newly unauthorized target. DEFAULT: `false` (fail-closed).
+   */
+  def manageTargetsAuthorized(actor: ActorId, conversationIds: List[String]): IO[Boolean] =
+    IO.pure(false)
+
 /** Grant vocabulary wire order (browser/contract.md §4: seed-aligned, no invented grants). */
 object GrantVocabulary:
   val Ordered: List[String] = List("Read", "Claim", "Plant")
@@ -70,6 +95,47 @@ object JdbcForestReads:
 
   private val HeadSql = "SELECT head FROM forests WHERE forest_id = ?"
 
+  /**
+   * M4 same-workspace Read+Manage workspace set (server/m4-contract.md §5): the join key
+   * includes `workspace_id` BY CONSTRUCTION — a `Read` in one workspace plus a `Manage` in
+   * ANOTHER is NOT access (no global union). Requires the `Manage` permission CHECK widened
+   * by the V9 migration (additive; tools/engine/m4-management.md §5).
+   */
+  private val ManageWorkspacesSql =
+    """SELECT DISTINCT g.workspace_id
+      |FROM membership_grants g
+      |JOIN membership_grants m
+      |  ON  m.forest_id    = g.forest_id
+      |  AND m.actor_id     = g.actor_id
+      |  AND m.workspace_id = g.workspace_id
+      |WHERE g.forest_id = ? AND g.actor_id = ?
+      |  AND g.permission = 'Read'
+      |  AND m.permission = 'Manage'""".stripMargin
+
+  /**
+   * M4 per-target post-store re-authorization: counts the listed conversations whose
+   * `workspace_id` is inside the actor's exact same-workspace Read+Manage set. The caller
+   * compares the count with the requested id count (a missing/unresolvable conversation is
+   * NEVER authorizable — it lowers the count). Parameterized; the placeholder list is built
+   * from the batch bound (≤ 32 wire targets; the core bound 1000 is the server-side ceiling).
+   */
+  private def manageTargetCheckSql(placeholders: String): String =
+    s"""SELECT count(*)
+       |FROM conversations c
+       |WHERE c.forest_id = ? AND c.conversation_id IN ($placeholders)
+       |  AND EXISTS (
+       |    SELECT 1
+       |    FROM membership_grants g
+       |    JOIN membership_grants m
+       |      ON  m.forest_id    = g.forest_id
+       |      AND m.actor_id     = g.actor_id
+       |      AND m.workspace_id = g.workspace_id
+       |    WHERE g.forest_id = c.forest_id AND g.actor_id = ?
+       |      AND g.workspace_id = c.workspace_id
+       |      AND g.permission = 'Read'
+       |      AND m.permission = 'Manage'
+       |  )""".stripMargin
+
   private val WindowSql =
     """SELECT c.conversation_id, c.status, c.owner_id, c.claim_rev
       |FROM conversations c
@@ -92,6 +158,34 @@ final class JdbcForestReads(pool: JdbcPool, forestId: ForestId) extends ForestRe
     queryRows(JdbcForestReads.GrantsSql, actor,
       rs => GrantVocabulary.canonical(rs.getString(1)))
       .map(_.distinct.sortBy(GrantVocabulary.Ordered.indexOf(_)))
+
+  override def manageWorkspacesFor(actor: ActorId): IO[Set[String]] =
+    queryRows(JdbcForestReads.ManageWorkspacesSql, actor, rs => Some(rs.getString(1)))
+      .map(_.toSet)
+
+  override def manageTargetsAuthorized(actor: ActorId, conversationIds: List[String]): IO[Boolean] =
+    conversationIds match
+      case Nil => IO.pure(true) // nothing to re-authorize
+      case ids =>
+        val placeholders = ids.map(_ => "?").mkString(", ")
+        pool.use { connection =>
+          IO.blocking {
+            val statement = connection.prepareStatement(
+              JdbcForestReads.manageTargetCheckSql(placeholders))
+            try
+              statement.setString(1, fid)
+              ids.zipWithIndex.foreach { case (id, i) => statement.setString(2 + i, id) }
+              // The ACTOR whose Read+Manage pair must cover the target's workspace (the
+              // placeholder order matches the SQL: forest, the conversation ids, actor).
+              statement.setString(2 + ids.length, actor.value)
+              val result = statement.executeQuery()
+              try
+                if result.next() then result.getLong(1) == ids.length.toLong
+                else false
+              finally result.close()
+            finally statement.close()
+          }
+        }
 
   def snapshot(actor: ActorId, rowLimit: Int): IO[WindowSnapshot] =
     val limit = math.max(1, math.min(rowLimit, 500))

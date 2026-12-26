@@ -148,7 +148,10 @@ lazy val memory = project
 // ------------------------------------------------------------------ postgres (JVM)
 lazy val postgres = project
   .in(file("postgres"))
-  .dependsOn(coreJVM)
+  // NARROW M3 wiring (coordinator-authorized, m3-B-pin): wireJVM is added SOLELY so the postgres
+  // module can share C's event/node ProducerJson (wire/src/.../wire/ingest/ProducerJson.scala);
+  // NOT via server. All other postgres settings are unchanged.
+  .dependsOn(coreJVM, wireJVM)
   .settings(
     name := "postgres",
     scalacOptions ++= baseScalacOptions,
@@ -168,6 +171,10 @@ lazy val laws = project
     libraryDependencies += munitScalacheck % Test,
     libraryDependencies += scalacheck % Test,
     libraryDependencies += discipline % Test,
+    // M3-J-R7: PG ingest (postgres dependsOn wireJVM, which carries upickle) pulls ujson.Str$
+    // at laws/test runtime; the forked test JVM (Test/fork) needs it on its runtime classpath
+    // (ProducerJson). Pinned to wire's upickleV; Test scope only. Fixes R6 NoClassDefFoundError.
+    libraryDependencies += ("com.lihaoyi" %% "upickle" % upickleV % Test),
     Test / fork := true,
   )
 
@@ -190,7 +197,7 @@ lazy val verification = project
 // root aggregate until its sources land, so M1 verification stays bounded.
 lazy val server = project
   .in(file("server"))
-  .dependsOn(wireJVM, postgres)
+  .dependsOn(wireJVM, postgres, memory % "test->compile")
   .settings(
     name := "server",
     scalacOptions ++= baseScalacOptions,

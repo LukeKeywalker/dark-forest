@@ -40,11 +40,6 @@ export SBT_OPTS="${SBT_OPTS:--Xmx1536m -XX:ActiveProcessorCount=2}"
 [ -x tools/reload/node_modules/.bin/vite ] || die "locked Vite missing: run 'npm install' inside tools/reload/"
 [ -f tools/reload/dev.mjs ] || die "tools/reload/dev.mjs missing"
 
-# Refuse to hijack an existing PG run (another session may own it).
-if tools/engine/pg-lifecycle.sh status 2>/dev/null | grep -q "^running"; then
-  die "a pg-lifecycle run is already active; stop it first (tools/engine/pg-lifecycle.sh stop)"
-fi
-
 # --- build serialization guard (coordinator directive) ------------------------------------------
 # Hold an flock on THIS checkout's project/build.properties for the entire run: no sbt
 # may start (direct or indirect) while we hold it, and we never start one while another
@@ -53,13 +48,45 @@ fi
 exec 9<"$ROOT/project/build.properties"
 flock -x -w 600 9 || die "another DarkForest build holds project/build.properties; retry later"
 
-echo "./dev: starting disposable PostgreSQL fixture"
-tools/engine/pg-lifecycle.sh start
+# --- PG fixture lifecycle safety (shared source-only guard; this wrapper keeps its lock and traps)
+# The lifecycle `status` verb is NOT a safe exclusivity probe: "not running" can still mean
+# RETAINED state (a stale pg.run/pg.env pointer from a crashed run). The shared guard
+# (tools/engine/pg-guard.sh) refuses ANY pre-existing tracking before a launch (after the
+# lock, before any status probe) and tears the run-owned fixture down with a SINGLE verified
+# attempt that is never retried, never swallowed and never repeated on signals. The guard is
+# SOURCE-ONLY: no traps, no side effects. It derives PG_RUN_FILE/PG_ENV_FILE from ROOT and
+# defines refuse_prior_pg_tracking, record_owned_run [default|scale], stop_owned_run_once plus
+# the PG_OWNED_ID/PG_OWNED_RUN/PG_STOP_STATE/TEARDOWN_FAILED bookkeeping (values never echoed).
+LIFECYCLE="$ROOT/tools/engine/pg-lifecycle.sh"
+source "$ROOT/tools/engine/pg-guard.sh"
 
-cleanup() {
-  echo "./dev: stopping run-owned PostgreSQL fixture"
-  tools/engine/pg-lifecycle.sh stop || true
+# Teardown on EXIT/INT/TERM: a SINGLE verified stop ONLY while a verified run is
+# still pending — never a retry, never repeated on signals. Preserves any original
+# nonzero failure and fails on a teardown failure so a broken cleanup never looks
+# successful.
+on_exit() {
+  local rc=$?
+  stop_owned_run_once || true
+  if [[ "$rc" -ne 0 ]]; then exit "$rc"; fi
+  if [[ "$TEARDOWN_FAILED" == "1" ]]; then exit 1; fi
+  exit 0
 }
-trap cleanup EXIT INT TERM
+trap_signal() { exit "$1"; }
+
+# After the lock and BEFORE any fixture launch / status probe: refuse any
+# pre-existing tracking (left alone, no auto-clean).
+refuse_prior_pg_tracking || die "pre-existing PG run tracking (pg.run and/or pg.env) detected — refusing to launch; state left alone (no auto-clean); resolve it manually (verified stop or cleanup)"
+
+echo "./dev: starting disposable PostgreSQL fixture"
+# A failed/partial start exits here (set -e) BEFORE any stop is armed; A's start
+# path cleans its own run-scoped partial, so a partial start never arms a stop.
+"$LIFECYCLE" start || die "pg-lifecycle start failed"
+# Arm the verified teardown ONLY after a successful start. A missing/duplicate/
+# malformed/symlink post-start state makes record_owned_run fail NONZERO — halt here
+# and NEVER proceed to use an unexpected fixture (dev.mjs is not started).
+record_owned_run || die "post-start fixture state invalid — halting; not using this fixture; pointer KEPT"
+trap on_exit EXIT
+trap 'trap_signal 130' INT
+trap 'trap_signal 143' TERM
 
 "$NODE_HOME/bin/node" tools/reload/dev.mjs "$@"

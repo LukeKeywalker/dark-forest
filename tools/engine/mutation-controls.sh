@@ -55,8 +55,24 @@ scaffold() { # dir
   local dir="$1"
   rm -rf "$dir"
   mkdir -p "$dir/project" "$dir/src/main/scala/darkforest/core" \
+           "$dir/src/main/scala/darkforest/core/ingest" \
+           "$dir/src/main/scala/darkforest/core/management" \
+           "$dir/src/main/scala/screen/m4" \
            "$dir/src/main/scala/darkforest/memory" "$dir/src/test/scala/darkforest/mutation"
   cp "$CORE_SRC"/*.scala "$dir/src/main/scala/darkforest/core/"
+  # M3 (coordinator-authorized, m3-B-pin): core/Creation.scala imports the canonical ingest
+  # validator (darkforest.core.ingest.Validate.isCanonicalUuid), so the scratch tree must also
+  # carry the ingest subdir or the copies will not compile. All prior controls/versions unchanged.
+  cp "$CORE_SRC"/ingest/*.scala "$dir/src/main/scala/darkforest/core/ingest/"
+  # M4-V2 (coordinator-authorized): current production memory/MemoryStore.scala imports
+  # darkforest.core.management.{...} (ExplanationRefusal/ExplanationBoundError/DiagnosticKind etc.,
+  # all defined in core/.../management/Explanation.scala), and ViewFilter.scala imports +
+  # Reads.scala references darkforest.screen.m4.M4Filters (core/src/main/scala/screen/m4/
+  # M4Filters.scala, package darkforest.screen.m4, no imports). Without these subpackages every
+  # scratch copy (baseline + mutants) fails to compile. Copy the REAL production files verbatim
+  # into the matching package paths; probes, plant anchors and all checks unchanged.
+  cp "$CORE_SRC"/management/*.scala "$dir/src/main/scala/darkforest/core/management/"
+  cp "$ROOT/core/src/main/scala/screen/m4/M4Filters.scala" "$dir/src/main/scala/screen/m4/"
   cp "$MEM_SRC"/*.scala  "$dir/src/main/scala/darkforest/memory/"
   printf 'sbt.version=1.10.7\n' > "$dir/project/build.properties"
   cat > "$dir/build.sbt" <<'SBT'

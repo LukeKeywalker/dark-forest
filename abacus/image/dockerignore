@@ -1,0 +1,22 @@
+# abacus/image/dockerignore — lands as the .dockerignore at the ROOT of the fresh
+# build context (target/verification/m5-image-<slug>/context/). DENY-ALL, then
+# re-include ONLY the narrow allowlisted trees that build.sh assembles there.
+# Defense in depth: the context itself is built positive-only (every file checked
+# against abacus/image/inputs-pinned.sha256 or a strict cache-path allowlist),
+# never from the repo root, and never contains state/, .git/, logs, .env,
+# fixtures, credentials, keys, certs, trust stores or other projects.
+#
+# Verified semantics (Docker 27.3.1): `*` excludes every top-level entry; the
+# `!dir/` re-inclusions below restore exactly these trees and their contents.
+# The context tree is exactly: Dockerfile, .dockerignore, opt/, lib/, lib64/,
+# app/, legal/ — anything else appearing here is a builder bug and fails closed
+# at assembly time, before docker is ever invoked.
+
+*
+!Dockerfile
+!.dockerignore
+!opt/
+!lib/
+!lib64/
+!app/
+!legal/

@@ -1,0 +1,315 @@
+# DarkForest M5 — dedicated private Abacus stack (TEMPLATE) — J4 targeted static fixes
+#
+# STATUS: LANDED at abacus/stack/ (J4 targeted static fixes + J5
+# production-contract updates). Present contract: the E5 FINAL image build
+# EXISTS (m5-image-e5-r2, SUCCESS, image
+# sha256:e0bcfdcb323fdab099a10ed629297b4d1eb5280775e49c89b27dd6dfc4cc682b,
+# coordinator-confirmed x2); the D4 runtime corrections (session-expiry fix,
+# atomic gateway verification, cookie strictness, secrets hardening — suite 43
+# checks) are LANDED. J5 (exclusive build/test owner) runs the FIRST authorized
+# isolated rehearsal, foreground, in the exclusive slot. Drafts 1/2/3
+# are preserved untouched at target/verification/m5-J-draft{1,2,3}/. Scope
+# authority: docs/dark-forest-rewrite.md §7
+# ("Abacus only"), docs/dark-forest-e2e.md, docs/milestones/m4.md FINAL handoff,
+# the LANDED D3 runtime contract (server/m5-private.md — darkforest.server.PrivateMain)
+# and the LANDED E4 image contract (abacus/image.md — image.json schema
+# darkforest-m5-image/3).
+#
+# STANDING: **shadow-only default. No traffic. No live approval exists anywhere.**
+# Deployment requires SEPARATE authorization (abacus/rollback.md §4/§9). The private
+# HTTPS/WSS gateway and the IdP session bridge do NOT exist yet, so the runtime is
+# unreachable and 401-closed by design. NO live smoke is part of M5. NOTHING here
+# authorizes operational activation. NO sudo appears anywhere.
+#
+# Consumed inputs (references only — NO credential or secret VALUE appears anywhere
+# in this file, in argv, or in any log this stack can produce):
+#   * App image: the immutable sha256:<64-hex> image id from
+#     target/verification/m5-image-<SLUG>/image.json (E5 schema
+#     darkforest-m5-image/3; field image_id; status SUCCESS; tagged=false;
+#     NO mutable tag ever). Final-build evidence: m5-image-e5-r2 (image
+#     sha256:e0bcfdcb323fdab099a10ed629297b4d1eb5280775e49c89b27dd6dfc4cc682b).
+#     The image ENTRYPOINT is the PINNED exact vector
+#     ["/opt/java/bin/java","-XX:ActiveProcessorCount=2","-Xmx1536m","-XX:-UsePerfData",
+#      "-cp","/app/jars/*","darkforest.server.PrivateMain"] (rehearsal pins it byte-exact).
+#   * DB image: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+#     — the digest IS the pin; guard via RepoDigests (NOT RepoTags). Local image id
+#     sha256:f67ed0fd71923a18e1e67a6a1a3592056b3b85616fdff9c8dc17ef2ea0ebc729,
+#     PG_MAJOR=16 (PG 16.16), alpine official entrypoint, postgres OS uid/gid 70,
+#     initdb temp server socket-only, .sh init files sourced as uid 70,
+#     POSTGRES_PASSWORD_FILE via file_env + unset, pg_hba appended
+#     `host all all all scram-sha-256`, listen_addresses='*'.
+#   * Local daemon pins (rehearsal enforces EXACTLY): Docker server 27.3.1,
+#     compose v2.29.7, default context on unix:///var/run/docker.sock.
+#
+# Interpolation inputs (host-side only; NONE ever enters a container):
+#   DF_APP_IMAGE_ID    REQUIRED. Immutable app image id sha256:<64 hex>.
+#   DF_APP_PORT        REQUIRED. Loopback host port (0 = docker-assigned random;
+#                      rehearsal). Deployment picks a port ONLY after a preflight
+#                      availability check (rollback §4).
+#   DF_PG_DATA_PATH    REQUIRED for deployment — the DEDICATED, EXTERNALLY
+#                      PROVISIONED, QUOTA-CONSTRAINED, EMPTY, non-symlink directory
+#                      for persistent PG data, owned uid/gid 70, mode 0700.
+#                      Fail-closed: unset ⇒ compose refuses. NO automatic named
+#                      volume exists. NOTE (J5, compose v2.29.7): long-syntax
+#                      `create_host_path` is NOT supported by the pinned compose
+#                      (validator rejects it) — the Docker daemon auto-creates
+#                      missing bind sources (compose models it as
+#                      bind.create_host_path=true), so the path MUST be
+#                      pre-verified by the §4.1 deployment preflight BEFORE
+#                      `up`; no automatic named volumes anywhere.
+#   DF_SECRET_DIR      Directory holding the private secret FILES (provisioning:
+#                      rollback §4.4). File REFERENCES only.
+#   DF_PRIVATE_ORIGIN  Private HTTPS authority (D3 §1); default = RFC6761 pin
+#                      https://forest.invalid.
+#   DF_PRIVATE_MODE    shadow (fail-closed DEFAULT) | serve. serve requires
+#                      separate authorization AND the ingest_token secret.
+#
+# TOPOLOGY GUARANTEES (rewrite §7; D3 §10):
+#   * Explicit project; EXACTLY two services (app + private PG16). No other
+#     service; no monitoring DB reuse; no inference nginx route or existing Compose
+#     project touched.
+#   * ONE compose-scoped project network — a dedicated bridge network: the db
+#     publishes NO port to any host interface and is reachable only as db:5432
+#     from the app on this network. Docker `internal: true` networks can break
+#     loopback app publication (version-dependent, unverified here), so a DEDICATED
+#     BRIDGE is kept — the isolation guarantee that matters is: no host binding on
+#     the db, exactly these two containers attached, app loopback-only. No host
+#     networking is changed by this stack.
+#   * No GPU reservation, no Docker socket mount, no watch/hot-swap/debug, no shell
+#     in the app image (FROM scratch; probes are external HTTP only).
+#   * Bounded CPU/memory/PIDs/tmpfs/logs on BOTH services; read-only rootfs;
+#     no-new-privileges; cap_drop ALL on both and NO capability re-added — the db
+#     entrypoint runs as uid/gid 70 (image fact; non-root path verified by reading
+#     the pinned entrypoint in draft1) with pre-owned tmpfs mounts.
+#   * No credentials/config values on argv / in files / on stdout / in logs — only
+#     references. App container env is EXACTLY {DF_PRIVATE_MODE, DF_PRIVATE_ORIGIN}
+#     (D3 §1: ANY other DF_* key refuses startup — closed refusal, names/values
+#     never echoed).
+#
+# SECRET MOUNTS (D3 §1.1 — regular files, read-only, NO symlinks, O_NOFOLLOW at
+# read time; app process UID 10001):
+#   * pg_app_password      — mounted in the APP ONLY, at /run/secrets/pg_app_password.
+#                           Deployment provisioning: regular file, owner uid 10001,
+#                           mode 0400 (the app's fixed role UID). EXACT content
+#                           contract: 64 lowercase hex chars + ONE trailing LF (65
+#                           bytes) — the bootstrap enforces this shape strictly.
+#   * pg_app_password_bootstrap — mounted in the DB ONLY, retargeted to
+#                           /run/secrets/pg_app_password (the bootstrap's fixed read
+#                           path). SAME VALUE as pg_app_password (provisioning
+#                           duplicates it out-of-band). Deployment: regular file,
+#                           owner uid 70 (postgres), mode 0400. This two-file split
+#                           keeps the APP mount at D3 §1.1's strict 0400/uid-10001
+#                           while the db bootstrap (uid 70) reads its own 0400 file —
+#                           no cross-UID readable secret, no shared group needed.
+#   * pg_admin_password    — mounted in the DB ONLY (entrypoint
+#                           POSTGRES_PASSWORD_FILE). Deployment: owner uid 70,
+#                           mode 0400.
+#   * ingest_token (serve mode ONLY — commented below) — APP ONLY, owner uid
+#                           10001, mode 0400 (D3 §1: shadow NEVER reads it).
+#   REHEARSAL DEVIATION (documented, non-root constraint): the rehearsal creates
+#   these files mode 0444 inside a 0700 private evidence dir (the unprivileged
+#   rehearsal user cannot chown to uid 10001/70; the 0700 dir is the host-peer
+#   guard; values are synthetic and ephemeral). Deployment uses the strict modes
+#   above (rollback §4.4).
+#   Secret VALUES never enter this file, argv, repo files or logs.
+#
+# PERSISTENT DATA PATH PRECONDITION (external; fail-closed; NO sudo):
+#   DF_PG_DATA_PATH: dedicated directory, ENFORCED HARD SIZE QUOTA (template cap
+#   10 GiB with headroom), EMPTY at first init (the entrypoint skips init — and
+#   the DDL bootstrap — on a non-empty data dir), owned uid/gid 70, mode 0700, NOT
+#   a symlink. Provision/verify with the host's own quota tooling in the operator's
+#   authorized context (e.g. findmnt / xfs_quota -x -c 'state' / repquota — this
+#   file never invokes sudo). Deployment FAILS CLOSED if unverified. The isolated
+#   rehearsal !override-replaces this bind with a bounded 512m uid-70 tmpfs and
+#   creates/removes NO external volume.
+#
+# COMPOSE MERGE TAGS (rehearsal override, exact allowlisted behavior on v2.29.7):
+#   `!override` REPLACES the merged value for that key entirely; mappings
+#   (labels) merge additively. Used ONLY for services.db.volumes (bootstrap mount
+#   from the private run dir), services.db.tmpfs (bounded uid-70 tmpfs incl. the
+#   512m data cap), and additive nonce labels on app/db/network. An unsupported
+#   tag fails loudly at parse time (never silently wrong).
+
+name: darkforest-private
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "2"
+
+services:
+  db:
+    # Digest-pinned PG16 — the digest is the pin; local image id
+    # sha256:f67ed0fd71923a18e1e67a6a1a3592056b3b85616fdff9c8dc17ef2ea0ebc729.
+    # Rehearsal guards digest+id via RepoDigests/.Id ONLY (narrow --format; no
+    # image-env reads).
+    image: postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    pull_policy: never
+    restart: "no"
+    # Least privilege: run the entrypoint as the image's postgres user (uid/gid 70
+    # — image fact), NOT root. The entrypoint's non-root path was verified by
+    # reading the pinned entrypoint in draft1 (gosu/chown branches are root-only;
+    # initdb + init files run directly as postgres). All mounts are pre-owned.
+    user: "70:70"
+    networks: [private]
+    labels:
+      darkforest.milestone: m5
+      darkforest.scope: private
+      darkforest.rollout: shadow-only
+    environment:
+      POSTGRES_DB: darkforest
+      # REFERENCE ONLY — the entrypoint reads the file itself (file_env) and
+      # unsets POSTGRES_* before the final server exec; the value is never argv,
+      # never echoed, never in the running server's env.
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin_password
+      # Host TCP requires scram-sha-256 (no lax host lines); the in-container unix
+      # socket stays trust — reachable ONLY from inside this isolated container.
+      # The entrypoint additionally appends `host all all all scram-sha-256`.
+      POSTGRES_INITDB_ARGS: "--auth-local=trust --auth-host=scram-sha-256"
+    secrets:
+      # entrypoint superuser bootstrap (POSTGRES_PASSWORD_FILE):
+      - pg_admin_password
+      # DDL bootstrap read — SAME value as the app's pg_app_password, retargeted
+      # to the bootstrap's fixed read path. The bootstrap sets the role password
+      # via psql \password stdio ONLY — never argv/SQL-text/logs (D3 §1.1 split).
+      - source: pg_app_password_bootstrap
+        target: /run/secrets/pg_app_password
+    volumes:
+      # PERSISTENT data — dedicated externally-provisioned quota-constrained path
+      # (fail-closed precondition §4.1). NOTE (J5, compose v2.29.7): long-syntax
+      # `create_host_path` is NOT supported by the pinned compose (its validator
+      # rejects the property) — removed. The fail-closed guarantee for a missing
+      # path is therefore: (a) `${DF_PG_DATA_PATH:?...}` refuses UNSET variables
+      # at parse time; (b) the deployment §4.1 preflight MUST verify the path
+      # EXISTS (empty, uid/gid 70, mode 0700, quota-enforced, non-symlink)
+      # BEFORE `up` — the Docker daemon auto-creates missing bind sources, so an
+      # unverified path would be silently created. No automatic named volumes
+      # anywhere. The rehearsal NEVER mounts this bind (db.volumes is replaced
+      # by the override with the bounded-tmpfs rehearsal shape).
+      - type: bind
+        source: ${DF_PG_DATA_PATH:?set DF_PG_DATA_PATH to the dedicated externally-provisioned quota-constrained empty directory}
+        target: /var/lib/postgresql/data
+        read_only: false
+      # One-shot DDL bootstrap, run ONLY on an empty data directory by the official
+      # entrypoint (sourced as the postgres user). Contains NO secret values —
+      # fixed statements + a reference to the private mount. Readable by uid 70
+      # (mode 0644; the rehearsal mounts it from its private run dir); mounts are
+      # never edited by the script.
+      - type: bind
+        source: ./pg/055-darkforest-bootstrap.sh
+        target: /docker-entrypoint-initdb.d/055-darkforest-bootstrap.sh
+        read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run/postgresql:size=16m,mode=0775,uid=70,gid=70
+    read_only: true
+    cap_drop: [ALL]
+    # NO capability is added: the entrypoint runs as uid 70 (no root phase).
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1024m
+          pids: 256
+    logging: *default-logging
+    stop_grace_period: 30s
+    # TWO-GATE healthcheck (runs as uid 70; NO interval race: the entrypoint's
+    # initdb-phase temp server is socket-only (listen_addresses=''), so the TCP
+    # gate can pass ONLY once the FINAL server is up): (1) `pg_isready -U postgres
+    # -d darkforest` over TCP 127.0.0.1; (2) the darkforest_app role exists WITH
+    # exact bootstrap semantics (login, NOT superuser) — i.e. the DDL bootstrap
+    # completed. Closed outputs only; no credentials involved.
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d darkforest -h 127.0.0.1 -p 5432 -q && psql -X -q -tAc "SELECT count(*) FROM pg_roles WHERE rolname=''darkforest_app'' AND rolsuper = false AND rolcanlogin = true" -U postgres -d darkforest | grep -qx 1']
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 60s
+
+  app:
+    # Immutable image ID ONLY (E4 §1). Never a tag, never pulled, never built.
+    # Image USER is 10001:10001 (E4 Dockerfile) — non-root; no compose user:
+    # override needed.
+    image: ${DF_APP_IMAGE_ID:?set DF_APP_IMAGE_ID to the immutable sha256:<64-hex> image id from target/verification/m5-image-<SLUG>/image.json}
+    pull_policy: never
+    restart: "no"
+    networks: [private]
+    # J5: the app starts ONLY after the db TWO-GATE healthcheck passes — db init
+    # is slow (initdb + DDL bootstrap) and the init-phase temp server is
+    # socket-only, so a parallel app would race the DB connection and crash
+    # (run-2 evidence: app exited 1). compose v2.29.7 long-form depends_on.
+    depends_on:
+      db:
+        condition: service_healthy
+    labels:
+      darkforest.milestone: m5
+      darkforest.scope: private
+      darkforest.rollout: shadow-only
+    environment:
+      # EXACTLY the two keys PrivateConfig.fromEnv accepts (D3 §1); ANY other
+      # DF_* key in the container env refuses startup (closed refusal). The
+      # interpolation inputs above are host-side only and never land here.
+      DF_PRIVATE_MODE: ${DF_PRIVATE_MODE:-shadow}
+      DF_PRIVATE_ORIGIN: ${DF_PRIVATE_ORIGIN:-https://forest.invalid}
+    secrets:
+      # Mounted at /run/secrets/pg_app_password (D3 §1.1 fixed path; regular
+      # file, read-only, NO symlink; deployment owner uid 10001 mode 0400).
+      - pg_app_password
+      # serve mode ADDITIONALLY requires the ingest token secret (D3 §1: read
+      # only in serve; shadow NEVER reads it — strictly fewer secret accesses):
+      # - ingest_token    # -> /run/secrets/ingest_token
+    ports:
+      # Loopback-only. Host port: 0 = docker-assigned random (rehearsal); an
+      # authorized deployment supplies a preflight-checked free port.
+      - "127.0.0.1:${DF_APP_PORT:?choose a free loopback port in preflight (or 0 for docker-assigned)}:8080"
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"      # E4 image.json compose_bounds_expected_by_j: 2.0
+          memory: 2048m    # (matches -Xmx1536m + bounded JVM/native overhead)
+          pids: 512        # pids 512; tmpfs /tmp 64m (aligned with E4)
+    logging: *default-logging
+    stop_grace_period: 20s
+    # No healthcheck in the image (no shell/curl in FROM scratch — E4): probes
+    # are EXTERNAL HTTP over loopback: GET /dark-forest/live and
+    # GET /dark-forest/ready (D3 §5; network-internal, closed statuses only).
+
+networks:
+  private: {}
+
+# NO top-level volumes: the persistent data path is an externally-provisioned
+# bind (fail-closed precondition §4.1 — compose v2.29.7 does not support
+# create_host_path; the daemon auto-creates missing bind sources, so the path
+# must be pre-verified); the rehearsal replaces it with a bounded tmpfs. No
+# named volume is ever auto-created, and the rehearsal creates/removes no
+# external volume.
+
+secrets:
+  # FILE REFERENCES only (values never here). Deployment provisioning (rollback
+  # §4.4): regular files, NEVER symlinks, inside a deployment-owned 0700 dir:
+  #   pg_app_password             owner uid 10001, mode 0400   (app read path)
+  #   pg_app_password_bootstrap   owner uid 70,    mode 0400   (db read path;
+  #                                                                SAME value)
+  #   pg_admin_password           owner uid 70,    mode 0400   (entrypoint)
+  #   ingest_token (serve only)   owner uid 10001, mode 0400
+  # Exact content contract for pg_app_password (+bootstrap copy): 64 lowercase
+  # hex chars + one trailing LF (65 bytes) — the bootstrap enforces the shape
+  # strictly (no embedded LF/CR ever; \password stdio only).
+  pg_app_password:
+    file: ${DF_SECRET_DIR:-/srv/darkforest-private/secrets}/pg_app_password
+  pg_app_password_bootstrap:
+    file: ${DF_SECRET_DIR:-/srv/darkforest-private/secrets}/pg_app_password_bootstrap
+  pg_admin_password:
+    file: ${DF_SECRET_DIR:-/srv/darkforest-private/secrets}/pg_admin_password
+  # serve mode only:
+  # ingest_token:
+  #   file: ${DF_SECRET_DIR:-/srv/darkforest-private/secrets}/ingest_token

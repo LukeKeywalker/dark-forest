@@ -66,8 +66,23 @@ object Validate:
   // UUIDs are NOT required — no UUID on oak. Core constructors add semantics later.
   private val identifier = """[A-Za-z0-9._:-]{1,180}""".r
 
+  // M3 contract §7.1 (pinned correction, additive): Python producers emit node
+  // ids of the shape `session:<id>` / `agent:<id>` / `canvas:<id>` whose SUFFIX
+  // may exceed the general 180-char total bound. These THREE prefixes are the
+  // ONLY exceptional valid shapes: the suffix keeps the exact identifier
+  // charset and may be up to 180 chars AFTER the prefix (empty suffix refused).
+  // NO general relaxation: every other id — including other `xxx:` prefixes —
+  // keeps the general `{1,180}` total bound unchanged.
+  private val exceptionalPrefixes = List("session:", "agent:", "canvas:")
+  private val suffixCharset = """[A-Za-z0-9._:-]{1,180}""".r
+
   def nodeId(candidate: Any): Option[String] = candidate match
     case s: String if identifier.matches(s) => Some(s)
+    case s: String =>
+      exceptionalPrefixes.find(s.startsWith).flatMap { prefix =>
+        val suffix = s.substring(prefix.length)
+        if suffixCharset.matches(suffix) then Some(s) else None
+      }
     case _ => None
 
   def conversationId(candidate: Any): Option[String] = nodeId(candidate)
@@ -231,7 +246,11 @@ object Outcome:
 enum ResetReason:
   case StaleBase, JournalGap, AccessRevoked
 
-/** One rendered history row: source time, event kind and the event data as JSON text. */
+/** One rendered history row: source time, event kind and the event data as JSON
+ *  text. `t` is epoch MILLISECONDS (the storage unit of `node_events.source_time`
+ *  / `events.source_time`; the producer's epoch SECONDS are converted once at
+ *  ingest by `IngestProjection.millisOf`, and the browser converts once more at
+ *  its presentation boundary, `darkforest.browser.M6Time` — M6 REAL-1). */
 final case class HistoryRow(t: Double, kind: String, data: String)
 
 object ResetReason:
