@@ -629,7 +629,9 @@ async function panTileTopTo(page, topTarget) {
     const p = await readPlanner(page);
     if (!p.rect) return { ok: true, out: true, iter };
     const delta = topTarget - p.rect.y;
-    if (Math.abs(delta) <= 1.5) return { ok: true, iter, landed: true };
+    // 0.5 CSS px landing precision (the +1 / -1 / -77 / -83 targets must
+    // never be accepted for each other).
+    if (Math.abs(delta) <= 0.5) return { ok: true, iter, landed: true };
     if (prevTop !== null && Math.abs(p.rect.y - prevTop) < 0.5) {
       return { ok: true, clamped: true, iter, top: round2(p.rect.y) };
     }
@@ -854,7 +856,11 @@ async function phaseClip(page, { note, shot, measurements }) {
     const rect = p.rect;
     const fails = [];
     if (!pan.ok) fails.push(`pan to top=${targetTop} failed: ${clip(pan.why)}`);
-    if (rect && Math.abs(rect.y - targetTop) > 2) fails.push(`landed top=${round2(rect.y)} missed target ${targetTop}`);
+    // 0.5 CSS px landing precision — +1 must never be accepted for -1 (or
+    // any other target) and vice versa.
+    if (rect && Math.abs(rect.y - targetTop) > 0.5) {
+      fails.push(`landed top=${round2(rect.y)} missed target ${targetTop} by more than 0.5 CSS px`);
+    }
     if (rect) {
       if (Math.abs(rect.y - cam.y) > POS_TOL_PX || Math.abs(rect.x - cam.x) > POS_TOL_PX) {
         fails.push(`published [${round2(rect.x)},${round2(rect.y)}] != camera-transform [${round2(cam.x)},${round2(cam.y)}] (cam=(${cam.cam?.cameraX ?? "?"},${cam.cam?.cameraY ?? "?"}) scale=${round2(cam.scale)})`);
@@ -863,38 +869,78 @@ async function phaseClip(page, { note, shot, measurements }) {
       if (visibleH <= 0) fails.push("published rect has no visible rows");
     } else {
       if (p.raw !== "null") fails.push(`rect null but raw='${clip(p.raw, 30)}' (contract: 'null' string)`);
+      // EVEN WHEN null, the landing is proven by the CAMERA TRANSFORM: the
+      // expected rect top must sit at the target within 0.5 CSS px (the
+      // null-rect landing proof — no cross-target acceptance).
+      if (Math.abs(cam.y - targetTop) > 0.5) {
+        fails.push(`camera-transform top=${round2(cam.y)} missed target ${targetTop} by more than 0.5 CSS px (null-rect landing proof)`);
+      }
       const camOut = cam.y >= box.height || cam.y + cam.h <= 0 || cam.x >= box.width || cam.x + cam.w <= 0;
       if (!camOut) {
         fails.push(`PHANTOM null: camera-transform rect [${round2(cam.x)},${round2(cam.y)},${round2(cam.w)},${round2(cam.h)}] still intersects but __dfPlanner is null`);
       }
     }
-    // surviving pixels in the visible strip (frame side columns + fill zone)
+    // surviving pixels: EVERY visible (non-outside) step must carry
+    // POSITIVE REAL frame ink; the counts are RECORDED in clipFacts.steps,
+    // not just failures. Slice steps (the last 2px) gate EACH surviving row
+    // individually (>50% of its width in actual frame colour); full steps
+    // (+1, -1) keep the separate frame-border AND body-interior-fill gates.
     let img = null;
+    let framePx = 0, fillPx = 0, bodyFill = null, sliceRows = null;
     try { img = await canvasImage(page, box.width); } catch (e) { fails.push(`canvas screenshot failed: ${clip(e?.message ?? e, 100)}`); }
     if (img && rect && rect.y + rect.h > 0 && rect.y < box.height) {
       const visTop = Math.max(0, rect.y);
       const visH = Math.min(box.height, rect.y + rect.h) - visTop;
       const stripH = Math.min(visH, 3);
       const stripX = Math.max(0, rect.x);
-      const framePx = countColor(img, { x: stripX, y: visTop, w: rect.w, h: stripH }, FRAME);
+      framePx = countColor(img, { x: stripX, y: visTop, w: rect.w, h: stripH }, FRAME);
       const fillX = Math.max(stripX, rect.x + 84 * cam.scale);
-      const fillPx = countColor(img, { x: fillX, y: visTop, w: Math.max(0, rect.x + rect.w - fillX), h: stripH }, FILL);
+      fillPx = countColor(img, { x: fillX, y: visTop, w: Math.max(0, rect.x + rect.w - fillX), h: stripH }, FILL);
+      if (framePx <= 0) {
+        fails.push(`no positive REAL frame pixels in the visible rows (frame=${framePx}) — a visible step must paint its border`);
+      }
       if (slice) {
-        if (framePx + fillPx < 8) {
-          fails.push(`slice pixels MISSING in the surviving rows (frame=${framePx} fill=${fillPx}) — pixels must remain until the last slice`);
+        // The -77 surviving rows are the tile's BOTTOM 3px FRAME border rows
+        // (canvas rows 0-1 are tile rows 77-78 of the 79px tile): ZERO fill
+        // there is CORRECT (R1 raw count: 292/286 frame px, zero fill) —
+        // fillPx is RECORDED but never gated here. Instead EACH surviving
+        // row must carry >50% of its DEVICE pixels in actual frame colour
+        // (imgFrom sets img.ratio = img.width / cssWidth — the device scale).
+        const dpr = img.ratio;
+        if (!(Number.isFinite(dpr) && dpr > 0)) {
+          fails.push(`slice row gate fail-closed: img.ratio='${img.ratio}' is not a finite positive DPR`);
+        } else {
+          const visRows = Math.round(visH);
+          if (visRows !== 2) {
+            fails.push(`slice step expected EXACTLY 2 surviving rows, got ${visRows} (visH=${round2(visH)})`);
+          }
+          sliceRows = [];
+          for (let ry = 0; ry < visRows; ry += 1) {
+            const rowY = visTop + ry;
+            const rowFrame = countColor(img, { x: Math.max(0, rect.x), y: rowY, w: rect.w, h: 1 }, FRAME);
+            // countColor reads EVERY device row that this single CSS px row
+            // represents (Y0..Y1 via ratio rounding), so the threshold scales
+            // by that actual device-row count.
+            const devRows = Math.max(1, Math.round((rowY + 1) * dpr) - Math.round(rowY * dpr));
+            const rowDevW = Math.max(1, Math.round(rect.w * dpr)) * devRows;
+            sliceRows.push(rowFrame);
+            if (!(rowFrame > 0.5 * rowDevW)) {
+              fails.push(`surviving row ${rowY}: frame=${rowFrame} <= 50% of device pixels (${rowDevW} at dpr=${round2(dpr)}, devRows=${devRows}) — the border row must stay painted`);
+            }
+          }
         }
       } else {
         // FULL frame gate kept: the first visible rows must carry the frame
-        // border. At top=+1 those first 3 rows ARE all border (fill=0 there
-        // is CORRECT), so the BODY fill is measured SEPARATELY in the
-        // interior rows ~5-10 BELOW the border (when visible) — never in
-        // the first 3px.
+        // border (>= 20 px). At top=+1/-1 those first rows are mostly/fully
+        // border (fill=0 there is CORRECT), so the BODY fill is measured
+        // SEPARATELY in the interior rows ~5-10 BELOW the border (when
+        // visible) — never in the first 3px.
         if (framePx < 20) fails.push(`top-edge frame border weak (frame=${framePx} < 20 in the first visible rows)`);
         const bodyY = visTop + Math.round(4 * cam.scale); // below the 3px border
         const bodyH = Math.min(Math.round(10 * cam.scale), visTop + visH - bodyY);
         if (bodyH >= 2) {
           const bodyFillX = Math.max(stripX, rect.x + 84 * cam.scale);
-          const bodyFill = countColor(img, { x: bodyFillX, y: bodyY, w: Math.max(0, rect.x + rect.w - bodyFillX), h: bodyH }, FILL);
+          bodyFill = countColor(img, { x: bodyFillX, y: bodyY, w: Math.max(0, rect.x + rect.w - bodyFillX), h: bodyH }, FILL);
           if (bodyFill < 20) {
             fails.push(`interior body fill weak (fill=${bodyFill} < 20 in rows ${round2(bodyY)}..${round2(bodyY + bodyH)} below the border)`);
           }
@@ -912,8 +958,10 @@ async function phaseClip(page, { note, shot, measurements }) {
     note("m7-tree-clip", ok,
       `${label} target=${targetTop}: ${ok ? "verified" : fails.join("; ")} ` +
       `raw='${clip(p.raw, 40)}' top=${rect ? round2(rect.y) : "null"} camY=${cam.cam?.cameraY ?? "?"} scale=${round2(cam.scale)} opener=${opener}`);
+    // counts RECORDED per step (not just failures)
     clipFacts.steps.push({ label, targetTop, ok, top: rect ? round2(rect.y) : null,
-      raw: p.raw === "null" ? "null" : clip(p.raw, 40), opener });
+      raw: p.raw === "null" ? "null" : clip(p.raw, 40), opener,
+      framePx, fillPx, bodyFill, sliceRows });
     return { p, rect, ok };
   };
 
@@ -927,24 +975,53 @@ async function phaseClip(page, { note, shot, measurements }) {
   // Camera Y + surviving frame/pixels verified at each; screenshot at each
   // (a missed screenshot never passes).
   await topStep("clip-top-plus1", TOP_PLUS1, { slice: false });
-  await topStep("clip-top-minus1", TOP_MINUS1, { slice: true });
+  // -1: 78px remain — the FULL gate (frame border + BODY interior fill)
+  // applies here, not just the surviving-strip gate.
+  await topStep("clip-top-minus1", TOP_MINUS1, { slice: false });
   const sliceStep = await topStep("clip-top-minus77", TOP_MINUS77, { slice: true });
 
   // Top partial -> OPEN at the visible strip: a REAL click on the surviving
-  // 2px slice must open the plant dock (the WebGL tile IS the action).
-  // FRESH geometry IMMEDIATELY before the click: locator(canvas)
+  // 2px slice must open the plant dock (the WebGL tile IS the action; the
+  // product routes it via scene.hitTestPlanner — VISIBLE-PIXEL intersection
+  // — in progressivePicking, confirmed in ProgressiveScene.scala / ForestApp
+  // .scala). FRESH geometry IMMEDIATELY before the click: locator(canvas)
   // .screenshot() AUTOSCROLLS the canvas within the page (page top 234 ->
-  // 194 observed at the gate), so step-time box/rect are STALE. Re-read the
-  // canvas box AND the freshly published rect, assert the ACTUAL visible
-  // strip, verify elementFromPoint hits the canvas at the click point, and
-  // only then perform the true mouse click.
+  // 194 observed at the gate; the STALE 235 vs actual 195 was the R1 root
+  // cause — the app itself uses the LIVE canvas rect at click time). The
+  // camera must be SETTLED first (Mac: the dock opened only AFTER
+  // settling), then the canvas box AND the freshly published rect are
+  // re-read, the TRULY CLIPPED surviving slice is asserted (top <= -1 with
+  // rows still below), the prior dock state is checked closed, and
+  // elementFromPoint is verified to hit the canvas at the click point —
+  // only then the true mouse click.
+  // settleCamera MUST actually SUCCEED before the real click — it throws on
+  // non-convergence; that failure aborts the click fail-closed (never a
+  // silently swallowed settle).
+  let settleErr = "";
+  try {
+    await settleCamera(page, { timeoutMs: PAN_SETTLE_MS });
+  } catch (e) {
+    settleErr = clip(e?.message ?? e, 120);
+  }
   const freshBox = await readCanvasBox(page);
   const freshP = await readPlanner(page);
-  if (freshBox && freshP.rect && freshP.rect.y < 0 && freshP.rect.y + freshP.rect.h > 0) {
+  const vpSize = page.viewportSize();
+  const stripBottom = freshP.rect ? freshP.rect.y + freshP.rect.h : null;
+  const localY = 1; // INTERIOR row of the surviving slice (0 <= y < bottom)
+  if (settleErr) {
+    note("m7-tree-clip", false,
+      `strip click ABORTED fail-closed: settleCamera did not converge before the real click (${settleErr}); ` +
+      `fresh rect top=${freshP.rect ? round2(freshP.rect.y) : "null"} bottom=${stripBottom !== null ? round2(stripBottom) : "null"}`);
+  } else if (freshBox && freshP.rect && freshP.rect.y <= -1
+      && stripBottom !== null && Math.abs(stripBottom - 2) <= 0.5 && localY < stripBottom) {
     box = freshBox; // no stale geometry for the later phases either
     const rect = freshP.rect;
+    // prior dock state MUST be closed before the strip activation
+    const priorDock = await plantDockOpen(page);
+    note("m7-tree-clip", !priorDock.open,
+      `prior dock state before strip activation: closed=${!priorDock.open} ` +
+      `(form=${priorDock.formVisible} children=${priorDock.childControls} strip=${priorDock.stripVisible} pressed=${priorDock.pressed})`);
     const localX = Math.max(1, Math.min(freshBox.width - 1, rect.x + rect.w / 2));
-    const localY = 1;
     const pageX = freshBox.left + localX;
     const pageY = freshBox.top + localY;
     const hitsCanvas = await page.evaluate(([x, y]) => {
@@ -955,21 +1032,23 @@ async function phaseClip(page, { note, shot, measurements }) {
       note("m7-tree-clip", false,
         `strip click ABORTED fail-closed: elementFromPoint(${round2(pageX)},${round2(pageY)}) does NOT hit the canvas ` +
         `(fresh box=(${round2(freshBox.left)},${round2(freshBox.top)},${round2(freshBox.width)}x${round2(freshBox.height)}) ` +
-        `fresh rect=[${round2(rect.x)},${round2(rect.y)},${round2(rect.w)},${round2(rect.h)}])`);
+        `fresh rect=[${round2(rect.x)},${round2(rect.y)},${round2(rect.w)},${round2(rect.h)}] viewport=${vpSize ? `${vpSize.width}x${vpSize.height}` : "?"})`);
     } else {
       await page.mouse.click(pageX, pageY);
       await sleep(600);
       const dock = await plantDockOpen(page);
       note("m7-tree-clip", dock.open,
-        `REAL click on the visible 2px strip (page x=${round2(pageX)}, y=${round2(pageY)}; fresh canvas-local x=${round2(localX)}, y=1) ` +
+        `REAL click on the visible 2px strip (page x=${round2(pageX)}, y=${round2(pageY)}; fresh canvas-local x=${round2(localX)}, y=${localY} INTERIOR; ` +
+        `fresh top=${round2(rect.y)} bottom=${round2(stripBottom)}px (=2 +- 0.5 required); viewport=${vpSize ? `${vpSize.width}x${vpSize.height}` : "?"}) ` +
         `-> plant dock open=${dock.open} (form=${dock.formVisible} children=${dock.childControls} strip=${dock.stripVisible} pressed=${dock.pressed}) ` +
         `— the tile is the action even clipped`);
     }
   } else {
     note("m7-tree-clip", false,
-      `strip-click step skipped: no surviving 2px slice on FRESH geometry ` +
-      `(fresh box=${freshBox ? `${round2(freshBox.left)},${round2(freshBox.top)} ${round2(freshBox.width)}x${round2(freshBox.height)}` : "null"} ` +
-      `fresh rect top=${freshP.rect ? round2(freshP.rect.y) : "null"}) (fail-closed, never a vacuous pass)`);
+      `strip-click step skipped: fresh geometry is NOT a 2px interior slice — ` +
+      `fresh box=${freshBox ? `${round2(freshBox.left)},${round2(freshBox.top)} ${round2(freshBox.width)}x${round2(freshBox.height)}` : "null"} ` +
+      `fresh rect top=${freshP.rect ? round2(freshP.rect.y) : "null"} bottom=${stripBottom !== null ? round2(stripBottom) : "null"}; ` +
+      `required top <= -1, bottom = 2 +- 0.5, interior localY=${localY} < bottom (fail-closed, never a vacuous pass)`);
   }
 
   // -83: FULLY gone (bottom = -4). NO phantom null: the camera transform
@@ -983,21 +1062,52 @@ async function phaseClip(page, { note, shot, measurements }) {
   // later phases.
   if (outStep.p.raw === "null") {
     const clickOpener = async () => {
-      await page.locator('button[data-action="open-plant"]').click({ timeout: 5000 }).catch(() => null);
+      // the REAL click must land — a swallowed locator error is a FAIL fact,
+      // never a silent skip.
+      const clicked = await page.locator('button[data-action="open-plant"]').click({ timeout: 5000 })
+        .then(() => true).catch(() => false);
       await sleep(600);
-      return plantDockOpen(page);
+      const dock = await plantDockOpen(page);
+      return { clicked, ...dock };
     };
     const dockClosed = await clickOpener();
-    note("m7-tree-clip", !dockClosed.open,
-      `toolbar click while the strip-toggled dock is open -> dock CLOSED=${!dockClosed.open} ` +
+    note("m7-tree-clip", dockClosed.clicked && !dockClosed.open,
+      `toolbar click while the strip-toggled dock is open -> clicked=${dockClosed.clicked} dock CLOSED=${!dockClosed.open} ` +
       `(pressed=${dockClosed.pressed} strip=${dockClosed.stripVisible} form=${dockClosed.formVisible}) — the toggle must close`);
+    // FULLY-OUTSIDE NON-ACTIVATION: with the tile WHOLLY gone (scene
+    // publishes None; hitTestPlanner is false), a REAL canvas click where
+    // the tile used to be must NOT activate the dock — it must stay closed.
+    {
+      const nb = await readCanvasBox(page);
+      const np = await readPlanner(page);
+      if (nb && np.raw === "null") {
+        const nx = nb.left + Math.max(1, Math.min(nb.width - 1, WORLD_X + TILE_W / 2));
+        const ny = nb.top + 1;
+        const hitN = await page.evaluate(([x, y]) => {
+          const el = document.elementFromPoint(x, y);
+          return !!el && (el.tagName.toLowerCase() === "canvas" || !!el.closest("canvas"));
+        }, [nx, ny]);
+        if (hitN === true) {
+          await page.mouse.click(nx, ny);
+          await sleep(600);
+        }
+        const dockAfter = await plantDockOpen(page);
+        note("m7-tree-clip", hitN === true && !dockAfter.open,
+          `fully-outside non-activation: REAL canvas click at page (${round2(nx)},${round2(ny)}) ` +
+          `(canvas hit=${hitN === true}) with the tile wholly gone -> dock open=${dockAfter.open} (must stay CLOSED); ` +
+          `raw='${clip(np.raw, 20)}'`);
+      } else {
+        note("m7-tree-clip", false,
+          `fully-outside non-activation not run: box=${!!nb} raw='${clip(np.raw, 20)}' (expected 'null' — fail-closed)`);
+      }
+    }
     const dockReopen = await clickOpener();
-    note("m7-tree-clip", dockReopen.open,
-      `toolbar fallback REOPEN (tile fully gone) -> dock open=${dockReopen.open} ` +
+    note("m7-tree-clip", dockReopen.clicked && dockReopen.open,
+      `toolbar fallback REOPEN (tile fully gone) -> clicked=${dockReopen.clicked} dock open=${dockReopen.open} ` +
       `(pressed=${dockReopen.pressed} strip=${dockReopen.stripVisible} form=${dockReopen.formVisible})`);
     const dockFinal = await clickOpener();
-    note("m7-tree-clip", !dockFinal.open,
-      `toolbar FINAL close -> dock closed=${!dockFinal.open}; the open dock is never left altering the canvas`);
+    note("m7-tree-clip", dockFinal.clicked && !dockFinal.open,
+      `toolbar FINAL close -> clicked=${dockFinal.clicked} dock closed=${!dockFinal.open}; the open dock is never left altering the canvas`);
     // refresh the canvas box: dock toggles may have resized the canvas
     const boxNow = await readCanvasBox(page);
     if (boxNow) box = boxNow;

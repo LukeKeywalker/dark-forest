@@ -280,6 +280,121 @@ function edgeDiff(aBuf, bBuf, tileWH, margin, band = EDGE_BAND_PX, threshold = E
   return { ok: true, diff };
 }
 
+// --- REAL camera / mode / focus probes (checkpoint recheck: verify actual
+// camera VALUES from the published dataset — never rely only on the null
+// __dfPlanner diagnostic).
+async function cameraFacts(page) {
+  return page.evaluate(() => {
+    const el = document.querySelector("[data-region='progressive']");
+    if (!el) return null;
+    const num = (a) => { const v = el.getAttribute(a); return v === null ? null : Number(v); };
+    return { worldTop: num("data-world-top"), scale: num("data-camera-scale"),
+      cameraX: num("data-camera-x"), cameraY: num("data-camera-y"),
+      stage: el.getAttribute("data-stage") };
+  });
+}
+
+// Integrated surface-mode probe: aria-pressed ALONE can be true while the
+// actual surface is wrong — require the matching .darkforest-screen
+// [data-list-view], real .band-list visible dimension vs hidden (the list
+// is `hidden`/out-of-layout while closed), [data-region=progressive] tabIndex
+// (0 graph / -1 list) and canvas present/rendered in Graph. FAIL CLOSED on
+// missing measures.
+async function surfaceMode(page) {
+  return page.evaluate(() => {
+    const screen = document.querySelector(".darkforest-screen");
+    const listBtn = document.querySelector('button[data-action="list-view"]');
+    const region = document.querySelector("[data-region='progressive']");
+    const band = document.querySelector(".band-list");
+    const canvas = document.querySelector("canvas.progressive-canvas");
+    const dims = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { w: Math.round(r.width), h: Math.round(r.height) };
+    };
+    let bandVisible = false;
+    if (band) {
+      const cs = getComputedStyle(band);
+      const r = band.getBoundingClientRect();
+      bandVisible = !band.hasAttribute("hidden") && cs.display !== "none"
+        && r.width > 0 && r.height > 0;
+    }
+    const cd = dims(canvas);
+    return {
+      screenAttr: screen ? screen.getAttribute("data-list-view") : null,
+      aria: listBtn ? listBtn.getAttribute("aria-pressed") : null,
+      tabIndex: region ? region.tabIndex : null,
+      bandExists: !!band, bandVisible, bandDims: dims(band),
+      canvasExists: !!canvas,
+      canvasRendered: !!cd && cd.w > 0 && cd.h > 0,
+      canvasDims: cd,
+    };
+  });
+}
+
+function modeConsistent(m, wantList) {
+  if (!m) return { ok: false, why: "no measures" };
+  const missing = [];
+  if (m.aria === null) missing.push("aria-pressed");
+  if (m.screenAttr === null) missing.push("screen[data-list-view]");
+  if (m.tabIndex === null) missing.push("region tabIndex");
+  if (!m.bandExists) missing.push("band-list");
+  if (!wantList && !m.canvasExists) missing.push("canvas");
+  if (missing.length) return { ok: false, why: `missing measures: ${missing.join(", ")}` };
+  const why = `aria=${m.aria} screen=${m.screenAttr} tabIndex=${m.tabIndex} ` +
+    `band(visible=${m.bandVisible} ${JSON.stringify(m.bandDims)}) ` +
+    `canvas(rendered=${m.canvasRendered} ${JSON.stringify(m.canvasDims)})`;
+  if (wantList) {
+    return { ok: m.aria === "true" && m.screenAttr === "true" && m.tabIndex === -1
+      && m.bandVisible, why };
+  }
+  return { ok: m.aria === "false" && m.screenAttr === "false" && m.tabIndex === 0
+    && !m.bandVisible && m.canvasRendered, why };
+}
+
+async function focusFact(page) {
+  return page.evaluate((proxySel) => {
+    const el = document.activeElement;
+    if (!el || el === document.body) return { tag: "BODY", action: null, proxy: false };
+    return { tag: el.tagName ?? null, action: el.getAttribute?.("data-action") ?? null,
+      proxy: el.matches?.(proxySel) ?? false };
+  }, PROXY_SEL);
+}
+
+// Settle BEFORE gestures: the published camera must read stable across two
+// consecutive polls (bounded); returns the settled reading.
+async function settleCameraRead(page, timeoutMs = 2000) {
+  const t0 = Date.now();
+  let prev = null;
+  for (;;) {
+    const cur = await cameraFacts(page);
+    if (cur && cur.worldTop !== null && prev
+        && Math.abs(cur.worldTop - prev.worldTop) < 1e-9
+        && Math.abs((cur.scale ?? 0) - (prev.scale ?? 0)) < 1e-12
+        && Math.abs((cur.cameraX ?? 0) - (prev.cameraX ?? 0)) < 1e-9
+        && Math.abs((cur.cameraY ?? 0) - (prev.cameraY ?? 0)) < 1e-9) {
+      return { ok: true, cam: cur, ms: Date.now() - t0 };
+    }
+    prev = cur;
+    if (Date.now() - t0 >= timeoutMs) {
+      return { ok: false, error: `camera not stable within ${timeoutMs}ms`, cam: cur };
+    }
+    await sleep(90);
+  }
+}
+
+const camNear = (a, b, tol = 0.5) => {
+  const finite = (c) => !!c && Number.isFinite(c.worldTop) && Number.isFinite(c.scale)
+    && Number.isFinite(c.cameraX) && Number.isFinite(c.cameraY);
+  return !!(finite(a) && finite(b))
+    && Math.abs(a.worldTop - b.worldTop) <= tol
+    && Math.abs(a.cameraX - b.cameraX) <= tol
+    && Math.abs(a.cameraY - b.cameraY) <= tol
+    && Math.abs(a.scale - b.scale) <= 1e-6;
+};
+
+const fmtCam = (c) => c ? `worldTop=${c.worldTop} scale=${c.scale} x=${c.cameraX} y=${c.cameraY} stage=${c.stage}` : "cam=null";
+
 // ---------------------------------------------------------------------------
 // PHASE ana-desktop: proxy contract, GL diagnostic, rect-exclusion, real
 // click activation, drag/marquee negatives (fresh re-probes), Tab + GL
@@ -555,6 +670,147 @@ async function anaDesktop(page, ctx) {
       `${restored.ok ? "yes" : `NO (${restored.error}) — still offscreen before List`}`);
   } else {
     P("ana.fallback-wheel-offscreen", false, "canvas box unavailable — wheel fallback SKIPPED (RED)");
+  }
+
+  // --- CASE A: REAL Graph->List->Graph roundtrip at the RESTORED (near-top)
+  // camera. Correct actual mode sequence, camera PRESERVATION (actual
+  // published values), planner intersection + fallback state at the restored
+  // camera, and correct focus (incl. the documented SAFE focus transfer when
+  // the hidden proxy held focus entering list mode).
+  {
+    const settleA = await settleCameraRead(page);
+    const camA0 = settleA.cam;
+    const modeA0 = modeConsistent(await surfaceMode(page), false);
+    // Hold focus on the proxy to exercise the documented safe transfer —
+    // the hold MUST actually land on the proxy (required, never trivial).
+    await page.locator(PROXY_SEL).first().focus({ timeout: 2000 }).catch(() => {});
+    const focusHeld = await focusFact(page);
+    // Graph -> List: matching surfaces + real band-list dimensions.
+    await page.locator(LIST_SEL).first().click({ timeout: 3000 });
+    const inList = await waitUntil(async () => {
+      const c = modeConsistent(await surfaceMode(page), true);
+      return c.ok && (await plannerDiag(page)).raw === "null" ? true : false;
+    }, ACTIVATE_MS, 90);
+    const settleAList = await settleCameraRead(page);
+    const cInList = modeConsistent(await surfaceMode(page), true);
+    const btnInListA = await plantBtnFacts(page); // fallback actionable at List
+    const focusInList = await focusFact(page);
+    // List -> Graph.
+    await page.locator(LIST_SEL).first().click({ timeout: 3000 });
+    const backGraph = await waitUntil(async () =>
+      modeConsistent(await surfaceMode(page), false).ok, ACTIVATE_MS, 90);
+    const settleA2 = await settleCameraRead(page);
+    const camA1 = settleA2.cam;
+    const boxA = await canvasBox(page);
+    const dgA = await plannerDiag(page);
+    const btnA = await plantBtnFacts(page);
+    const focusBack = await focusFact(page);
+    const settleOk = settleA.ok && settleAList.ok && settleA2.ok;
+    const preserved = camNear(camA0, camA1);
+    const modeOk = modeA0.ok && inList.ok && cInList.ok && backGraph.ok;
+    // POSITIVE intersection of the actual array with the REAL canvas box at
+    // the restored camera; fallback hidden while the tile is back in view.
+    const pA = dgA.parsed;
+    const intersectOk = Array.isArray(pA) && pA.length === 4 && !!boxA
+      && pA[2] > 0 && pA[3] > 0
+      && pA[0] < boxA.width && pA[0] + pA[2] > 0
+      && pA[1] < boxA.height && pA[1] + pA[3] > 0;
+    const fallbackHiddenOk = !btnA.actionable; // tile in view -> display:none
+    const fallbackAtListOk = btnInListA.actionable; // tile hidden in list -> actionable
+    // Focus: the hold MUST have landed on the proxy, and the safe transfer
+    // must NOT leave focus on the hidden proxy; the real List click refocuses.
+    const safeTransfer = focusHeld.proxy === true && focusInList.proxy === false;
+    const focusOk = focusBack.tag === "BUTTON" && focusBack.action === "list-view";
+    P("ana.roundtrip-top", settleOk && preserved && modeOk && intersectOk
+        && fallbackHiddenOk && fallbackAtListOk && safeTransfer && focusOk,
+      `mode graph(${modeA0.why})->list(${cInList.why})->graph=` +
+      `${backGraph.ok ? "consistent" : "WRONG"} | settle ok=${settleOk} ` +
+      `camera preserved=${preserved ? "yes" : "NO"} before(${fmtCam(camA0)}) after(${fmtCam(camA1)}) | ` +
+      `planner@restored positive-intersect=${intersectOk ? "yes" : `NO dg=${JSON.stringify(dgA.raw)}`} ` +
+      `fallback: atList=${fallbackAtListOk ? "actionable" : "NOT"} ` +
+      `backInView=${fallbackHiddenOk ? "hidden" : `actionable=${btnA.actionable} display=${btnA.display}`} | ` +
+      `focus: held=${JSON.stringify(focusHeld)} inList=${JSON.stringify(focusInList)} ` +
+      `safeTransfer(held proxy + not stuck)=${safeTransfer ? "yes" : "NO (RED)"} ` +
+      `back=${JSON.stringify(focusBack)} ${focusOk ? "(List button)" : "(NOT the List button)"}`);
+    ctx.camTop = camA0;
+  }
+
+  // --- CASE B: explicit AWAY/OFFSCREEN roundtrip RETAINING the away camera
+  // (the R1 regression scenario): wheel the camera past the tile over the
+  // canvas, then Graph->List->Graph — the away camera and the offscreen
+  // planner MUST be retained (actual values, not just null dg), the
+  // fallback actionable, then restore over the canvas.
+  {
+    const settleB = await settleCameraRead(page);
+    const camB0 = settleB.cam ?? ctx.camTop ?? null;
+    const cB = await canvasBox(page);
+    if (!cB) {
+      P("ana.roundtrip-away", false, "canvas box unavailable — away roundtrip SKIPPED (RED)");
+    } else {
+      await page.mouse.move(cB.left + cB.width / 2, cB.top + cB.height / 2);
+      await sleep(SETTLE_MS);
+      await page.mouse.wheel(0, 420); // past the tile, over the ACTUAL canvas
+      const away = await waitUntil(async () => (await plannerDiag(page)).raw === "null", ACTIVATE_MS, 90);
+      const settleAway = await settleCameraRead(page);
+      const camAway = settleAway.cam;
+      const awayReal = !!(camB0 && camAway)
+        && Number.isFinite(camB0.worldTop) && Number.isFinite(camAway.worldTop)
+        && camAway.worldTop - camB0.worldTop >= 300; // real delta from the real 420px gesture
+      // Graph -> List -> Graph RETAINING the away camera.
+      await page.locator(LIST_SEL).first().click({ timeout: 3000 });
+      const inList = await waitUntil(async () =>
+        modeConsistent(await surfaceMode(page), true).ok, ACTIVATE_MS, 90);
+      const settleListB = await settleCameraRead(page);
+      const cListB = modeConsistent(await surfaceMode(page), true);
+      const btnListB = await plantBtnFacts(page); // fallback actionable at List
+      await page.locator(LIST_SEL).first().click({ timeout: 3000 });
+      const backGraph = await waitUntil(async () =>
+        modeConsistent(await surfaceMode(page), false).ok, ACTIVATE_MS, 90);
+      const settleBack = await settleCameraRead(page);
+      const camBack = settleBack.cam;
+      const dgBack = await plannerDiag(page);
+      const btnBack = await plantBtnFacts(page);
+      const focusBack = await focusFact(page);
+      const settleOk = settleB.ok && settleAway.ok && settleListB.ok && settleBack.ok;
+      const retained = camNear(camAway, camBack);
+      const modeOk = inList.ok && cListB.ok && backGraph.ok;
+      // Offscreen planner RETAINED at the away camera (must NOT falsely
+      // re-intersect); fallback actionable at List AND at the away graph;
+      // focus on the List button after the real click.
+      const dgNullOk = dgBack.raw === "null";
+      const fallbackAtListOk = btnListB.actionable;
+      const fallbackOk = btnBack.actionable; // tile offscreen at the away camera
+      const focusOk = focusBack.tag === "BUTTON" && focusBack.action === "list-view";
+      P("ana.roundtrip-away", settleOk && away.ok && awayReal && retained && modeOk
+          && dgNullOk && fallbackAtListOk && fallbackOk && focusOk,
+        `wheel away real=${awayReal ? "yes" : `NO (ΔworldTop=${camB0 && camAway && Number.isFinite(camB0.worldTop) && Number.isFinite(camAway.worldTop) ? (camAway.worldTop - camB0.worldTop).toFixed(1) : "?"})`} | ` +
+        `settle ok=${settleOk} camera retained at away=${retained ? "yes" : "NO — LOST (R1 regression)"} ` +
+        `away(${fmtCam(camAway)}) back(${fmtCam(camBack)}) | ` +
+        `planner@awayCamera=${dgNullOk ? "still offscreen (correct)" : `FALSE INTERSECTION dg=${JSON.stringify(dgBack.raw)}`} | ` +
+        `fallback: atList=${fallbackAtListOk ? "actionable" : "NOT"} atAwayGraph=${fallbackOk ? "actionable" : "NOT"} | ` +
+        `mode=${modeOk ? "consistent" : "WRONG"} ` +
+        `focus back=${JSON.stringify(focusBack)} ${focusOk ? "(List button)" : "(NOT the List button)"}`);
+      // RESTORE over the ACTUAL canvas — FRESH box (the away camera is
+      // retained until this point).
+      const cRestoreB = await canvasBox(page);
+      if (!cRestoreB) {
+        P("ana.away-restore", false, "fresh canvas box unavailable — restore SKIPPED (RED)");
+      } else {
+        await page.mouse.move(cRestoreB.left + cRestoreB.width / 2, cRestoreB.top + cRestoreB.height / 2);
+        await sleep(SETTLE_MS);
+        await page.mouse.wheel(0, -420);
+        const rest = await waitUntil(async () => Array.isArray((await plannerDiag(page)).parsed), ACTIVATE_MS, 90);
+        const settleRest = await settleCameraRead(page);
+        const camRest = settleRest.cam;
+        const restNear = !!(camB0 && camRest)
+          && Number.isFinite(camB0.worldTop) && Number.isFinite(camRest.worldTop)
+          && Math.abs(camRest.worldTop - camB0.worldTop) <= 8;
+        P("ana.away-restore", rest.ok && settleRest.ok && restNear,
+          `restore wheel over FRESH canvas box: planner intersects=${rest.ok ? "yes" : "NO"} ` +
+          `settle ok=${settleRest.ok} camera back near top=${restNear ? "yes" : "NO"} ` +
+          `(${fmtCam(camRest)} vs ${fmtCam(camB0)})`);
+      }
+    }
   }
 
   // --- FALLBACK (b): LIST view (tile hidden -> fallback actionable) ->

@@ -35,11 +35,20 @@
 //    (g > 70, g - r > 45, g - b > 25) at ALL levels; the light "+" is
 //    #84dbb1 at ~60% of the width (small tolerance, frame-AA-safe);
 //  - the FAR-RIGHT meter strip stays BLANK at all levels IN ITS ACTUAL
-//    vertical meter area — central 60% of y (0.2..0.8) inside the rightmost
-//    ~14% x strip (rounded corners / top-bottom zones excluded from the
-//    blank check and measured separately; real gate saw 12/11px rounded-
-//    corner ink at 100%, 2px each at 65%, 0 at 25/35). No meter bar, no
-//    warning #f3cf83 / failure #ffb1a2 state colors anywhere in the rect. The border band and every subregion inset
+//    vertical meter area: the central span INSIDE the rightmost ~14% x
+//    strip, excluding ONLY the renderer's real rounded corners. The
+//    exclusion is DERIVED from the GL source, not hardcoded: every card
+//    instance (planner included) paints with corner radius
+//    ProgressiveScene.CardRadius = 8.0 WORLD units ("original shell
+//    rx=8") and SDF edge AA = smoothstep(-0.5, 0.5, d) (±0.5 world), so
+//    the corner zone = (8 + 0.5) world * scale * DPR + 1px raster margin;
+//    the 3-unit INSIDE border arc runs through those corners (expected
+//    Mac observation: non-fill 3-5px from both edges at 100%, 2px at
+//    65% — correct renderer geometry, NOT a meter/state leak). Corner-
+//    zone non-fill pixels are MEASURED (stripIgnored), never gated. No
+//    meter bar in the central strip; no warning #f3cf83 / failure
+//    #ffb1a2 state colors ANYWHERE in the rect (whole-rect scan, never
+//    loosened by the corner exclusion). The border band and every subregion inset
 //    exclude 3 WORLD units * scale of card border PLUS 1px AA;
 //  - adaptive simplification via TARGETED subregions, not raw totals (a raw
 //    ink drop from scale alone is NOT adaptive proof): the "New" caption is
@@ -83,6 +92,16 @@ const COLOR_TOL = 48;             // frame/fill classification (blend-safe neare
 const PLUS_TOL = 24;              // "+" vs frame #62ad85 incl AA: smaller tolerance + nearest
 const BORDER_WORLD = 3;           // card border thickness in WORLD units (x scale x DPR in px)
 const AA_PX = 1;                  // anti-aliasing margin beyond the border band
+// Renderer-derived corner geometry (ProgressiveScene.scala, VERIFIED):
+//   - every card instance pushes cardData(o+23) = CardRadius = 8.0 WORLD
+//     units ("original shell rx=8"); the planner (variant-4) rides the
+//     same instance path;
+//   - planner edge AA: fillA = 1 - smoothstep(-0.5, 0.5, d) -> ±0.5 world;
+//   - the 3-unit INSIDE border arc crosses each rounded corner (expected
+//     non-fill 3-5px from the edges at 100%, ~2px at 65% — Mac-observed,
+//     correct renderer geometry, not a product bug).
+const CORNER_RADIUS_WORLD = 8.0;  // ProgressiveScene.CardRadius
+const SDF_AA_WORLD = 0.5;         // smoothstep(-0.5, 0.5, d) edge AA
 const ACCENT_TOL = 16;            // tighter: forbidden state colors must be ABSENT (exact paint)
 // Per-level pixel floors (25% tile is only ~75x20 CSS px — floors scale down;
 // the FIRST guarded run may tune these, they are deliberately conservative).
@@ -245,11 +264,12 @@ function measurePlannerPixels(img, rect, box, pct) {
   //  - tree LEFT: left 30% x top 60% (the 🌲 emoji sits above "New");
   //  - plus: #84dbb1 at ~60% of the width (52%..68% window);
   //  - caption bottom-left: left 50% x bottom 34% ("New", theme.text);
-  //  - meter strip FAR-RIGHT (~14% width) but ONLY its ACTUAL vertical meter
-  //    area: central 60% of y (0.2..0.8) inside the strip — the rounded
-  //    corners / top-bottom zones are EXCLUDED from the blank check (real
-  //    gate: 12/11px rounded-corner ink at 100%, 2px each at 65%, 0 at
-  //    25/35) and measured separately as stripIgnored.
+  //  - meter strip FAR-RIGHT (~14% width): gated ONLY in its ACTUAL
+  //    vertical meter area — the central span between the renderer's real
+  //    rounded corners, DERIVED (not hardcoded) from CardRadius 8 world +
+  //    SDF AA ±0.5 world * scale * DPR + 1px raster; corner-zone non-fill
+  //    is measured (stripIgnored), never gated. The whole-rect forbidden
+  //    state scan is untouched by this exclusion.
   const treeX1 = x0 + Math.round(W * 0.30);
   const treeY1 = y0 + Math.round(H * 0.60);
   const plusX0 = x0 + Math.round(W * 0.52);
@@ -257,8 +277,12 @@ function measurePlannerPixels(img, rect, box, pct) {
   const capX1 = x0 + Math.round(W * 0.50);
   const capY0 = y1 - ins - Math.round(H * 0.34);
   const stripX0 = x1 - ins - Math.max(2, Math.round(W * 0.14));
-  const stripY0 = y0 + Math.round(H * 0.20);
-  const stripY1 = y1 - Math.round(H * 0.20);
+  // Corner zone in image px: (radius + AA) world * scale * DPR + raster.
+  const radZone = Math.max(1,
+    Math.round((CORNER_RADIUS_WORLD + SDF_AA_WORLD) * worldScale * k) + AA_PX);
+  const stripY0 = y0 + radZone;
+  const stripY1 = y1 - radZone;
+  const stripDegenerate = stripY1 - stripY0 < 1; // tiny rect: no central meter area
   const px = (x, y) => {
     const o = (y * img.width + x) * img.bpp;
     return [img.pixels[o], img.pixels[o + 1] ?? 0, img.pixels[o + 2] ?? 0];
@@ -285,12 +309,22 @@ function measurePlannerPixels(img, rect, box, pct) {
       // classified as frame).
       const dPlus = dist(r, g, b, PLUS_GREEN);
       const isPlus = dPlus <= PLUS_TOL && dPlus < dFrame;
-      // "New" caption: theme.text near-white.
-      const [tr, tg, tb] = THEME_TEXT;
-      const isCaptionInk = r > 105 && Math.abs(tg - r) < 25 && Math.abs(tb - r) < 25;
+      // "New" caption: ACTUAL measured near-neutral BRIGHT channels — the
+      // pixel's OWN g,b compared to the pixel's r (NOT the theme constants)
+      // — PLUS nearness to theme.text #e2ece7 (threshold kept, not relaxed).
+      const isCaptionInk = r > 105 && Math.abs(g - r) < 25 && Math.abs(b - r) < 25
+        && dist(r, g, b, THEME_TEXT) <= COLOR_TOL;
       const onBorder = x - x0 < t || x1 - 1 - x < t || y - y0 < t || y1 - 1 - y < t;
       if (onBorder && isFrame) frame += 1;
-      if (x < treeX1 && y < treeY1 && !onBorder && isTreeEmoji) treeLeft += 1;
+      // Tree: TRUE interior (ins = 3-world border + AA + 1px raster), LEFT
+      // corners excluded via the derived radZone, and FRAME pixels REJECTED:
+      // the frame rgb (98,173,133) ITSELF satisfies green dominance
+      // (g>70, g-r=75>45, g-b=40>25), so dFrame must exceed COLOR_TOL —
+      // frame/emoji and frame/fill AA blends stay within tol and are out.
+      // Area stays ample: at 25% the region is ~20x9px (real gate observed
+      // 66 hits pre-exclusion; floor 2 keeps a wide margin).
+      if (x >= x0 + ins && x < treeX1 && y >= y0 + radZone && y < treeY1
+        && isTreeEmoji && dFrame > COLOR_TOL) treeLeft += 1;
       if (x >= plusX0 && x < plusX1 && !onBorder && isPlus) plusRight += 1;
       if (x < capX1 && y >= capY0 && !onBorder && isCaptionInk) captionInk += 1;
       if (x >= stripX0 && !onBorder) {
@@ -305,16 +339,18 @@ function measurePlannerPixels(img, rect, box, pct) {
   return {
     ok: true,
     frame, treeLeft, plusRight, captionInk, stripInk, stripIgnored, accent, interior,
+    stripDegenerate, radZonePx: radZone,
     fillFraction: interior > 0 ? interiorFill / interior : 0,
     floors,
     rectImage: { x: x0, y: y0, w: W, h: H },
     subregions: {
       borderPx: t, aaPx: AA_PX,
-      treeLeft: { x: x0 + ins, y: y0 + ins, w: treeX1 - x0 - ins, h: treeY1 - y0 - ins },
+      treeLeft: { x: x0 + ins, y: y0 + radZone, w: treeX1 - x0 - ins, h: treeY1 - y0 - radZone },
       plusRight: { x: plusX0, y: y0 + ins, w: plusX1 - plusX0, h: H - 2 * ins },
       caption: { x: x0 + ins, y: capY0, w: capX1 - x0 - ins, h: y1 - ins - capY0 },
-      meterStrip: { x: stripX0, y: stripY0, w: x1 - ins - stripX0, h: stripY1 - stripY0,
-        ignoredCornerZones: { topY: y0 + ins, bottomY: stripY1, bandPx: Math.round(H * 0.20) } },
+      meterStrip: { x: stripX0, y: stripY0, w: x1 - ins - stripX0, h: Math.max(0, stripY1 - stripY0),
+        cornerZonePx: radZone, degenerate: stripDegenerate,
+        ignoredZones: { topY: y0 + ins, bottomY: stripY1 } },
     },
   };
 }
@@ -420,10 +456,22 @@ export async function runTreeZoom({ open, runDir, rootId } = {}) {
           `(cap ${CAPTION_MAX_FADED}; projected width ${(300 * cam2.scale).toFixed(0)}px < 130)`);
       }
       note(m.accent === 0, `${dir} ${pct}%: no warning/failure state colors in planner (hits=${m.accent})`);
-      note(m.stripInk <= STRIP_MAX_INK,
-        `${dir} ${pct}%: far-right meter strip blank in ACTUAL vertical meter area ` +
-        `(central 60% y, rightmost ~14% x inside border; ink=${m.stripInk}, cap ${STRIP_MAX_INK}; ` +
-        `corner/top-bottom ignored non-fill=${m.stripIgnored})`);
+      if (m.stripDegenerate) {
+        // NO VACUOUS GREENS: a degenerate (<1px) central meter area means
+        // there were NO nonzero strip pixels to gate — that is a RED fact,
+        // never an automatic pass. The whole-rect forbidden-state scan
+        // stays active regardless.
+        note(false, `${dir} ${pct}%: meter strip central area degenerate (<1px) — ` +
+          `no nonzero strip pixels to gate; VACUOUS GATE REJECTED ` +
+          `(whole-rect forbidden-state scan still active, accent hits=${m.accent}; ` +
+          `strip area/rect too small at this level)`);
+      } else {
+        note(m.stripInk <= STRIP_MAX_INK,
+          `${dir} ${pct}%: far-right meter strip blank in ACTUAL vertical meter area ` +
+          `(central span inside rightmost ~14% x, corners excluded via derived radius ` +
+          `${m.radZonePx}px = (8+0.5)world*scale*dpr+raster; ink=${m.stripInk}, cap ${STRIP_MAX_INK}; ` +
+          `corner-zone ignored non-fill=${m.stripIgnored})`);
+      }
       measurements.levels.push({
         direction: dir, targetPct: pct, achievedPct: achieved,
         camera: { scale: cam2.scale, offsetX: cam2.offsetX, offsetY: cam2.offsetY, stage: cam2.stage },
