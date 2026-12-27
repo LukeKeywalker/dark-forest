@@ -364,7 +364,7 @@ async function main() {
         await runPlantCase({ server, pg, browser, contexts, recorder, stub, producerToken });
         break;
       case "legacy":
-        await runLegacyCase({ server, pg, browser, contexts, recorder, repoRoot, producerToken });
+        await runLegacyCase({ server, pg, browser, contexts, recorder, repoRoot, producerToken, runDir });
         break;
       case "guarded":
         await runGuardedCase({ server, pg, browser, contexts, recorder, repoRoot, producerToken });
@@ -1354,13 +1354,17 @@ async function assertProgressiveActive(page, { where }) {
 
 async function focusRegionRow(page) {
   await page.evaluate(() => {
-    // The visible row list re-renders, so a previously focused node can become
-    // detached and silently drop focus; re-query and focus a CONNECTED element
-    // so keyboard events still reach the handler. Prefer a live row; fall back
-    // to the persistent progressive region.
-    const row = document.querySelector('[data-region="progressive"] [data-m2-id]');
-    const target = (row && row.isConnected) ? row
-      : document.querySelector('[data-region="progressive"]');
+    // FOCUS THE PERSISTENT PROGRESSIVE REGION, never a row treeitem: the
+    // band-list roving handler (ForestApp.onBandListKeyDown) stopPropagation's
+    // EVERY RovingKey (ArrowUp/Down, PageUp/Down, Home/End, Left/Right), so a
+    // focused treeitem INTERCEPTS the camera arrows instead of letting them
+    // reach the region's ForestCameraInput keydown listener (which rides the
+    // region element — see ForestApp's "keydown listener rides THIS element"
+    // comment). The region is persistent (rows re-render/detach under it), so
+    // focus cannot be lost to a re-render. Zoom keys (+/-/0) fall through
+    // from anywhere, but the region is the documented camera surface (its
+    // aria description owns arrows/PageUp/PageDown/0).
+    const target = document.querySelector('[data-region="progressive"]');
     if (target) target.focus();
   });
 }
@@ -2229,10 +2233,21 @@ async function caseM2Window(contexts) {
   //       origin at 0 on arrival. Require anchor=None / advanced gen / live / real ids.
   //   (b) pan to n-oak-a-2's exact app position using the MEASURED origin
   //       translation (target = a2Rank*80 + origin), not a brittle 9-row assumption.
-  //   (c) force the watch deterministically by folding a DIFFERENT visible safe
-  //       branch BELOW n-oak-a-2: toggleFold -> maybeRefetchWindow(force=true)
-  //       anchors at topId (the top-visible row). The preceding neighbour (n-oak-a)
-  //       and the SQL order are unaffected by this fold.
+  //   (c) M7 STABLE FOLD (R3 correction): folding n-oak-a-1 re-anchors the
+  //       watch at the EXACT CLICKED id — toggleFold -> m7FoldApply ->
+  //       maybeRefetchWindow(anchorOverride = Some(nodeId), force=true)
+  //       ("never the top or a vanishing child") — so the fold/unfold pair
+  //       proves the genuine fold on n-oak-a-1 ITSELF (fresh generations,
+  //       exact anchor n-oak-a-1, real child disappearance/reappearance,
+  //       restored order). The old assumption (fold anchors at topId, the
+  //       top-visible row) is INVALID on this build.
+  //   (d) The n-oak-a-2 ANCHOR required by the removal/nearest-neighbour
+  //       proof is then forced by a REAL pointer-aligned ctrl-wheel stage
+  //       round trip (ForestApp.onM2StageChange anchors the forced watch at
+  //       the row nearest lastPointerScreen): compact, then back to the
+  //       initial 100% full stage at the SAME physical point — never
+  //       aggregate, never state injection. The preceding neighbour (n-oak-a)
+  //       and the SQL order are unaffected.
   const indPreJump = await indicatorState(benPage);
   const genPreJump = parseGenStrict((await windowSubProbes(benPage)).generation);
   if (!indPreJump.present) {
@@ -2273,25 +2288,36 @@ async function caseM2Window(contexts) {
   }
   await panToExactWorldTop(benPage, a2Rank * 80 + originMeasured);
   await settleCamera(benPage);
-  // (c) Force the watch at top-visible n-oak-a-2 via a real fold of a different
-  //     visible safe branch below it (n-oak-a-1). Gate on live generations and
-  //     restored order (n-oak-a-2 top-visible, ordered before n-oak-a-1).
-  await waitUntil(async () => (await domRowIds(benPage)).includes("n-oak-a-1"),
-    "n-oak-a-1 visible for the fold force", { timeoutMs: jitter(15000) });
+  // (c) GENUINE fold/unfold of n-oak-a-1 with the CORRECT M7 stable-fold
+  //     anchor expectation: the forced watch anchors at the EXACT CLICKED id
+  //     (n-oak-a-1), with fresh generations and real child
+  //     disappearance/reappearance + restored order.
+  await waitUntil(async () => {
+    const rows = await domRowIds(benPage);
+    return rows.includes("n-oak-a-1") && rows.includes("n-oak-a-1-1");
+  }, "n-oak-a-1 and its child visible for the genuine fold", { timeoutMs: jitter(15000) });
+  const genBeforeFold = parseGenStrict((await windowSubProbes(benPage)).generation);
   await benPage.click("[data-m2-id='n-oak-a-1'] [data-action='fold']");
+  // FOLD: fresh generation, live, EXACT anchor n-oak-a-1 (the clicked id),
+  // the child n-oak-a-1-1 GENUINELY DISAPPEARS, the folded target stays
+  // rendered (its fold control rides the folded row) and the order holds.
   await waitUntil(async () => {
     const sub = await windowSubProbes(benPage);
     const ph = await m2Probe(benPage, "phase");
     const rows = await domRowIds(benPage);
-    return sub.anchor === "n-oak-a-2" && ph === "live" &&
+    const g = parseGenStrict(sub.generation);
+    return sub.anchor === "n-oak-a-1" && ph === "live" &&
+      Number.isFinite(g) && Number.isFinite(genBeforeFold) && g > genBeforeFold &&
       rows.includes("n-oak-a-2") && rows.includes("n-oak-a-1") &&
+      !rows.includes("n-oak-a-1-1") &&
       rows.indexOf("n-oak-a-2") < rows.indexOf("n-oak-a-1");
-  }, "forced watch anchored at n-oak-a-2, order restored", { timeoutMs: jitter(15000) });
-  // FIX 1: the fold of n-oak-a-1 was ONLY a deterministic watch-force. UNFOLD it
-  // (the SAME [data-action='fold'] control — it stays rendered while folded) and
-  // gate on a FRESH generation / live / anchor n-oak-a-2 / restored order BEFORE
-  // the removal, so the lingering fold cannot corrupt the later final-equivalence
-  // (a folded subtree stays absent from the DOM by design).
+  }, "fold n-oak-a-1: fresh generation, live, exact anchor n-oak-a-1, child disappeared, order restored", { timeoutMs: jitter(15000) });
+  const foldEv = await windowSubProbes(benPage); // bounded evidence for the §14 record
+  // UNFOLD (the SAME [data-action='fold'] control — it stays rendered while
+  // folded): fresh generation, live, exact anchor n-oak-a-1, the child
+  // GENUINELY REAPPEARS, full DFS order restored — BEFORE the removal, so the
+  // lingering fold cannot corrupt the later final-equivalence (a folded
+  // subtree stays absent from the DOM by design).
   const genBeforeUnfold = parseGenStrict((await windowSubProbes(benPage)).generation);
   await benPage.click("[data-m2-id='n-oak-a-1'] [data-action='fold']"); // toggle back = unfold
   await waitUntil(async () => {
@@ -2299,11 +2325,163 @@ async function caseM2Window(contexts) {
     const ph = await m2Probe(benPage, "phase");
     const rows = await domRowIds(benPage);
     const g = parseGenStrict(sub.generation);
-    return sub.anchor === "n-oak-a-2" && ph === "live" &&
+    return sub.anchor === "n-oak-a-1" && ph === "live" &&
       Number.isFinite(g) && Number.isFinite(genBeforeUnfold) && g > genBeforeUnfold &&
+      rows.includes("n-oak-a-2") && rows.includes("n-oak-a-1") && rows.includes("n-oak-a-1-1") &&
+      rows.indexOf("n-oak-a-2") < rows.indexOf("n-oak-a-1") &&
+      rows.indexOf("n-oak-a-1") < rows.indexOf("n-oak-a-1-1");
+  }, "unfold n-oak-a-1: fresh generation, live, exact anchor n-oak-a-1, child restored, order restored", { timeoutMs: jitter(15000) });
+  const unfoldEv = await windowSubProbes(benPage); // bounded evidence for the §14 record
+  // (d) Force the NEW real window watch anchored EXACTLY n-oak-a-2 (required
+  //     by the removal/nearest-neighbour proof below) via a REAL pointer-
+  //     aligned ctrl-wheel stage round trip — NEVER aggregate, NEVER state
+  //     injection. The pointer rides n-oak-a-2's REAL row rect; onM2StageChange
+  //     anchors the forced watch at the row nearest lastPointerScreen (the
+  //     LATEST recorded pointer position).
+  // Ensure n-oak-a-2 is visible first (bounded re-pan on the MEASURED origin —
+  // the fold/unfold watches re-anchored at n-oak-a-1, so the origin may have
+  // shifted since step (b)).
+  for (let leg = 0; leg < 2; leg++) {
+    if ((await domRowIds(benPage)).includes("n-oak-a-2")) break;
+    const originNow = await benPage.evaluate(() => {
+      const el = document.querySelector("[data-window-origin-y]");
+      const n = el ? Number(el.getAttribute("data-window-origin-y")) : NaN;
+      return Number.isFinite(n) ? n : null;
+    });
+    if (originNow === null) {
+      throw new Error("data-window-origin-y not finite while re-aiming at n-oak-a-2");
+    }
+    await panToExactWorldTop(benPage, a2Rank * 80 + originNow);
+    await settleCamera(benPage);
+  }
+  const a2Box = await benPage.locator("[data-m2-id='n-oak-a-2']").boundingBox();
+  if (a2Box === null) {
+    throw new Error("n-oak-a-2 row has no box — cannot aim the pointer-aligned ctrl-wheel at it");
+  }
+  // AIM POINT: NOT the row-box centre — nearestRow ROUNDS worldY/80, so a
+  // centre aim (py≈40 into an 80px slot) sits ON the 0.5 rounding boundary and
+  // can snap the NEXT row. Aim 14px (bounded 12..16) into the row's TOP slot
+  // instead, measured against the REAL region box.
+  const AIM_INSET_PX = 14;
+  const regionBox14 = await benPage.locator("[data-region='progressive']").first().boundingBox();
+  if (regionBox14 === null) {
+    throw new Error("progressive region has no box — cannot measure the pointer aim surface");
+  }
+  const aimX = a2Box.x + a2Box.width / 2;
+  const aimY = a2Box.y + AIM_INSET_PX;
+  // PROVE the pointer really rides the progressive surface (List mode: the
+  // row element inside the region — the canvas is pointer-events:none).
+  const onSurface = await benPage.evaluate(([x, y]) => {
+    const el = document.elementFromPoint(x, y);
+    if (!el) return { found: false };
+    const region = el.closest ? el.closest("[data-region='progressive']") : null;
+    return { found: true, tag: el.tagName ?? null, onForest: region !== null };
+  }, [aimX, aimY]);
+  if (!onSurface.found || !onSurface.onForest) {
+    throw new Error(`pointer aim (${aimX},${aimY}) is NOT on the progressive surface: ${JSON.stringify(onSurface)}`);
+  }
+  // TRUSTED CAMERA TOP MATCH: map the aim point through the MEASURED camera +
+  // origin into window-local world Y and require it to sit safely INSIDE the
+  // aimed row's 80px slot band (fraction in [0.1, 0.9] — ≥8px from every slot
+  // edge and far from the Math.round 0.5 boundary nearestRow would snap on).
+  const camAim = await cameraProbes(benPage);
+  const originAim = await benPage.evaluate(() => {
+    const el = document.querySelector("[data-window-origin-y]");
+    const n = el ? Number(el.getAttribute("data-window-origin-y")) : NaN;
+    return Number.isFinite(n) ? n : null;
+  });
+  if (camAim === null || !Number.isFinite(camAim.cameraScale) || !Number.isFinite(camAim.cameraY) || originAim === null) {
+    throw new Error(`aim-point camera/origin not measurable: cam=${JSON.stringify(camAim)} origin=${JSON.stringify(originAim)}`);
+  }
+  const worldYAt = (cam) => (aimY - regionBox14.y) / cam.cameraScale - (cam.cameraY ?? 0);
+  const worldY1 = worldYAt(camAim);
+  const localY1 = worldY1 - originAim;
+  const slotFrac1 = (localY1 / 80.0) - Math.floor(localY1 / 80.0);
+  if (!(slotFrac1 >= 0.1 && slotFrac1 <= 0.9)) {
+    throw new Error(`aim point is NOT safely inside the aimed row's slot band: worldY=${worldY1.toFixed(2)} localY=${localY1.toFixed(2)} slotFrac=${slotFrac1.toFixed(3)} (need [0.1,0.9]; nearestRow rounds worldY/80)`);
+  }
+  // OUT: full -> compact at the n-oak-a-2-aligned point (ONE step; exp(-1)
+  // lands inside the Compact band, never Aggregate). Require settled live,
+  // fresh generation, stage compact, EXACT anchor n-oak-a-2, order restored.
+  const genBeforeZoomOut = parseGenStrict((await windowSubProbes(benPage)).generation);
+  await wheelAt(benPage, 0, 100, { x: aimX, y: aimY, ctrl: true });
+  await settleCamera(benPage);
+  await waitUntil(async () => {
+    const sub = await windowSubProbes(benPage);
+    const ph = await m2Probe(benPage, "phase");
+    const stage = await m2Probe(benPage, "stage");
+    const rows = await domRowIds(benPage);
+    const g = parseGenStrict(sub.generation);
+    return sub.anchor === "n-oak-a-2" && ph === "live" && stage === "compact" &&
+      Number.isFinite(g) && Number.isFinite(genBeforeZoomOut) && g > genBeforeZoomOut &&
       rows.includes("n-oak-a-2") && rows.includes("n-oak-a-1") &&
       rows.indexOf("n-oak-a-2") < rows.indexOf("n-oak-a-1");
-  }, "unfold n-oak-a-1: fresh generation, live, anchor n-oak-a-2, order restored", { timeoutMs: jitter(15000) });
+  }, "ctrl-wheel out: compact watch anchored n-oak-a-2, fresh generation, order restored", { timeoutMs: jitter(15000) });
+  // ZOOM INVARIANT (out): the pointed WORLD point must be preserved by the
+  // pointer-anchored zoom — same physical point, same world Y within 2px.
+  const camOut = await cameraProbes(benPage);
+  if (camOut === null || !Number.isFinite(camOut.cameraScale) || !Number.isFinite(camOut.cameraY)) {
+    throw new Error(`camera not measurable after ctrl-wheel out: ${JSON.stringify(camOut)}`);
+  }
+  const worldY2 = worldYAt(camOut);
+  if (Math.abs(worldY2 - worldY1) > 2.0) {
+    throw new Error(`pointed world point NOT invariant across ctrl-wheel out: ${worldY1.toFixed(2)} -> ${worldY2.toFixed(2)} (Δ>2px)`);
+  }
+  const zoomOutEv = await windowSubProbes(benPage); // bounded evidence
+  const zoomOutStage = await m2Probe(benPage, "stage");
+  // IN: compact -> full at the SAME physical point (pointer-anchored zoom keeps
+  // the pointer's world point fixed, so n-oak-a-2 stays the nearest row). Back
+  // to the INITIAL 100% scale + full stage; fresh generation; exact anchor.
+  const genBeforeZoomIn = parseGenStrict((await windowSubProbes(benPage)).generation);
+  await wheelAt(benPage, 0, -100, { x: aimX, y: aimY, ctrl: true });
+  await settleCamera(benPage);
+  await waitUntil(async () => {
+    const sub = await windowSubProbes(benPage);
+    const ph = await m2Probe(benPage, "phase");
+    const stage = await m2Probe(benPage, "stage");
+    const cam = await cameraProbes(benPage);
+    const rows = await domRowIds(benPage);
+    const g = parseGenStrict(sub.generation);
+    return sub.anchor === "n-oak-a-2" && ph === "live" && stage === "full" &&
+      cam !== null && Number.isFinite(cam.cameraScale) && Math.abs(cam.cameraScale - 1) < 1e-6 &&
+      Number.isFinite(g) && Number.isFinite(genBeforeZoomIn) && g > genBeforeZoomIn &&
+      rows.includes("n-oak-a-2") && rows.includes("n-oak-a-1") &&
+      rows.indexOf("n-oak-a-2") < rows.indexOf("n-oak-a-1");
+  }, "ctrl-wheel in: full/100% watch anchored n-oak-a-2, fresh generation, order restored", { timeoutMs: jitter(15000) });
+  // ZOOM INVARIANT (in): the round trip must return the SAME pointed world
+  // point (≤2px), and the exact 100% scale must hold post-gate.
+  const camIn = await cameraProbes(benPage);
+  if (camIn === null || !Number.isFinite(camIn.cameraScale) || !Number.isFinite(camIn.cameraY)) {
+    throw new Error(`camera not measurable after ctrl-wheel in: ${JSON.stringify(camIn)}`);
+  }
+  const worldY3 = worldYAt(camIn);
+  if (Math.abs(worldY3 - worldY1) > 2.0) {
+    throw new Error(`pointed world point NOT invariant across the ctrl-wheel round trip: ${worldY1.toFixed(2)} -> ${worldY3.toFixed(2)} (Δ>2px)`);
+  }
+  const zoomInEv = await windowSubProbes(benPage); // bounded evidence
+  const zoomInStage = await m2Probe(benPage, "stage");
+  const zoomInScale = (await cameraProbes(benPage)).cameraScale;
+  // Settle/pan to the EXACT trusted worldTop for the removal proof (the
+  // pointer-anchored round trip may have moved the camera): re-read the
+  // measured origin, pan n-oak-a-2's row to the top, require the anchor and
+  // order to hold at the trusted position.
+  const originFinal = await benPage.evaluate(() => {
+    const el = document.querySelector("[data-window-origin-y]");
+    const n = el ? Number(el.getAttribute("data-window-origin-y")) : NaN;
+    return Number.isFinite(n) ? n : null;
+  });
+  if (originFinal === null) {
+    throw new Error("data-window-origin-y not finite after the ctrl-wheel round trip");
+  }
+  await panToExactWorldTop(benPage, a2Rank * 80 + originFinal);
+  await settleCamera(benPage);
+  await waitUntil(async () => {
+    const sub = await windowSubProbes(benPage);
+    const rows = await domRowIds(benPage);
+    return sub.anchor === "n-oak-a-2" &&
+      rows.includes("n-oak-a-2") && rows.includes("n-oak-a-1") &&
+      rows.indexOf("n-oak-a-2") < rows.indexOf("n-oak-a-1");
+  }, "trusted worldTop: n-oak-a-2 top-visible, anchor n-oak-a-2 holds, order restored", { timeoutMs: jitter(15000) });
   const flatBeforeRemove = await flatOrder(pg, { actor: "ben" });
   const expectedNeighbor = expectedNeighborAfterRemoval(flatBeforeRemove, "n-oak-a-2");
   await pg.sqlScript(removeNodeScript("n-oak-a-2", "conv-oak-target"));
@@ -2331,7 +2509,13 @@ async function caseM2Window(contexts) {
   const graveScoped = graveScope !== null && graveScope.length === 3 &&
     graveScope[0] === "1" && graveScope[1] === "1" && graveScope[2] === "1";
   recorder.record("win-anchor-lost-fallback", neighborOk && removedFromDom && graveScoped,
-    `notice=${JSON.stringify(lostNotice)}; expectedNeighbor=${JSON.stringify(expectedNeighbor.neighbor)}; removedFromDom=${removedFromDom}; graveScope[notHidden,ownConv,rootConv]=${JSON.stringify(graveScope)}`);
+    `notice=${JSON.stringify(lostNotice)}; expectedNeighbor=${JSON.stringify(expectedNeighbor.neighbor)}; removedFromDom=${removedFromDom}; graveScope[notHidden,ownConv,rootConv]=${JSON.stringify(graveScope)}; ` +
+    `§14evidence{fold{anchor=${foldEv.anchor},gen=${foldEv.generation}(>gen${genBeforeFold})}, ` +
+    `unfold{anchor=${unfoldEv.anchor},gen=${unfoldEv.generation}(>gen${genBeforeUnfold})}, ` +
+    `zoomOut{anchor=${zoomOutEv.anchor},stage=${zoomOutStage},gen=${zoomOutEv.generation}(>gen${genBeforeZoomOut})}, ` +
+    `zoomIn{anchor=${zoomInEv.anchor},stage=${zoomInStage},scale=${zoomInScale},gen=${zoomInEv.generation}(>gen${genBeforeZoomIn})}, ` +
+    `pointedWorld{${worldY1.toFixed(2)}->${worldY2.toFixed(2)}->${worldY3.toFixed(2)},maxΔ=${Math.max(Math.abs(worldY2 - worldY1), Math.abs(worldY3 - worldY1)).toFixed(2)}px<=2}, ` +
+    `aim{inset=${AIM_INSET_PX}px,slotFrac=${slotFrac1.toFixed(3)},onSurface=${onSurface.onForest}}}`);
 
   // 15. Resolve canonical pin: clicking a row resolves to its canonical
   //     conversation; the inspector shows the resolved target.
@@ -2476,9 +2660,13 @@ async function caseM2Window(contexts) {
   //     left it) for all 40 gestures. selectM2Node/historyMore/historyNewer have
   //     NO camera or re-anchor side-effect (ForestApp.scala:1359/1419/1429), so
   //     windowOriginY stays ~0 — this is NOT a product clamp, it is pointer
-  //     input missing the canvas. Scroll the REAL canvas back into view and PROVE
-  //     it is inside the measured viewport BEFORE panning (the established zoom-
-  //     case pattern), then pan. Bounded diagnostics if it still fails, and NEVER
+  //     input missing the surface. Scroll the VISIBLE progressive region / List
+  //     surface back into view and PROVE it is inside the measured viewport
+  //     BEFORE panning (List mode: the canvas is visibility:hidden +
+  //     pointer-events:none — F5, the List replaces the graph — so the REGION
+  //     is the real persistent camera surface; row pointer events bubble to
+  //     its ForestCameraInput listeners), then pan. Bounded diagnostics if it
+  //     still fails, and NEVER
   //     abort the case: win-bounded-window-reads below is an independent
   //     protocol/SQL read and must still record.
   let finalEq = null;
@@ -2486,36 +2674,38 @@ async function caseM2Window(contexts) {
   let windowTopOk = false;
   let windowTopDiag = "";
   try {
-    await benPage.locator("canvas.progressive-canvas").first().scrollIntoViewIfNeeded();
+    await benPage.locator("[data-region='progressive']").first().scrollIntoViewIfNeeded();
     // POSITIVE MEASURED viewport — never a fabricated fallback.
     const eqVp = benPage.viewportSize();
     if (eqVp === null || !Number.isFinite(eqVp.width) || !Number.isFinite(eqVp.height) ||
         eqVp.width <= 0 || eqVp.height <= 0) {
       throw new Error(`final-equivalence: measured viewport is not positive: ${JSON.stringify(eqVp)}`);
     }
-    const eqCanvasBox = await benPage.locator("canvas.progressive-canvas").boundingBox();
-    const eqCanvasInViewport = eqCanvasBox !== null && eqCanvasBox.x >= 0 && eqCanvasBox.y >= 0 &&
-      eqCanvasBox.y + eqCanvasBox.height <= eqVp.height;
-    if (!eqCanvasInViewport) {
-      throw new Error(`progressive canvas not inside the measured viewport after scrollIntoViewIfNeeded: box=${JSON.stringify(eqCanvasBox)} vp=${JSON.stringify(eqVp)}`);
+    const eqRegionBox = await benPage.locator("[data-region='progressive']").first().boundingBox();
+    const eqRegionInViewport = eqRegionBox !== null && eqRegionBox.x >= 0 && eqRegionBox.y >= 0 &&
+      eqRegionBox.y + eqRegionBox.height <= eqVp.height;
+    if (!eqRegionInViewport) {
+      throw new Error(`progressive region not inside the measured viewport after scrollIntoViewIfNeeded: box=${JSON.stringify(eqRegionBox)} vp=${JSON.stringify(eqVp)}`);
     }
-    // PROVE the grab-pan gesture point hits the progressive forest surface (the
-    // canvas or a row INSIDE [data-region='progressive']) and is NOT hidden or
-    // covered by a foreign overlay BEFORE any gesture. A row hit is valid (rows
-    // live in the band list inside the region); the inspector panel is not.
+    // PROVE the gesture point hits the VISIBLE forest surface (the region's
+    // own centre: a row in List mode — the expected surface, the canvas is
+    // pointer-events:none there — or the canvas in Graph mode) and is NOT
+    // hidden or covered by a foreign overlay BEFORE any gesture. A row hit is
+    // valid (rows live inside the region and their pointer events bubble to
+    // the region's camera listeners); the inspector panel is not.
     const eqHit = await benPage.evaluate(() => {
-      const canvas = document.querySelector("canvas.progressive-canvas");
-      if (!canvas) return { found: false, reason: "canvas-not-found" };
-      const r = canvas.getBoundingClientRect();
+      const region = document.querySelector("[data-region='progressive']");
+      if (!region) return { found: false, reason: "region-not-found" };
+      const r = region.getBoundingClientRect();
       const cx = r.x + r.width / 2;
       const cy = r.y + r.height / 2;
       const el = document.elementFromPoint(cx, cy);
       if (!el) return { found: true, cx, cy, tag: null, onForest: false };
-      const region = el.closest ? el.closest("[data-region='progressive']") : null;
-      return { found: true, cx, cy, tag: el.tagName ?? null, onForest: region !== null };
+      const inside = el.closest ? el.closest("[data-region='progressive']") : null;
+      return { found: true, cx, cy, tag: el.tagName ?? null, onForest: inside !== null };
     });
     if (!eqHit.found || !eqHit.onForest) {
-      throw new Error(`final-equivalence: elementFromPoint at canvas centre does not hit the progressive forest surface (hidden/covered): ${JSON.stringify(eqHit)}`);
+      throw new Error(`final-equivalence: elementFromPoint at the region centre does not hit the visible progressive forest surface (hidden/covered): ${JSON.stringify(eqHit)}`);
     }
     await panToExactWorldTop(benPage, 0);
     await settleCamera(benPage);
@@ -2860,47 +3050,27 @@ async function caseM2Zoom(contexts) {
   await wheelZoomStep(anaPage, { out: false, times: 1 });
   await settleCamera(anaPage);
 
-  // 6. Real GL hit selection: click INSIDE the visible part of a hit rect. A
-  //    wide/offset hit (e.g. x=-785,w=1043) has its geometric centre OFF the
-  //    canvas, so clip the hit rect to the canvas viewport and click the centre
-  //    of the visible region (derived from real geometry — never fabricated).
-  //    The row under the pointer must really select.
-  const canvasBox = await anaPage.locator("canvas.progressive-canvas").boundingBox();
-  let hits = await hitRects(anaPage);
-  if (hits.length === 0) {
-    await panToExactWorldTop(anaPage, 0);
-    await settleCamera(anaPage);
-    hits = await hitRects(anaPage);
-  }
-  const visCenters6 = canvasBox
-    ? visibleHitCenters(hits, canvasBox.width, canvasBox.height, 1)
-    : [];
+  // 6. (MOVED into §7b) The REAL GL hit-selection click no longer runs here:
+  //    in List mode the canvas is visibility:hidden + pointer-events:none
+  //    (F5 — the List replaces the graph), so a coordinate click at canvas
+  //    coordinates lands on an OVERLAPPING List row — that is NOT a real GL
+  //    click. §7b performs it on the VISIBLE Graph after entry (elementFrom
+  //    Point-proven canvas under the pointer, fresh visible hit, exact
+  //    singleton), and the ORIGINAL `zoom-gl-hit-selection` observation is
+  //    recorded there — after §7b, before §8 — followed by `zoom-active-
+  //    picking` (pickingOk AND graphPickOk, both details, ONE original id).
+  //    The existing inventory and record order are preserved; no extra ID.
+  let hits = [];
+  // Real GL hit-selection flags (set by §7b on the visible Graph).
   let glHitOk = false;
   let glHitDetail = "";
-  if (visCenters6.length > 0) {
-    const { hit, cx, cy } = visCenters6[0];
-    const px = canvasBox.x + cx;
-    const py = canvasBox.y + cy;
-    try {
-      await anaPage.mouse.click(px, py);
-      await waitUntil(async () => {
-        const rows = await domRows(anaPage);
-        const r = rows.find((x) => x.id === hit.id);
-        return r !== undefined && r.selected === "true";
-      }, `gl hit selection ${hit.id}`, { timeoutMs: jitter(10000) });
-      glHitOk = true;
-    } catch (err) {
-      glHitDetail = errDetail(err);
-    }
-    glHitDetail = `hit=${JSON.stringify(hit)}; visibleCentre=(${cx},${cy}); viewport=(${px},${py}); ok=${glHitOk}`;
-  } else {
-    glHitDetail = `no hit intersects the canvas viewport (hits=${hits.length}; canvas=${JSON.stringify(canvasBox)})`;
-  }
-  recorder.record("zoom-gl-hit-selection", glHitOk, glHitDetail);
 
-  // 7. Proper active picking: 3 DISTINCT ACTIVE canvas hits that are TRUSTED
-  //    expected-order rows, each selecting the row under its own visible
-  //    centre. Geometry is checked against the origin-aware prediction: the
+  // 7. Proper active picking on the LIVE LIST surface: 3 DISTINCT ACTIVE
+  //    canvas hits that are TRUSTED expected-order rows, each REALLY picked
+  //    through its ACCESSIBLE band-list row click (List mode: the canvas is
+  //    visibility:hidden + pointer-events:none — F5 — so coordinate clicks
+  //    there are NOT real picks), each requiring an exact singleton selection.
+  //    Geometry is checked against the origin-aware prediction: the
   //    render origin is READ from B's bounded picking diagnostics
   //    (data-window-origin-y / data-visible-slots, contract §10) and asserted
   //    VALID against stable-id/projection and top history — NEVER inferred
@@ -2914,6 +3084,23 @@ async function caseM2Zoom(contexts) {
   let pickingOk = true;
   let pickingDetail = "";
   try {
+    // LIVE LIST-MODE prerequisite: this strict gate (pitch 80, slot world)
+    // IS the List surface geometry — closing the List switches the ACTUAL
+    // layout to M6GraphLayout (300x105 cards, parent-centered, step 122),
+    // so §7 runs BEFORE any mode switch, on the live List. The REAL toolbar
+    // toggle only (openM2App normally leaves it open; re-assert, never a DOM
+    // override).
+    const listBtn7 = anaPage.locator('button[data-action="list-view"]');
+    await listBtn7.waitFor({ state: "visible", timeout: jitter(10000) });
+    if ((await listBtn7.getAttribute("aria-pressed")) !== "true") {
+      await listBtn7.click();
+    }
+    await waitUntil(async () => {
+      const aria = await listBtn7.getAttribute("aria-pressed");
+      const attr = await anaPage.evaluate(() =>
+        document.querySelector(".darkforest-screen")?.getAttribute("data-list-view") ?? null);
+      return aria === "true" && attr === "true";
+    }, "live List-mode surface before the strict picking gate", { timeoutMs: jitter(10000) });
     hits = await hitRects(anaPage);
     // Do NOT filter away unknown visible ids: ANY hit id outside the trusted
     // expected order is an explicit rejection (fail the observation), checked
@@ -2922,6 +3109,10 @@ async function caseM2Zoom(contexts) {
     if (unexpected.length > 0) {
       throw new Error(`unexpected hit ids not in trusted expected order: ${unexpected.map((h) => h.id).join(",")}`);
     }
+    // FRESH List-mode canvas box for the visible-hit sampling: in List mode
+    // the canvas keeps a REAL laid-out rect (F5 inset:0) even though it is
+    // visibility:hidden — the sample uses its SIZE only, never clicks it.
+    const canvasBox = await anaPage.locator("canvas.progressive-canvas").boundingBox();
     const sample = canvasBox
       ? visibleHitCenters(hits, canvasBox.width, canvasBox.height, 3)
       : [];
@@ -2948,15 +3139,21 @@ async function caseM2Zoom(contexts) {
       };
     });
     const preDiag = await readPickDiag();
-    for (const { hit, cx, cy } of sample) {
-      const px = canvasBox.x + cx;
-      const py = canvasBox.y + cy;
-      await anaPage.mouse.click(px, py);
+    // GEOMETRY PRE-READ for the pre/post comparison: the sampled ids' hit
+    // rects BEFORE any pick (the strict prediction stays valid only if the
+    // picks never moved the slot world).
+    const rectPre = new Map();
+    for (const { hit } of sample) rectPre.set(hit.id, { x: hit.x, y: hit.y, w: hit.w, h: hit.h });
+    for (const { hit } of sample) {
+      // REAL pick on the ACCESSIBLE row (List mode: rows are the visible,
+      // clickable forest surface). Each pick must yield the EXACT singleton
+      // selection: this row selected, nothing else.
+      await clickRowById(anaPage, hit.id);
       await waitUntil(async () => {
         const rows = await domRows(anaPage);
-        const r = rows.find((x) => x.id === hit.id);
-        return r !== undefined && r.selected === "true";
-      }, `active picking ${hit.id}`, { timeoutMs: jitter(10000) });
+        const sel = rows.filter((r) => r.selected === "true").map((r) => r.id);
+        return sel.length === 1 && sel[0] === hit.id;
+      }, `active picking ${hit.id} (exact singleton selection)`, { timeoutMs: jitter(10000) });
     }
     // Geometry — origin-aware, NEVER fit to GL coordinates. The app's render
     // origin moves with window rebases (ForestApp.rebaseOrigin: rows render at
@@ -3066,13 +3263,381 @@ async function caseM2Zoom(contexts) {
         Math.abs(postDiag.originY - origin) > 1e-6) {
       throw new Error(`REBASE during picking — geometry changed pre->post, single-origin prediction invalid: anchor ${preDiag.anchor}->${postDiag.anchor}, stage ${preDiag.stage}->${postDiag.stage}, origin ${origin}->${postDiag.originY}`);
     }
+    // GEOMETRY POST-READ: the sampled ids' hit rects must be STABLE across
+    // the row picks (<= 4 CSS px per axis/extent) — compare pre/post, never
+    // refit anything.
+    const hitsPostSel = await hitRects(anaPage);
+    for (const { hit } of sample) {
+      const before = rectPre.get(hit.id);
+      const after = hitsPostSel.find((h) => h.id === hit.id);
+      if (!after) {
+        throw new Error(`hit ${hit.id} vanished post-pick (pre=${JSON.stringify(before)})`);
+      }
+      const driftSel = Math.max(Math.abs(after.x - before.x), Math.abs(after.y - before.y),
+        Math.abs(after.w - before.w), Math.abs(after.h - before.h));
+      if (driftSel > 4) {
+        throw new Error(`hit ${hit.id} drifted ${driftSel.toFixed(1)}px across the picks: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+      }
+    }
     pickingDetail = `picked=${sample.map((v) => v.hit.id).join(",")}; worldTop=${cam.worldTop}; scale=${cam.cameraScale}; ` +
       `anchor=${anchorId ?? "none"}(slot=${anchorSlot}); stage=${preDiag.stage}; geom=${geomNotes.join("|")}`;
   } catch (err) {
     pickingOk = false;
     pickingDetail = errDetail(err);
   }
-  recorder.record("zoom-active-picking", pickingOk, pickingDetail);
+  // (The zoom-active-picking record is DEFERRED until after §7b: it records
+  // pickingOk AND graphPickOk under the ONE original id — see below.)
+
+  // 7b. INDEPENDENT active-picking proof in the VISIBLE WebGL GRAPH (separate
+  //    from §7's List-mode slot gate): closing the List switches the ACTUAL
+  //    layout from compact slots (pitch 80) to M6GraphLayout (300x105 cards,
+  //    parent-centered, step 122) — so this proof runs on GRAPH geometry and
+  //    NEVER reuses §7's pitch-80 prediction, and NO origin is ever fitted
+  //    from hits. Enter Graph via the REAL list-view toggle, reset to the
+  //    normal 100% view via the real "0" key, require a genuinely NONBLANK
+  //    graph, then pick THREE distinct trusted actually-visible ids in trusted
+  //    DFS order (rejecting EVERY unexpected hit id): fresh geometry per
+  //    bounded re-derivation ATTEMPT (3; every published hit must be the
+  //    variant===3 graph card), real mouse clicks at real canvas
+  //    centers, exact singleton MOUNTED selection after each pick, no
+  //    anchor/origin/camera change and <=4px per-hit drift across the
+  //    sequence, plus one negative click (an empty-world point derived from
+  //    real hit rects — a no-op by app semantics). The case continues on
+  //    failure (independent try/catch).
+  let graphPickOk = false;
+  let graphPickDetail = "";
+  let gAttempt = 0;
+  try {
+    const { sampleRegion } = await import("./png.mjs");
+    // Enter GRAPH via the REAL toolbar toggle (never a DOM/style override).
+    const gBtn = anaPage.locator('button[data-action="list-view"]');
+    await gBtn.waitFor({ state: "visible", timeout: jitter(10000) });
+    if ((await gBtn.getAttribute("aria-pressed")) === "true") await gBtn.click();
+    await waitUntil(async () => {
+      const aria = await gBtn.getAttribute("aria-pressed");
+      const attr = await anaPage.evaluate(() =>
+        document.querySelector(".darkforest-screen")?.getAttribute("data-list-view") ?? null);
+      const rendered = await anaPage.evaluate(() => {
+        const c = document.querySelector("canvas.progressive-canvas");
+        if (!c) return false;
+        const r = c.getBoundingClientRect();
+        const cs = getComputedStyle(c);
+        // VISIBLE computed style: the List-mode canvas is visibility:hidden +
+        // pointer-events:none (F5) — the Graph proof requires the real thing.
+        return r.width > 0 && r.height > 0 &&
+          cs.visibility !== "hidden" && cs.display !== "none";
+      });
+      return aria === "false" && attr === "false" && rendered;
+    }, "GRAPH surface via the real list-view toggle", { timeoutMs: jitter(10000) });
+    // Reset to the normal 100% view via the REAL "0" key (the region owns
+    // camera keys; focusRegionRow focuses the persistent region, never a
+    // roving treeitem). As needed for 3 distinct cards: bounded re-derivation
+    // (3 ATTEMPTS) with ONE viewport pan of real content between attempts —
+    // never fabricated coordinates.
+    await focusRegionRow(anaPage);
+    await keyboardPress(anaPage, "0");
+    await settleCamera(anaPage);
+    let gBox = null;
+    let chosen = [];
+    // Bounded re-derivation: THREE fresh ATTEMPTS (attempt 1..3 — the loop
+    // index is an ATTEMPT count, NOT the published card type). Each attempt
+    // re-reads FRESH geometry and requires: nonempty hits, EVERY published
+    // hit to be the real variant===3 graph card (M6GraphScene variant 3;
+    // the planner is the variant-4 sentinel and is never hit-testable), and
+    // ALL unexpected ids rejected (never filtered). The graph PUBLISH order
+    // for branches is NOT DFS order, so the 3 picks are chosen by sorting
+    // the visible trusted hits by their TRUSTED DFS rank, and the ACTUAL
+    // selection order is verified by the per-click singleton gates (clicks
+    // happen in trusted DFS order) plus the end-state check below.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      gAttempt = attempt;
+      gBox = await anaPage.locator("canvas.progressive-canvas").boundingBox();
+      if (!gBox) throw new Error("graph canvas has no bounding box");
+      const gHits = await hitRects(anaPage);
+      if (gHits.length === 0) {
+        throw new Error(`fresh graph hit read is EMPTY at attempt ${attempt} (after the real 100% reset)`);
+      }
+      const gUnexpected = gHits.filter((h) => !expected.includes(h.id));
+      if (gUnexpected.length > 0) {
+        throw new Error(`unexpected graph hit ids not in trusted expected order: ${gUnexpected.map((h) => h.id).join(",")}`);
+      }
+      const gBadVariant = gHits.filter((h) => h.variant !== 3);
+      if (gBadVariant.length > 0) {
+        throw new Error(`non-graph-card hits published at attempt ${attempt} (every hit must be the real variant===3 graph card): ${JSON.stringify(gBadVariant.map((h) => ({ id: h.id, variant: h.variant })))}`);
+      }
+      const centers = visibleHitCenters(gHits, gBox.width, gBox.height, 8);
+      // Trusted DFS-sorted visible hits: sort by trusted rank, take the first
+      // three DISTINCT ids (publish order is irrelevant here).
+      const seenIds = new Set();
+      const dfsSorted = [];
+      for (const c of centers.slice()
+        .sort((a, b) => expected.indexOf(a.hit.id) - expected.indexOf(b.hit.id))) {
+        if (seenIds.has(c.hit.id)) continue;
+        seenIds.add(c.hit.id);
+        dfsSorted.push(c);
+        if (dfsSorted.length === 3) break;
+      }
+      if (dfsSorted.length === 3) { chosen = dfsSorted; break; }
+      if (attempt < 3) {
+        await wheelPan(anaPage, 400);
+        await settleCamera(anaPage);
+      }
+    }
+    if (chosen.length < 3) {
+      throw new Error(`need 3 distinct visible trusted graph hits (DFS-sorted, variant===3) after reset + 3 fresh attempts, got ${chosen.length}`);
+    }
+    // GENUINELY nonblank graph BEFORE any pick (real pixels, not counters).
+    const shotG0 = await canvasShot(anaPage);
+    const regionG0 = sampleRegion(shotG0, 0, 0, shotG0.length, shotG0.length, GL_CLEAR_BG, { threshold: 12 });
+    if (regionG0 === null || regionG0.nonBg <= 500) {
+      throw new Error(`graph scene not genuinely rendered (nonBg=${regionG0 ? regionG0.nonBg : null} <= 500)`);
+    }
+    // Pre-state: camera + window diagnostics (origin/anchor) for the
+    // invariance gate; per-hit rects for the drift gate.
+    const camGPre = await cameraProbes(anaPage);
+    if (camGPre === null || !Number.isFinite(camGPre.worldTop) || !Number.isFinite(camGPre.cameraScale)) {
+      throw new Error(`graph camera diagnostics not finite: ${JSON.stringify(camGPre)}`);
+    }
+    const readGraphDiag = () => anaPage.evaluate(() => {
+      const el = document.querySelector("[data-window-origin-y]");
+      const d = el ? el.dataset : {};
+      return {
+        found: el !== null,
+        originY: d.windowOriginY !== undefined && d.windowOriginY !== "" ? Number(d.windowOriginY) : null,
+        anchor: d.anchor ?? "",
+      };
+    });
+    const diagGPre = await readGraphDiag();
+    if (!diagGPre.found || !Number.isFinite(diagGPre.originY)) {
+      throw new Error(`graph picking diagnostics missing: ${JSON.stringify(diagGPre)}`);
+    }
+    // The M7 planner tile has click PRIORITY over cards (ForestApp
+    // progressivePicking hitTestPlanner first). Its rect comes from the
+    // app's OWN published diagnostic — window.__dfPlanner: the [x,y,w,h]
+    // full canvas-local CSS rect when the planner positively intersects the
+    // viewport, else "null" (ProgressiveScene.publishPlanner). NEVER a
+    // hardcoded world position (which may be wrong/stale). No rect published
+    // => no planner on screen => no special shift for real hit centers.
+    const plannerRaw = await anaPage.evaluate(() => window.__dfPlanner ?? null);
+    let plannerRect = null;
+    if (plannerRaw !== null && plannerRaw !== "null") {
+      try {
+        const arr = JSON.parse(plannerRaw);
+        if (Array.isArray(arr) && arr.length === 4 && arr.every((v) => Number.isFinite(v))) {
+          plannerRect = { x: arr[0], y: arr[1], w: arr[2], h: arr[3] };
+        }
+      } catch { /* malformed diagnostic: treated as no planner rect */ }
+    }
+    const inPlanner = (px, py) => plannerRect !== null &&
+      px >= plannerRect.x && px <= plannerRect.x + plannerRect.w &&
+      py >= plannerRect.y && py <= plannerRect.y + plannerRect.h;
+    const rectGPre = new Map(chosen.map(({ hit }) => [hit.id, { x: hit.x, y: hit.y, w: hit.w, h: hit.h }]));
+    for (const { hit, cx, cy } of chosen) {
+      // FRESH page-space box per click; the point is REAL canvas-local hit
+      // geometry. If the planner tile covers the visible centre, shift
+      // WITHIN the hit's own visible rect to the nearest planner-free band
+      // (real geometry only — never a point outside the hit).
+      const box = await anaPage.locator("canvas.progressive-canvas").boundingBox();
+      if (!box) throw new Error("graph canvas box vanished before pick click");
+      let px = cx;
+      let py = cy;
+      if (inPlanner(cx, cy) && plannerRect !== null) {
+        const x0 = Math.max(0, hit.x);
+        const x1 = Math.min(gBox.width, hit.x + hit.w);
+        const y0 = Math.max(0, hit.y);
+        const y1 = Math.min(gBox.height, hit.y + hit.h);
+        const belowY = Math.max(plannerRect.y + plannerRect.h, y0);
+        if (belowY < y1) {
+          py = (belowY + y1) / 2;
+        } else {
+          const aboveY = Math.min(plannerRect.y, y1);
+          if (aboveY > y0) py = (y0 + aboveY) / 2;
+          else throw new Error(`hit ${hit.id} visible region is fully covered by the planner tile`);
+        }
+        px = (x0 + x1) / 2;
+      }
+      await anaPage.mouse.click(box.x + px, box.y + py);
+      await waitUntil(async () => {
+        const rows = await domRows(anaPage);
+        const sel = rows.filter((r) => r.selected === "true").map((r) => r.id);
+        return sel.length === 1 && sel[0] === hit.id;
+      }, `graph picking ${hit.id} (exact singleton mounted selection)`, { timeoutMs: jitter(10000) });
+    }
+    // POST-state invariance: anchor/origin/camera unchanged, per-hit drift
+    // <= 4 CSS px. Pure pre/post comparison — NO origin fitting anywhere.
+    const camGPost = await cameraProbes(anaPage);
+    const diagGPost = await readGraphDiag();
+    const hitsGPost = await hitRects(anaPage);
+    if (camGPost === null || !Number.isFinite(camGPost.worldTop) || !Number.isFinite(camGPost.cameraScale)) {
+      throw new Error(`graph camera diagnostics not finite post-pick: ${JSON.stringify(camGPost)}`);
+    }
+    if (!diagGPost.found || !Number.isFinite(diagGPost.originY)) {
+      throw new Error(`graph picking diagnostics missing post-pick: ${JSON.stringify(diagGPost)}`);
+    }
+    if (diagGPost.anchor !== diagGPre.anchor) {
+      throw new Error(`anchor changed across graph picks: ${JSON.stringify(diagGPre.anchor)} -> ${JSON.stringify(diagGPost.anchor)}`);
+    }
+    if (Math.abs(diagGPost.originY - diagGPre.originY) > 1e-6) {
+      throw new Error(`origin changed across graph picks: ${diagGPre.originY} -> ${diagGPost.originY}`);
+    }
+    for (const k of ["worldTop", "cameraScale", "cameraX", "cameraY"]) {
+      const a = camGPre[k];
+      const b = camGPost[k];
+      if (!Number.isFinite(a) || !Number.isFinite(b) || Math.abs(b - a) > 1e-6) {
+        throw new Error(`camera ${k} changed across graph picks: ${a} -> ${b}`);
+      }
+    }
+    const driftNotes = [];
+    for (const { hit } of chosen) {
+      const before = rectGPre.get(hit.id);
+      const after = hitsGPost.find((h) => h.id === hit.id);
+      if (!after) throw new Error(`hit ${hit.id} vanished post-pick (pre=${JSON.stringify(before)})`);
+      const drift = Math.max(Math.abs(after.x - before.x), Math.abs(after.y - before.y),
+        Math.abs(after.w - before.w), Math.abs(after.h - before.h));
+      driftNotes.push(`${hit.id}:drift=${drift.toFixed(2)}`);
+      if (drift > 4) {
+        throw new Error(`hit ${hit.id} drifted ${drift.toFixed(1)}px across graph picks: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+      }
+    }
+    // ACTUAL selection order end-state: the clicks happened in trusted DFS
+    // order and each per-click gate proved its singleton — the FINAL standing
+    // singleton must be the LAST chosen id.
+    const selOrderEnd = (await domRows(anaPage)).filter((r) => r.selected === "true").map((r) => r.id);
+    if (selOrderEnd.length !== 1 || selOrderEnd[0] !== chosen[chosen.length - 1].hit.id) {
+      throw new Error(`actual selection order end-state mismatch: ${JSON.stringify(selOrderEnd)} (expected [${chosen[chosen.length - 1].hit.id}])`);
+    }
+    // NEGATIVE CLICK: a canvas point intersecting NO published hit rect AND
+    // not the planner tile (real geometry) must be a NO-OP — the selection
+    // singleton, camera, origin and anchor all unchanged (ForestApp
+    // progressivePicking: an empty hitTest is a no-op).
+    const negBox = await anaPage.locator("canvas.progressive-canvas").boundingBox();
+    if (!negBox) throw new Error("graph canvas box vanished before negative pick");
+    const negHits = await hitRects(anaPage);
+    const camGPreNeg = await cameraProbes(anaPage);
+    const diagGPreNeg = await readGraphDiag();
+    const selGPreNeg = (await domRows(anaPage)).filter((r) => r.selected === "true").map((r) => r.id);
+    let negPoint = null;
+    for (const frac of [[0.5, 0.05], [0.05, 0.5], [0.95, 0.5], [0.5, 0.95]]) {
+      const px = negBox.width * frac[0];
+      const py = negBox.height * frac[1];
+      if (negHits.some((h) => px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h)) continue;
+      if (inPlanner(px, py)) continue;
+      negPoint = { px, py };
+      break;
+    }
+    if (negPoint === null) {
+      throw new Error("no empty graph point found for a negative pick (hits/planner cover every probe)");
+    }
+    await anaPage.mouse.click(negBox.x + negPoint.px, negBox.y + negPoint.py);
+    await settleCamera(anaPage);
+    const selGPostNeg = (await domRows(anaPage)).filter((r) => r.selected === "true").map((r) => r.id);
+    const camGPostNeg = await cameraProbes(anaPage);
+    const diagGPostNeg = await readGraphDiag();
+    if (JSON.stringify(selGPostNeg) !== JSON.stringify(selGPreNeg)) {
+      throw new Error(`negative graph pick changed selection: ${JSON.stringify(selGPreNeg)} -> ${JSON.stringify(selGPostNeg)}`);
+    }
+    if (camGPreNeg === null || camGPostNeg === null ||
+        !Number.isFinite(camGPostNeg.worldTop) || !Number.isFinite(camGPostNeg.cameraScale) ||
+        Math.abs(camGPostNeg.worldTop - camGPreNeg.worldTop) > 1e-6 ||
+        Math.abs(camGPostNeg.cameraScale - camGPreNeg.cameraScale) > 1e-6) {
+      throw new Error(`negative graph pick moved the camera: ${JSON.stringify(camGPreNeg)} -> ${JSON.stringify(camGPostNeg)}`);
+    }
+    if (!diagGPostNeg.found || !Number.isFinite(diagGPostNeg.originY) ||
+        Math.abs(diagGPostNeg.originY - diagGPreNeg.originY) > 1e-6 ||
+        diagGPostNeg.anchor !== diagGPreNeg.anchor) {
+      throw new Error(`negative graph pick changed origin/anchor: ${JSON.stringify(diagGPreNeg)} -> ${JSON.stringify(diagGPostNeg)}`);
+    }
+    // THE REAL GL hit-selection click (original §6, moved here): on the
+    // VISIBLE Graph. A SEPARATE fresh visible hit (not one of the 3 picks),
+    // PREFERRED different from the previously selected id, clicked at its
+    // real visible centre with the canvas PROVEN under the pointer
+    // (elementFromPoint), then the exact singleton selection required. Its
+    // failure fails ONLY the original zoom-gl-hit-selection observation.
+    const selBeforeGl = (await domRows(anaPage)).filter((r) => r.selected === "true").map((r) => r.id);
+    const glBox = await anaPage.locator("canvas.progressive-canvas").boundingBox();
+    const glHits = glBox ? await hitRects(anaPage) : [];
+    // The SAME hit contract as the picks: fresh nonempty, EVERY published
+    // hit the real variant===3 graph card, ALL unexpected ids rejected.
+    const glUnexpected = glHits.filter((h) => !expected.includes(h.id));
+    if (!glBox || glHits.length === 0 || glUnexpected.length > 0) {
+      glHitDetail = `fail closed — no usable fresh graph hits for the GL selection click ` +
+        `(box=${glBox === null ? "none" : "ok"}; hits=${glHits.length}; unexpected=${glUnexpected.map((h) => h.id).join(",") || "none"}); NO click attempted`;
+    } else {
+      const glBadVariant = glHits.filter((h) => h.variant !== 3);
+      const glCenters = visibleHitCenters(glHits, glBox.width, glBox.height, 8);
+      const selId = selBeforeGl.length === 1 ? selBeforeGl[0] : null;
+      if (glBadVariant.length > 0) {
+        glHitDetail = `fail closed — non-graph-card hits published for the GL selection click ` +
+          `(every hit must be the real variant===3 graph card): ${JSON.stringify(glBadVariant.map((h) => ({ id: h.id, variant: h.variant })))}; NO click attempted`;
+      } else if (glCenters.length < 3) {
+        // Fail closed: with fewer than THREE distinct visible choices a
+        // choice DIFFERENT from the previously selected id cannot be
+        // guaranteed — never fall back to re-clicking the same card.
+        glHitDetail = `fail closed — only ${glCenters.length} distinct visible graph hit choice(s) ` +
+          `(<3) for the GL selection click; cannot differ from the previous selection (${selId ?? "none"}); NO click attempted`;
+      } else {
+        const pick = glCenters.find((c) => c.hit.id !== selId);
+        if (pick === undefined) {
+          glHitDetail = `fail closed — no visible graph hit choice differs from the previously selected id (${selId}); NO click attempted`;
+        } else {
+          const px = glBox.x + pick.cx;
+          const py = glBox.y + pick.cy;
+          let glErr = null;
+          try {
+            // The canvas must genuinely be UNDER the pointer at the click point.
+            const underPointer = await anaPage.evaluate(([x, y]) => {
+              const canvas = document.querySelector("canvas.progressive-canvas");
+              if (!canvas) return false;
+              const el = document.elementFromPoint(x, y);
+              return el !== null && (el === canvas || canvas.contains(el));
+            }, [px, py]);
+            if (!underPointer) {
+              throw new Error(`canvas not under the pointer at (${px},${py}) — not a real GL click point`);
+            }
+            await anaPage.mouse.click(px, py);
+            await waitUntil(async () => {
+              const rows = await domRows(anaPage);
+              const sel = rows.filter((r) => r.selected === "true").map((r) => r.id);
+              return sel.length === 1 && sel[0] === pick.hit.id;
+            }, `gl hit selection ${pick.hit.id} (exact singleton)`, { timeoutMs: jitter(10000) });
+            glHitOk = true;
+          } catch (err) {
+            glErr = errDetail(err);
+          }
+          // Context is APPENDED — a caught error is never overwritten by a
+          // generic (e.g. under-pointer) claim.
+          const glCtx = `hit=${JSON.stringify(pick.hit)}; visibleCentre=(${pick.cx},${pick.cy}); viewport=(${px},${py}); ` +
+            `differentFromPrevious=true(prev=${selId ?? "none"}); elementFromPoint=canvas-under-pointer; ok=${glHitOk}`;
+          glHitDetail = glErr !== null ? `${glErr}; ${glCtx}` : glCtx;
+        }
+      }
+    }
+    graphPickOk = true;
+    graphPickDetail = `picked=${chosen.map((c) => c.hit.id).join(",")}; dfsOrder=ok; unexpected=0; ` +
+      `nonBgBefore=${regionG0.nonBg}; drift(${driftNotes.join(",")})<=4; ` +
+      `anchor=${diagGPre.anchor === "" ? "none" : diagGPre.anchor}(unchanged); origin=${diagGPre.originY}(unchanged); ` +
+      `camera(scale=${camGPre.cameraScale},worldTop=${camGPre.worldTop})(unchanged); ` +
+      `negative=(${negPoint.px.toFixed(1)},${negPoint.py.toFixed(1)})(no-op)`;
+  } catch (err) {
+    graphPickOk = false;
+    const gErr = errDetail(err);
+    graphPickDetail = gErr;
+    // Fail closed: if this failure prevented the real GL hit click, the
+    // ORIGINAL zoom-gl-hit-selection observation carries the reason —
+    // never an empty "no click attempted" detail.
+    if (!glHitOk && glHitDetail === "") {
+      glHitDetail = `no graph click attempted (§7b failed first): ${gErr}`;
+    }
+  }
+  // Record the ORIGINAL inventory in the existing order, after §7b and before
+  // §8: the real GL hit selection (proven on the visible Graph above), then
+  // active picking as the AND of the List-mode (§7) and Graph-mode (§7b)
+  // proofs under the ONE original observation id — both details in the same
+  // record. NO extra recorder ID: a failed Graph check MUST fail
+  // zoom-active-picking.
+  recorder.record("zoom-gl-hit-selection", glHitOk, glHitDetail);
+  recorder.record("zoom-active-picking", pickingOk && graphPickOk,
+    `list-mode: ${pickingDetail} | graph-mode(attempt=${gAttempt}): ${graphPickDetail}`);
 
   // 8. GL context loss/restore: independently prove the REAL
   //    webglcontextlost / webglcontextrestored events fire, the scene is
@@ -3153,6 +3718,23 @@ async function caseM2Zoom(contexts) {
     selectedBefore = (await domRows(anaPage)).find((r) => r.selected === "true")?.id ?? null;
     if (selectedBefore === null) {
       throw new Error("no stable selected card could be established for the GL context-loss test");
+    }
+    // §8 runs on the VISIBLE GRAPH (the graph-picking section closed the List
+    // and it stays closed until the restore before §9): prove the screenshot
+    // target canvas is genuinely ON-SCREEN before any measurement — scroll the
+    // REAL canvas into the viewport (the established pattern) and require a
+    // real box inside the measured viewport. A hidden/offscreen canvas is the
+    // "invisible canvas screenshot" failure class.
+    const shotCanvas8 = anaPage.locator("canvas.progressive-canvas");
+    await shotCanvas8.scrollIntoViewIfNeeded();
+    const visBox8 = await shotCanvas8.boundingBox();
+    const vp8 = anaPage.viewportSize();
+    if (!visBox8 || visBox8.width <= 0 || visBox8.height <= 0 || vp8 === null) {
+      throw new Error(`progressive canvas not visible for the GL test: box=${JSON.stringify(visBox8)} vp=${JSON.stringify(vp8)}`);
+    }
+    if (visBox8.x < -1 || visBox8.y < -1 ||
+        visBox8.x + visBox8.width > vp8.width + 1 || visBox8.y + visBox8.height > vp8.height + 1) {
+      throw new Error(`progressive canvas outside the measured viewport: box=${JSON.stringify(visBox8)} vp=${JSON.stringify(vp8)}`);
     }
     // Correct-canvas proof + bounded numeric BEFORE measurements.
     geomBefore = await readCanvasGeom();
@@ -3310,6 +3892,25 @@ async function caseM2Zoom(contexts) {
   }
   recorder.record("zoom-gl-context-loss-restore", ctxOk, ctxDetail);
 
+  // Restore the List surface BEFORE §9 (identical prerequisites as before
+  // §§6–8: openM2App opened the List; §§7b–8 ran on the visible Graph). The
+  // REAL toolbar toggle only; a failure here is folded into the §9
+  // observation detail (inventory unchanged) and NEVER aborts the case.
+  let listRestored = "pending";
+  try {
+    const btnR = anaPage.locator('button[data-action="list-view"]');
+    if ((await btnR.getAttribute("aria-pressed")) !== "true") await btnR.click();
+    await waitUntil(async () => {
+      const aria = await btnR.getAttribute("aria-pressed");
+      const attr = await anaPage.evaluate(() =>
+        document.querySelector(".darkforest-screen")?.getAttribute("data-list-view") ?? null);
+      return aria === "true" && attr === "true";
+    }, "List surface restored before §9", { timeoutMs: jitter(8000) });
+    listRestored = "ok";
+  } catch (err) {
+    listRestored = `FAILED: ${errDetail(err)}`;
+  }
+
   // 9. Rapid reversals: alternating ctrl-wheel steps never notify a spurious
   //    stage change; the FINAL settled stage is deterministic (full).
   const genBeforeRev = parseInt((await windowSubProbes(anaPage)).generation, 10);
@@ -3320,9 +3921,12 @@ async function caseM2Zoom(contexts) {
   const finalStage = await m2Probe(anaPage, "stage");
   const noticeAfterRev = await m2NoticeOf(anaPage);
   const reversalsOk = finalStage === "full" &&
-    (noticeAfterRev === null || !noticeAfterRev.includes("resubscribed"));
+    (noticeAfterRev === null || !noticeAfterRev.includes("resubscribed")) &&
+    // The List restore before §9 is a REAL gate: a failed restore fails this
+    // observation too (the surface prerequisites were not preserved).
+    listRestored === "ok";
   recorder.record("zoom-rapid-reversals", reversalsOk,
-    `finalStage=${finalStage}; notice=${JSON.stringify(noticeAfterRev)}; genBefore=${genBeforeRev}`);
+    `finalStage=${finalStage}; notice=${JSON.stringify(noticeAfterRev)}; genBefore=${genBeforeRev}; listRestored=${listRestored}`);
 
   // Bounded held-frame METADATA (type/subId/generation/seq ONLY — never
   // payloads) from the window fault slot. A PATCH, a Reset or a lone Opened is

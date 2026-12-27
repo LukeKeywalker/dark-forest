@@ -20,23 +20,32 @@
 //   c1  ONE active server stream + ONE active M2 window subscription per tab
 //       (m2:-prefixed hello negotiated via m2.supported; real m2.watch/opened/ready
 //       wire frames; NO legacy M1 subscription); login/health routes match C's API
-//   c2  label-change HMR (the quoted BUTTON label, not the doc comment) mounts the new
+//   c2  label-change HMR (the quoted BUTTON label in the ACTUAL Claim
+//       button source M7ClaimControls.scala — not a doc comment) mounts the new
 //       module in BOTH tabs without navigation; fresh M2 readiness after the remount
 //   c3  selection anchor + EXACT pinned observed revision (7) survive the remount
-//   c4  ana claims conv-oak-target: exact scoped revision 8 + owner ana
-//   c5  ben (selected before ana won, pinned at 7) sees the conflict pinned at 7;
-//       the newer badge is never overwritten
+//   c4  ana claims conv-oak-target while ben's ONE genuine outgoing claim is
+//       held outbound UNMODIFIED (never sent/counted until released): exact
+//       scoped revision 8 + owner ana, badge propagated to ben
+//   c5  ben's released stale claim (pinned 7) genuinely conflicts pinned at 7;
+//       the newer badge is never overwritten; then the REAL restore flow
+//       (ana explicit Refresh + Release rev 8->9) leaves BOTH tabs free/9
+//       with a valid visible enabled Claim
 //   c6  server decision method BODY change automatically hot-swapped with sockets
 //       active: the SAME WebSocket connections and the SAME M2 window subscription
 //       survive; the new body is observable in the browser (refusal frame + close),
 //       and ben's reconnect shows fresh M2 readiness; no server logs are read
-//   c7  structural change: an OUTSTANDING command issued BEFORE the restart loses only
-//       its ack (one incoming result frame held in flight), the child JVM restarts
+//   c7  structural change: a GENUINE outbound claim (ben, exact free pin 9)
+//       held while ana wins at EXACTLY 10, released unmodified; its ack is
+//       held in flight and lost only to the restart — an OUTSTANDING command
+//       issued BEFORE the restart loses only its ack (one incoming result
+//       frame held in flight), the child JVM restarts
 //       automatically, M2 window generations advance on reconnect, and the command
 //       settles via lookupReceipt after reconnect — with wire evidence, no blind
 //       replay, and the exact pins preserved
 //   c8  failed compilation: ready stays 200 with the active M2 window subscription;
-//       real recovery
+//       real recovery, then the REAL restore flow (ana Refresh + Release
+//       rev 10 -> 11) leaves both tabs free/11 with valid visible enabled Claim
 //   c9  bounded resources with REAL counts: M2 renderer GL allocated/freed and exact
 //       live counts (5 buffers + 5 programs incl dots background + 1 atlas,
 //       shaders netted), NO leaked M1
@@ -159,10 +168,11 @@ async function record(id, name, fn, diagProvider = null) {
     // SAFE bounded reason only — no raw stack, no execFileSync stderr/stdout
     // body in evidence or logs (coordinator directive).
     entry.error = safeErrorSummary(e);
-    // c7-only bounded SAFE diagnostic fallback (harness-owned closure): the c7
-    // check supplies a provider (4th arg) that re-reads the LIVE ws snapshot
-    // through the SAME pure numeric/boolean allowlist (c7SafeDiagnostic), so a
-    // diagnostic is captured EVEN for early assertion failures (not just proof
+    // c7/c8 bounded SAFE diagnostic fallback (harness-owned closure): the check
+    // supplies a provider (4th arg) — c7 re-reads the LIVE ws snapshot through
+    // the SAME pure numeric/boolean allowlist (c7SafeDiagnostic), c8 returns a
+    // structural stage/boolean/count allowlist — so a diagnostic is captured
+    // EVEN for early assertion failures (not just proof
     // failures). Bounded (timeout), read-only (no mutation), best-effort (null
     // on any failure — never fails the run). We NEVER read error.c7Diagnostic,
     // NEVER persist arbitrary objects / raw IDs — only the allowlisted snapshot.
@@ -370,7 +380,13 @@ function classDirsFromClasspath(classpath) {
  *  - when delayResult is armed, holds the FIRST incoming result frame in flight for
  *    delayMs and delivers it only if the socket is still open (so a restart LOSES the
  *    ack deterministically via the close guard — never a manufactured drop).
- * Pure observation + the one bounded ack delay; nothing else is altered. No URL,
+ *  - when holdOutbound is armed, the FIRST outbound claimConversation frame is held
+ *    UNTOUCHED (never sent, never counted) until release() sends the EXACT original
+ *    bytes exactly once with the real send accounting (the genuine-conflict races of
+ *    c4/c5 + c7); a hold still pending at a native close is counted as
+ *    fail-closed evidence (heldOutboundClose) — never a silent send.
+ * Pure observation + the one bounded ack delay + the one bounded outbound
+ * hold; nothing else is altered. No URL,
  * error, or close-reason dumps anywhere: bounded numeric counters and parsed
  * metadata only.
  */
@@ -404,6 +420,14 @@ const WS_WRAPPER = `(() => {
     receiptIds: [], refuseFrames: 0, readyFrames: 0,
     // Bounded numeric close evidence only — no URL/error/reason dumps.
     lastOpenedSubId: null, lastCloseCode: null, delayResult: false, delayed: 0, delayMs: 60000,
+    // M7 genuine-conflict OUTBOUND hold (c4/c5 + c7 races): arm BEFORE the
+    // click; the FIRST claimConversation frame is held UNTOUCHED (never
+    // sent, never counted) until release() sends the EXACT original bytes
+    // once with the real send accounting. Fail closed on timeout/socket
+    // close: a hold still pending at a native close is counted here.
+    holdOutbound: false, heldOutbound: null,
+    heldOutboundCount: 0, heldOutboundReleased: 0, heldOutboundClose: 0,
+    heldOutboundMeta: null,
     // BOUNDED per-socket connection ordinals + close events on the SHARED
     // monotonic ordinal (numeric code only): c7 proves WHICH socket carried the
     // command/held result and the ACTUAL close + single close-guard loss.
@@ -534,6 +558,15 @@ const WS_WRAPPER = `(() => {
           stats.droppedByCloseGuard += 1;
         }
         pendingDelayed = null;
+      }
+      // M7: an outbound hold STILL pending at THIS native close is
+      // FAIL-CLOSED evidence — the held frame was never released; the
+      // harness refuses to treat it as a send (heldOutboundClose > 0 fails
+      // the owning check). Cleared so a late release can never send on a
+      // dead socket.
+      if (stats.heldOutbound !== null) {
+        stats.heldOutboundClose += 1;
+        stats.heldOutbound = null;
       }
     });
     // Inbound-frame observer, attached to the NATIVE socket EXACTLY ONCE. The app's
@@ -676,6 +709,56 @@ const WS_WRAPPER = `(() => {
         if (prop === "onmessage") return target.__dfMessageObserver;
         if (prop === "send") {
           return (data) => {
+            // M7 genuine-conflict OUTBOUND hold: while armed, the FIRST
+            // claimConversation frame is held UNTOUCHED — NEVER sent, NEVER
+            // counted (hold evidence only). The stored release() sends the
+            // EXACT original bytes exactly once with the real send
+            // accounting (command metadata included).
+            if (stats.holdOutbound && stats.heldOutbound === null
+                && typeof data === "string" && data.includes('"type":"command"')) {
+              let claimFrame = false;
+              try {
+                const jh = JSON.parse(data);
+                claimFrame = (jh.intent ?? {}).key === "claimConversation";
+              } catch {}
+              if (claimFrame) {
+                stats.heldOutboundCount += 1;
+                // Bounded PARSED observation at hold time (never a send).
+                try {
+                  const j = JSON.parse(data);
+                  const it = j.intent ?? {};
+                  stats.heldOutboundMeta = {
+                    commandId: typeof j.commandId === "string" ? j.commandId : null,
+                    key: typeof it.key === "string" ? it.key : null,
+                    conversationId: typeof it.conversationId === "string" ? it.conversationId : null,
+                    observedRev: typeof it.observedRev === "string" ? it.observedRev : null,
+                  };
+                } catch {}
+                stats.heldOutbound = {
+                  connOrd, heldOrd: (m2Ord += 1),
+                  release: () => {
+                    if (stats.heldOutbound === null) return false;
+                    stats.heldOutbound = null;
+                    stats.heldOutboundReleased += 1;
+                    // The release counts EXACTLY like any real outbound send.
+                    attempt.outFrames += 1;
+                    try {
+                      const j = JSON.parse(data);
+                      const it = j.intent ?? {};
+                      stats.commandMeta.push({
+                        ord: (m2Ord += 1), connOrd,
+                        commandId: typeof j.commandId === "string" ? j.commandId : null,
+                        key: typeof it.key === "string" ? it.key : null,
+                        conversationId: typeof it.conversationId === "string" ? it.conversationId : null,
+                        observedRev: typeof it.observedRev === "string" ? it.observedRev : null,
+                      });
+                    } catch {}
+                    target.send(data);
+                  },
+                };
+                return;
+              }
+            }
             // Count EVERY outbound call (string OR not): the frame counts must
             // be REAL, never a manufactured subset. No manufactured sends.
             attempt.outFrames += 1;
@@ -942,6 +1025,18 @@ async function newBrowser(viteUrl, actor) {
       window.__dfWs.delayResult = o;
       if (d) window.__dfWs.delayMs = d;
     }, [on, delayMs ?? 0]),
+    // M7 genuine-conflict outbound hold controls (c4/c5 + c7): arm before
+    // the REAL enabled Claim click; the held frame is released UNMODIFIED.
+    setHoldOutbound: (on) => page.evaluate((o) => {
+      window.__dfWs.holdOutbound = o;
+    }, on),
+    holdPending: () => page.evaluate(() => window.__dfWs.heldOutbound !== null),
+    releaseHeldOutbound: () => page.evaluate(() => {
+      const h = window.__dfWs.heldOutbound;
+      if (h === null) return false;
+      h.release();
+      return true;
+    }),
   };
 }
 
@@ -1145,6 +1240,11 @@ const wsSnapshot = async (b) => {
     commandMeta: s.commandMeta ?? [], lookupMeta: s.lookupMeta ?? [],
     resultMeta: s.resultMeta ?? [], receiptMeta: s.receiptMeta ?? [],
     droppedByCloseGuard: s.droppedByCloseGuard ?? 0, lastCloseCode: s.lastCloseCode ?? null,
+    // M7 outbound-hold bounded counters (c4/c5 + c7 fail-closed evidence).
+    heldOutboundCount: s.heldOutboundCount ?? 0,
+    heldOutboundReleased: s.heldOutboundReleased ?? 0,
+    heldOutboundClose: s.heldOutboundClose ?? 0,
+    heldOutboundPending: s.heldOutbound !== null && s.heldOutbound !== undefined,
     connCount: s.connSeq ?? 0, closeEvents: s.closeEvents ?? [],
     // Bounded per-conn ATTEMPT records (constructor evidence) + the overflow
     // flag + the sequential upgrade counter. c7's pure proof consumes these.
@@ -1682,6 +1782,113 @@ const waitSelectionState = (page, expectId, phase, timeoutMs = 30000) => waitFor
     return st && st.parsed && st.id === expectId ? st : false;
   }, { timeoutMs, intervalMs: 500 });
 
+// M7 claim-race helpers (c4/c5 + c7) ----------------------------------------
+// Await the EXACT conv-oak-target row badge (owner attribute + revision) on
+// one tab. The frozen badge contract: the owner attribute is EMPTY ("") for
+// a free authorized row. Genuine propagation is AWAITED, never a transient
+// read; waitFor THROWS on timeout (fail closed).
+const waitBadge = (b, owner, rev, phase, timeoutMs = 30000) => waitFor(
+  `badge ${owner === "" ? "free" : owner}/${rev} (${phase})`, async () => {
+    const revText = await b.page
+      .locator("[data-node='conv-oak-target'] [data-claim-rev]")
+      .getAttribute("data-claim-rev").catch(() => null);
+    const ownerText = await b.page
+      .locator("[data-node='conv-oak-target'] [data-claim-owner]")
+      .getAttribute("data-claim-owner").catch(() => null);
+    return revText === rev && ownerText === owner ? true : false;
+  }, { timeoutMs, intervalMs: 300 });
+
+// The claim-owner attribute of the row with the given node id (null when the
+// row or its claim badge is absent) — the FREE-root gate for c10's HMR proof.
+const readRowOwner = (page, rowId) => page.evaluate((id) => {
+  const row = document.querySelector(`[data-m2-id="${id}"]`);
+  if (row === null) return null;
+  const owner = row.querySelector("[data-claim-owner]");
+  return owner === null ? null : owner.getAttribute("data-claim-owner");
+}, rowId);
+
+// Drive a tab to an EXACT pinned revision through REAL controls only: the
+// explicit Refresh while it is the valid action, else re-select the row.
+// Never a script-side pin write, never a forced click. Bounded; fail closed
+// on timeout (waitFor-style polling; the action repeats every 3s).
+async function ensurePinnedTo(b, expectedPin, phase, timeoutMs = 30000) {
+  await ensureListView(b.page, { rowSelector: "[data-node]", timeoutMs });
+  await b.page.waitForSelector("[data-node='conv-oak-target'][data-selected='true']",
+    { timeout: timeoutMs });
+  const deadline = Date.now() + timeoutMs;
+  let nextAction = 0;
+  for (;;) {
+    const st = await readSelectionState(b.page);
+    if (st && st.parsed && st.id === "n-oak-a" && st.pin === expectedPin) return st;
+    if (Date.now() > deadline) {
+      throw new Error(`${phase}: selection never reached pinned revision ${expectedPin}`);
+    }
+    if (Date.now() >= nextAction) {
+      const refresh = b.page.locator("[data-action='refresh-selection']");
+      const refreshUsable = (await refresh.isVisible().catch(() => false))
+        && (await refresh.isEnabled().catch(() => false));
+      if (refreshUsable) await refresh.click();
+      else await b.page.click("[data-node='conv-oak-target']");
+      nextAction = Date.now() + 3000;
+    }
+    await delay(500);
+  }
+}
+
+// Arm ben's OUTBOUND hold and click his REAL enabled Claim button; await
+// until the genuine frame is held (NEVER sent, NEVER counted). Bounded and
+// fail closed: a missing/disabled control, a hold that never lands, or a
+// hold counted as a send ALL throw. Disarms after the hold lands (exactly
+// ONE frame is ever held per arming). Counters are DELTA-checked (the hold
+// fields are cumulative across the run).
+async function holdBenClaim(ben, phase, timeoutMs = 20000) {
+  const claim = ben.page.locator("[data-action='claim']");
+  assert(await claim.isVisible(), `${phase}: ben's Claim control is not VISIBLE`);
+  assert(await claim.isEnabled(), `${phase}: ben's Claim control is not ENABLED`);
+  const base = await ben.page.evaluate(() => ({
+    claims: (window.__dfWs.commandMeta ?? [])
+      .filter((c) => c.key === "claimConversation").length,
+    held: window.__dfWs.heldOutboundCount,
+    released: window.__dfWs.heldOutboundReleased,
+    closed: window.__dfWs.heldOutboundClose,
+  }));
+  await ben.setHoldOutbound(true);
+  await claim.click();
+  await waitFor(`${phase}: ben's genuine claim frame held outbound`, async () => {
+    const pending = await ben.holdPending();
+    const now = await ben.page.evaluate(() =>
+      (window.__dfWs.commandMeta ?? [])
+        .filter((c) => c.key === "claimConversation").length);
+    return pending && now === base.claims ? true : false;
+  }, { timeoutMs, intervalMs: 200 });
+  await ben.setHoldOutbound(false); // disarm: exactly ONE frame is held
+  const ev = await ben.page.evaluate(() => ({
+    held: window.__dfWs.heldOutboundCount,
+    released: window.__dfWs.heldOutboundReleased,
+    closed: window.__dfWs.heldOutboundClose,
+    meta: window.__dfWs.heldOutboundMeta,
+  }));
+  assert(ev.held === base.held + 1,
+    `${phase}: expected exactly ONE additionally held claim frame (${base.held} -> ${ev.held})`);
+  assert(ev.released === base.released && ev.closed === base.closed,
+    `${phase}: hold leaked before release (released=${ev.released} closed=${ev.closed})`);
+  assert(ev.meta !== null && ev.meta.key === "claimConversation"
+      && ev.meta.conversationId === "conv-oak-target",
+    `${phase}: the held frame is not the genuine conv-oak-target claim`);
+  return ev;
+}
+
+// Release the held bytes UNMODIFIED — exactly once, bounded. Fail closed
+// when nothing is held or the release count moved more than once.
+async function releaseHeldClaim(ben, phase) {
+  const base = await ben.page.evaluate(() => window.__dfWs.heldOutboundReleased);
+  const ok = await ben.releaseHeldOutbound();
+  assert(ok, `${phase}: no held outbound claim frame to release`);
+  const after = await ben.page.evaluate(() => window.__dfWs.heldOutboundReleased);
+  assert(after === base + 1,
+    `${phase}: hold released ${after - base} times (expected exactly 1)`);
+}
+
 // c10 visible-checkpoint helpers -----------------------------------------------
 // readVisibleSnapshot: the MEASURED visible state of the SAME #forest active
 // DOM window — ordered band-list ids + parsed visible-slots geometry + the
@@ -1831,13 +2038,17 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
 
   // ---- c2/c3: label-change HMR with anchor + EXACT pin preservation.
   const marker = `hmr-marker-${runId}`;
-  const forestApp = path.join(copyDir, "browser/src/main/scala/darkforest/browser/ForestApp.scala");
-  const originalApp = readFileSync(forestApp, "utf8");
-  // Replace the QUOTED BUTTON LABEL only — the doc comment carries the same phrase
-  // followed by a colon, so anchor on the comma-terminated string literal.
+  // M7: the HMR label anchor is the ACTUAL Claim button source —
+  // M7ClaimControls.scala (the frozen `button[data-action="claim"]` label),
+  // NOT ForestApp.scala (the phrase lives in a doc comment there only).
+  const claimControls = path.join(copyDir, "browser/src/main/scala/darkforest/browser/M7ClaimControls.scala");
+  const originalApp = readFileSync(claimControls, "utf8");
+  // Replace the QUOTED BUTTON LABEL only — the doc comments carry the same
+  // phrase with different terminators (no comma), so anchor on the
+  // comma-terminated string literal.
   const labelAnchor = '"Claim in DarkForest",';
   assert(originalApp.split(labelAnchor).length === 2,
-    "button label anchor not unique in ForestApp.scala");
+    "button label anchor not unique in M7ClaimControls.scala");
   // Baselines MUST be measured BEFORE the marker edit kicks off the HMR cycle,
   // so navBefore/mountsBefore/wsBefore are the true pre-change state. Capturing
   // them after the write races the rebuild/remount the edit triggers (a fast
@@ -1848,7 +2059,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
   // Pre-edit window epoch baselines (CURRENT sub/gen + per-array event offsets)
   // — the HMR remount below must produce a strictly-later ordered triple.
   const epochBefore = { ana: windowEpochBaseline(wsBefore.ana), ben: windowEpochBaseline(wsBefore.ben) };
-  writeFileSync(forestApp, originalApp.replace(labelAnchor, `"Claim in DarkForest ${marker}",`));
+  writeFileSync(claimControls, originalApp.replace(labelAnchor, `"Claim in DarkForest ${marker}",`));
 
   await record("c2", "label-change HMR mounts the new module in BOTH tabs without navigation", async () => {
     await ana.page.waitForSelector(`text=Claim in DarkForest ${marker}`, { timeout: 120000 });
@@ -1918,7 +2129,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
   // The restore baseline is measured BEFORE the restore edit kicks off that HMR
   // cycle, so it is the true pre-restore-remount mount count.
   const mountsBeforeRestore = { ana: await ana.mountCount(), ben: await ben.mountCount() };
-  writeFileSync(forestApp, originalApp);
+  writeFileSync(claimControls, originalApp);
   await waitFor(async () =>
     (await ana.mountCount()) > mountsBeforeRestore.ana &&
     (await ben.mountCount()) > mountsBeforeRestore.ben ? true : false,
@@ -1947,20 +2158,56 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
     `ben: canonical conversation mismatch after restore: ${selBenRestore.conversation}`);
   assert(selBenRestore.pin === "7", `ben: pin is not 7 after restore: ${selBenRestore.pin}`);
 
-  // ---- c4: exact scoped revision 8 + owner.
-  await record("c4", "ana claims conv-oak-target: exact scoped revision 8 + owner ana", async () => {
-    await ana.page.click("[data-action='claim']");
-    await ana.page.waitForSelector("[data-node='conv-oak-target'] [data-claim-owner='ana']", { timeout: 30000 });
-    const rev = await ana.page.locator("[data-node='conv-oak-target'] [data-claim-rev]")
-      .getAttribute("data-claim-rev");
-    assert(rev === "8", `expected exact scoped revision 8, got ${rev}`);
-    await ben.page.waitForSelector("[data-node='conv-oak-target'] [data-claim-owner='ana']", { timeout: 30000 });
-    return { rev, owner: "ana", ownerSeenByBen: true };
+  // ---- c4/c5: the GENUINE enabled-Claim conflict at conv-oak-target
+  // rev 7 -> 8. Ben's ONE real outgoing claim frame (his REAL enabled
+  // Claim button, pinned 7) is held temporarily UNTOUCHED by the wire
+  // wrapper — never sent, never counted — while Ana's real claim wins and
+  // the EXACT ana/8 badge propagates to BOTH tabs; the held bytes are then
+  // released UNMODIFIED, so Ben's stale claim genuinely conflicts. No
+  // forced click, no mock, no synthetic replacement.
+  await record("c4", "ana claims conv-oak-target while ben's genuine claim is held outbound: exact scoped revision 8 + owner ana", async () => {
+    // Ben's REAL enabled claim, held outbound (bounded; fail closed; the
+    // frame is never sent/counted while held).
+    const holdEv = await holdBenClaim(ben, "c4");
+    // Ana's REAL enabled claim wins.
+    const anaClaim = ana.page.locator("[data-action='claim']");
+    assert(await anaClaim.isVisible(), "c4: ana's Claim control is not visible");
+    assert(await anaClaim.isEnabled(), "c4: ana's Claim control is not enabled");
+    await anaClaim.click();
+    // EXACT ana/8 badge on ana's tab, then PROPAGATED to ben's tab.
+    await waitBadge(ana, "ana", "8", "c4 ana badge");
+    await waitBadge(ben, "ana", "8", "c4 propagated badge");
+    // Release the held bytes IMMEDIATELY, UNMODIFIED — exactly once.
+    await releaseHeldClaim(ben, "c4");
+    // The released frame counted EXACTLY like a real send (one command,
+    // observedRev 7 — ben's stale pin), on ben's live socket.
+    const benCmds = await ben.page.evaluate(() => window.__dfWs.commandMeta.slice());
+    const releasedCmd = benCmds[benCmds.length - 1];
+    assert(releasedCmd.key === "claimConversation",
+      `c4: released frame is not a claim: ${releasedCmd.key}`);
+    assert(releasedCmd.conversationId === "conv-oak-target",
+      `c4: released frame target mismatch: ${releasedCmd.conversationId}`);
+    assert(releasedCmd.observedRev === "7",
+      `c4: released frame pin mismatch (expected the stale 7): ${releasedCmd.observedRev}`);
+    // Ben's socket was NOT closed by the hold/release (genuine race on one
+    // live stream, never a manufactured reconnect).
+    const benSnap = await wsSnapshot(ben);
+    assert(benSnap.live === 1, `c4: ben has ${benSnap.live} live streams after the race`);
+    return { rev: "8", owner: "ana", ownerSeenByBen: true,
+             heldMeta: holdEv.meta };
   });
 
-  // ---- c5: ben (pinned at 7 BEFORE ana won) sees the conflict, still pinned at 7.
-  await record("c5", "ben's stale claim (pinned 7) conflicts without regressing the badge or his pin", async () => {
-    await ben.page.click("[data-action='claim']");
+  // ---- c5: ben (pinned at 7 BEFORE ana won) sees the conflict from his
+  // RELEASED genuine stale claim, still pinned at 7. Then the REAL restore
+  // flow: ana explicit Refresh + REAL Release rev 8 -> 9 on the same target;
+  // BOTH tabs must see free 9; then re-select/Refresh BOTH to 9 and require
+  // a VALID VISIBLE ENABLED Claim (free target, fresh pin). Only these
+  // genuine mutations run until c7 — every later exact revision is +1 from
+  // here (the c7 race adds the only further +1).
+  await record("c5", "ben's released stale claim (pinned 7) genuinely conflicts without regressing the badge or his pin; real Release flow leaves both tabs free/9", async () => {
+    // Ben's released stale claim (observedRev 7 vs live ana/8) settles as
+    // a GENUINE conflict on his LIVE socket (no reconnect involved).
+    const benPre = await wsSnapshot(ben);
     await waitFor(async () => {
       const notice = await ben.page.textContent(".notice:not(.m2-notice)");
       return notice && notice.trim().length > 0 ? notice : false;
@@ -1975,7 +2222,42 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
     const rev = await ana.page.locator("[data-node='conv-oak-target'] [data-claim-rev]")
       .getAttribute("data-claim-rev");
     assert(owner === "ana" && rev === "8", `badge regressed: owner=${owner} rev=${rev}`);
-    return { notice, benPinAfter: summary.trim(), badgeOwner: owner, badgeRev: rev };
+    // The conflict rode ben's LIVE socket (no close, one stream) — a
+    // genuine wire conflict, never a manufactured reconnect.
+    const benAfter = await wsSnapshot(ben);
+    assert(benAfter.live === 1 && benAfter.closes === benPre.closes,
+      `ben's socket churned during the genuine conflict (closes ${benPre.closes} -> ${benAfter.closes})`);
+    // ---- REAL restore flow: ana explicit Refresh, then REAL Release.
+    const anaRefresh = ana.page.locator("[data-action='refresh-selection']");
+    assert(await anaRefresh.isVisible() && await anaRefresh.isEnabled(),
+      "c5 restore: ana's explicit Refresh is not a valid action");
+    await anaRefresh.click();
+    // Await the RESOLVED re-pin (the resolve is async; a one-shot read could
+    // still see the stale pin 7): poll until the summary shows pin EXACT 8.
+    const selAnaRefresh = await waitFor("c5 restore ana re-pin to 8", async () => {
+      const st = await readSelectionState(ana.page);
+      return st && st.parsed && st.id === "n-oak-a" && st.pin === "8" ? st : false;
+    }, { timeoutMs: 30000, intervalMs: 300 });
+    const anaRelease = ana.page.locator("[data-action='release']");
+    assert(await anaRelease.isVisible() && await anaRelease.isEnabled(),
+      "c5 restore: ana's Release is not a valid action (self-owned fresh pin)");
+    await anaRelease.click();
+    // BOTH tabs see free 9 (owner attribute EMPTY, revision EXACT 9).
+    await waitBadge(ana, "", "9", "c5 restore ana free9");
+    await waitBadge(ben, "", "9", "c5 restore ben free9");
+    // Re-select / explicit Refresh BOTH to pin 9; valid visible enabled Claim.
+    await ensurePinnedTo(ana, "9", "c5 restore ana to 9");
+    await ensurePinnedTo(ben, "9", "c5 restore ben to 9");
+    for (const [name, b] of [["ana", ana], ["ben", ben]]) {
+      const claim = b.page.locator("[data-action='claim']");
+      assert(await claim.isVisible(),
+        `c5 restore: ${name}'s Claim is not VISIBLE on the free target`);
+      assert(await claim.isEnabled(),
+        `c5 restore: ${name}'s Claim is not ENABLED on the free target`);
+    }
+    return { notice, benPinAfter: summary.trim(), badgeOwner: owner, badgeRev: rev,
+             restoredTo: "free/9", pinsAfterRestore: { ana: "9", ben: "9" },
+             claimValidAfterRestore: true };
   });
 
   // ---- c6: compatible body hot swap, automatic, SAME sockets, browser-observable.
@@ -2108,12 +2390,34 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
     const structural = `${original}\n  def structuralProbe: Int = 42\n`;
     assert(structural.includes("def structuralProbe"), "structural probe append failed");
 
-    // The wire wrapper was installed before the first connection (newBrowser); arm
-    // the ack delay now, then ISSUE the command BEFORE the restart. The server's
-    // result frame is held in flight (60s > any bounded restart cycle).
+    // M7 GENUINE RACE (repeat on the SAME conv, both tabs at the EXACT
+    // free pin 9 — explicit reselect if needed): ben's REAL enabled claim
+    // (pinned 9) is held outbound UNTOUCHED, the existing incoming
+    // delayResult is armed, Ana's real claim wins at EXACTLY rev 10, then
+    // the ORIGINAL held bytes are released UNMODIFIED. Only the extra
+    // genuine Release (8->9, c5 restore) + Claim (9->10, here) advance the
+    // revision — every exact pin below is +2 from c5.
+    await ensurePinnedTo(ana, "9", "c7 ana free pin 9");
+    await ensurePinnedTo(ben, "9", "c7 ben free pin 9");
+    // Ben's genuine outbound claim, held (never sent/counted while held).
+    await holdBenClaim(ben, "c7");
+    // The wire wrapper was installed before the first connection (newBrowser);
+    // arm the ack delay now. The server's result frame for ben's released
+    // claim will be held in flight (60s > any bounded restart cycle).
     await ben.setDelayResult(true, 60000);
     const benPre = await wsSnapshot(ben);
-    await ben.page.click("[data-action='claim']");
+    // Ana's REAL enabled claim wins at EXACTLY 10 (her pin 9 is fresh, the
+    // target free) — required BEFORE the held bytes are released.
+    const anaClaim = ana.page.locator("[data-action='claim']");
+    assert(await anaClaim.isVisible() && await anaClaim.isEnabled(),
+      "c7: ana's Claim is not valid/visible/enabled on the free target");
+    await anaClaim.click();
+    await waitBadge(ana, "ana", "10", "c7 ana owns exactly 10");
+    await waitBadge(ben, "ana", "10", "c7 propagated ana/10");
+    // Release the ORIGINAL outbound bytes — unmodified, exactly once.
+    await releaseHeldClaim(ben, "c7");
+    // ben's stale claim (observedRev 9 vs live ana/10) genuinely conflicts;
+    // its result frame is held in flight by the armed delayResult.
     await waitFor(async () => {
       const s = await wsSnapshot(ben);
       return s.resultFrames > benPre.resultFrames && (await ben.wsStats()).delayed === 1
@@ -2123,14 +2427,14 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
     assert(commandMeta.length >= 1, "no command frame was sent before the restart");
     // EXACT prior outstanding command target/rev (bounded parsed metadata,
     // WireCodec command shape): ben's stale claim targets conv-oak-target at
-    // observed revision 7. Raw frames are never stored or re-parsed here.
+    // observed revision 9. Raw frames are never stored or re-parsed here.
     const issued = commandMeta[commandMeta.length - 1];
     assert(issued.key === "claimConversation",
       `c7: expected a claimConversation intent, got ${issued.key}`);
     assert(issued.conversationId === "conv-oak-target",
       `c7: claim target mismatch: ${issued.conversationId}`);
-    assert(issued.observedRev === "7",
-      `c7: claim observedRev mismatch (expected the stale pin 7): ${issued.observedRev}`);
+    assert(issued.observedRev === "9",
+      `c7: claim observedRev mismatch (expected the stale pin 9): ${issued.observedRev}`);
     const outstandingId = issued.commandId;
     assert(typeof outstandingId === "string" && outstandingId.length > 0,
       "c7: command id missing from the parsed command metadata");
@@ -2149,6 +2453,9 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       });
       const pinMatch = summary.match(/observed revision (\d+)/);
       assert(pinMatch, `${name}: no pinned observed revision before restart: ${summary}`);
+      // M7: BOTH tabs must sit at the EXACT free pin 9 entering the race.
+      assert(pinMatch[1] === "9",
+        `${name}: c7 pre-race pin is not the exact free 9: ${pinMatch[1]}`);
       assert(s.m2Ready >= 1, `${name}: no M2 readiness before the restart`);
       // The PRIOR notice must NOT already be a matching conflict: c6's refusal
       // overwrote any older conflict notice, so a conflict text observed AFTER
@@ -2234,8 +2541,9 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       return hasLookup && s.receiptFrames > benPre.receiptFrames ? { s, lookups, hasLookup } : false;
     }, { timeoutMs: 120000, intervalMs: 500 });
 
-    // Wire evidence: exactly one send of the claim command (pre-restart), one
-    // lookupReceipt for it (post-reconnect), and NO replay of the command.
+    // Wire evidence: exactly one send of the claim command (the ORIGINAL
+    // held bytes, released pre-restart), one lookupReceipt for it
+    // (post-reconnect), and NO replay of the command.
     const finalSends = await ben.page.evaluate(() => ({
       commands: window.__dfWs.commandMeta.slice(),
       lookups: window.__dfWs.lookupMeta.slice(),
@@ -2261,7 +2569,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       `expected exactly one receipt for the outstanding id, got ${receiptsFor.length}`);
     assert(receiptsFor[0].outcome === "conflict",
       `receipt outcome mismatch: ${receiptsFor[0].outcome}`);
-    assert(receiptsFor[0].owner === "ana" && receiptsFor[0].rev === "8",
+    assert(receiptsFor[0].owner === "ana" && receiptsFor[0].rev === "10",
       `receipt observed mismatch: owner=${receiptsFor[0].owner} rev=${receiptsFor[0].rev}`);
     // The HELD in-flight result: observed exactly once on the wire (its bounded
     // metadata captured at observation), NEVER delivered — the ONE loss path is
@@ -2274,7 +2582,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
     assert(resultsFor[0].delivered === false,
       "the held ack result was DELIVERED — it must be lost via the close guard only");
     assert(resultsFor[0].outcome === "conflict" && resultsFor[0].owner === "ana"
-        && resultsFor[0].rev === "8",
+        && resultsFor[0].rev === "10",
       `held result metadata mismatch: outcome=${resultsFor[0].outcome} ` +
       `owner=${resultsFor[0].owner} rev=${resultsFor[0].rev}`);
     // THE ORDERED WIRE PROOF — a PURE, isolated socket-sequence proof. Ben's
@@ -2335,7 +2643,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       throw e; // record()'s c7 diagnostic fallback captures the safe snapshot
     }
     // The outcome notice must CORRESPOND to the settled receipt: ben's claim at
-    // his stale pin conflicted with the newer owner (ana, rev 8), so the notice
+    // his stale pin conflicted with the newer owner (ana, rev 10), so the notice
     // is the benign CONFLICT outcome (Model.outcomeNotice) — NOT merely any
     // nonempty (possibly stale) notice. The ACTUAL selector is .notice
     // (noticeArea renders model.notice; .m2-notice is the separate M2 notice and
@@ -2346,7 +2654,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       return t && /Someone else claimed this conversation/.test(t) ? t.trim() : false;
     }, { timeoutMs: 30000, intervalMs: 500 });
     assert(notice, "no conflict outcome notice corresponding to the settled receipt");
-    // The claim effect applied exactly once: ana still owns at EXACT revision 8
+    // The claim effect applied exactly once: ana still owns at EXACT revision 10
     // (wait for ana's post-restart reconnect + baseline first).
     await ana.page.waitForSelector("[data-node='conv-oak-target'] [data-claim-owner='ana']",
       { timeout: 60000 });
@@ -2355,7 +2663,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
     const rev = await ana.page.locator("[data-node='conv-oak-target'] [data-claim-rev]")
       .getAttribute("data-claim-rev");
     assert(owner === "ana", `owner changed unexpectedly: ${owner}`);
-    assert(rev === "8", `expected exact revision 8 after restart settling, got ${rev}`);
+    assert(rev === "10", `expected exact revision 10 after restart settling, got ${rev}`);
 
     // The EXACT pinned revision must survive the restart — the same digits captured
     // before the structural edit, not merely "some revision". (live === 1 and a fresh
@@ -2382,6 +2690,23 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       pinsAfter[name] = { pre: pre.pin, post };
     }
 
+    // M7 hold evidence: the c7 race held exactly ONE genuine outbound claim
+    // on this tab and released it UNMODIFIED exactly once; NEVER dropped at
+    // a close (fail closed). Cumulative counters: released must be 2 (the
+    // c4 race + this one); closed must be 0. heldOutboundMeta carries the
+    // bounded parsed frame metadata observed at hold time (the c7 race's).
+    const holdEvidence = await ben.page.evaluate(() => ({
+      held: window.__dfWs.heldOutboundCount,
+      released: window.__dfWs.heldOutboundReleased,
+      closed: window.__dfWs.heldOutboundClose,
+      meta: window.__dfWs.heldOutboundMeta,
+    }));
+    assert(holdEvidence.closed === 0,
+      `c7: an outbound hold was dropped at a socket close (fail closed): ${holdEvidence.closed}`);
+    assert(holdEvidence.released === 2,
+      `c7: expected the cumulative release count 2 (c4 + c7), got ${holdEvidence.released}`);
+    assert(holdEvidence.meta !== null && holdEvidence.meta.observedRev === "9",
+      `c7: held frame pin mismatch (expected the stale 9): ${JSON.stringify(holdEvidence.meta)}`);
     await ben.setDelayResult(false, 0);
     // Do NOT restore the source here: deleting structuralProbe is itself a structural
     // change (method REMOVAL) and would fire a SECOND restart that races c8's start.
@@ -2396,6 +2721,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       heldResult: { outcome: resultsFor[0].outcome, owner: resultsFor[0].owner, rev: resultsFor[0].rev,
                     delivered: resultsFor[0].delivered },
       dropDelta,
+      holdEvidence,
       // Restored classic wire-order evidence (ordinals + connOrds) IN ADDITION
       // to the bounded SAFE socket-sequence diagnostic (ordinals/counts/
       // booleans — including the skipped constructor ordinals and WHY they
@@ -2436,12 +2762,21 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
   });
 
   // ---- c8: failed compilation keeps ready 200 + active subscriptions; real recovery.
+  // M7 c8 diagnostic closure (SHARED binding between the check and the record
+  // fallback provider — the same pattern as c7's seqEvidence). The provider is
+  // SAFE and STRUCTURAL: stage name + child active/same-pid booleans + counts
+  // only — never an event detail string, never raw text.
+  let c8StageName = "pre";
+  let c8RestoreMark = null;
+  let c8PidBase = null;
   await record("c8", "failed compile: ready stays 200 with active subscriptions; recovery is real", async () => {
     const src = path.join(copyDir, "server/src/main/scala/darkforest/server/SyntheticClaimRequests.scala");
     const original = readFileSync(src, "utf8");
     assert(original.includes("object SyntheticClaimRequests:"),
       "object anchor not found in SyntheticClaimRequests.scala");
     const pidBefore = serverJvm.pid;
+    c8PidBase = pidBefore;
+    c8StageName = "broken-write";
     const eventsSince = watcher.events.length;
     const subBefore = await ana.page.getAttribute("[data-connection]", "data-subscription");
     writeFileSync(src, original.replace("object SyntheticClaimRequests:",
@@ -2449,6 +2784,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
 
     const failedEvent = await waitForEvent("compile-failed", null,
       { timeoutMs: 150000, since: eventsSince });
+    c8StageName = "failed-compile-asserts";
     assert(serverJvm.pid === pidBefore, "child JVM restarted on a failed compile");
     // Ready stays 200 AND the active subscription survives the failed compile.
     const ready = await fetch(`${serverUrl}/dark-forest/ready`).then((r) => r.status);
@@ -2464,17 +2800,126 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
     // with a live stream and a usable claim control. (Recovery is proven by behavior,
     // never by an event-kind race: the failed compile must leave the healthy app
     // running, and after restore everything must work again.)
+    //
+    // M7 SYNCHRONIZATION (reload-r1 c8 generic Error -> c9 JVM not active ->
+    // c10 zero streams): ready can answer 200 from the OLD loaded classes
+    // while sbt is STILL rewriting class files in the disposable copy — the
+    // first post-restart claim traffic (Refresh/Release below) would then race
+    // the class-file rewrite (the fresh JVM's first SyntheticClaimRequests
+    // load can hit half-rewritten output, and the watcher's redefine RPCs can
+    // land on a dying agent socket). So: capture the restore mark BEFORE the
+    // write, AWAIT the watcher's terminal success for that compile, then
+    // verify SAME-pid + actually-alive + ready + connected subscription
+    // DEFINITIVELY before ANY mutation. Every failure mode is CALL-SPECIFIC
+    // (compile failure / redefinition error / structural surprise / watcher
+    // abnormality / dead or changed JVM) — never a generic timeout.
+    c8StageName = "restore-write";
+    const restoreEvents = watcher.events.length;
+    c8RestoreMark = restoreEvents;
     writeFileSync(src, `${original}\n// c8 restore marker\n`);
+    c8StageName = "restore-settle";
+    const restoreDeadline = Date.now() + 150000;
+    let restoreOk = null;
+    while (Date.now() < restoreDeadline && restoreOk === null) {
+      const since = watcher.events.slice(restoreEvents);
+      const failed = since.find((e) => e.kind === "compile-failed");
+      if (failed) throw new Error("c8: restore compile failed (watcher compile-failed)");
+      const redefErr = since.find((e) => e.kind === "redefine-error");
+      if (redefErr) throw new Error("c8: watcher redefinition error during restore settle");
+      const structural = since.find((e) => e.kind === "structural");
+      if (structural) {
+        throw new Error("c8: structural change during restore settle " +
+          "(a comment-only restore must never be structural)");
+      }
+      const abnormal = since.find((e) => ["compile-timeout", "compile-driver-error",
+        "compile-abandoned"].includes(e.kind));
+      if (abnormal) {
+        throw new Error(`c8: watcher compile abnormality during restore settle (${abnormal.kind})`);
+      }
+      if (!serverJvm.alive) throw new Error("c8: server JVM died during restore settle");
+      if (serverJvm.pid !== pidBefore) {
+        throw new Error("c8: server JVM pid changed during restore settle");
+      }
+      // Terminal success: the compile settled with an actionable reload
+      // outcome. skipped-not-loaded counts too — nothing stale in memory, the
+      // next use picks up the fresh (STABLE) bytes, which is exactly the safe
+      // state the mutations below require. COMPLETION IS GATED ON THE WATCHER
+      // ITSELF BEING IDLE (lib/auto-reload.mjs): `compiling` stays TRUE
+      // THROUGH the whole reload batch (redefine RPCs / structural restart),
+      // and a change landing mid-cycle sets `pendingChange`, which kicks the
+      // next cycle immediately. A terminal EVENT alone can therefore still
+      // have sibling RPCs in flight — only compiling===false AND no queued
+      // pendingChange means the cycle is fully finished. (find() yields
+      // undefined, NEVER null: coerce with !== undefined / ?? so the loop
+      // condition and the failure below can never false-early-success or
+      // busy-loop.)
+      const terminal = since.find((e) => ["redefined", "compile-ok-no-class-change",
+        "skipped-not-loaded"].includes(e.kind));
+      restoreOk = (terminal !== undefined && watcher.compiling === false
+        && !watcher.pendingChange) ? terminal : null;
+      if (restoreOk === null) await delay(500); // BOUNDED poll — never busy
+    }
+    if (restoreOk === null) {
+      throw new Error("c8: no verified terminal restore success within 150s");
+    }
+    // Idle-gated completion: the watcher finished the ENTIRE cycle (nothing
+    // compiling, nothing queued), so every event of the cycle is ALREADY
+    // recorded — this final rescan is complete without any grace delay, and a
+    // redefinition error (or any other settle failure) is NEVER missed.
+    // Call-specific, never generic.
+    const finalSince = watcher.events.slice(restoreEvents);
+    const finalErr = finalSince.find((e) => ["compile-failed", "redefine-error",
+      "structural", "compile-timeout", "compile-driver-error",
+      "compile-abandoned"].includes(e.kind));
+    if (finalErr) {
+      throw new Error(`c8: watcher failure during restore settle (${finalErr.kind})`);
+    }
+    if (!serverJvm.alive) throw new Error("c8: server JVM died during restore settle");
+    if (serverJvm.pid !== pidBefore) {
+      throw new Error("c8: server JVM pid changed during restore settle");
+    }
+    // DEFINITIVE post-settle health: same pid, ACTUALLY alive (signal-aware),
+    // ready 200, ana connected with the SURVIVING subscription — all BEFORE
+    // any mutation runs.
+    c8StageName = "post-settle-health";
+    assert(serverJvm.alive, "c8: server JVM not alive after restore settle");
+    assert(serverJvm.pid === pidBefore, "c8: server JVM pid changed during restore settle");
     await waitForHttp(`${serverUrl}/dark-forest/ready`, { timeoutMs: 60000 });
     await ana.page.waitForSelector("[data-connection='connected']", { timeout: 60000 });
     const readyAfter = await fetch(`${serverUrl}/dark-forest/ready`).then((r) => r.status);
     assert(readyAfter === 200, `ready after recovery: ${readyAfter}`);
+    const subAfterSettle = await ana.page.getAttribute("[data-connection]", "data-subscription");
+    assert(subAfterSettle === subBefore && subAfterSettle,
+      `active subscription not definitive after restore settle: ${subBefore} -> ${subAfterSettle}`);
+    // M7 RESTORE: at c8 entry ana owns EXACT rev 10 with a STALE pin (c7
+    // preserved pin 9 across the restart). Drive the target to a GENUINELY
+    // FREE rev 11 through REAL controls only: ana explicit Refresh (re-pin
+    // to 10) -> REAL Release (10 -> 11, free) -> re-select/Refresh BOTH to
+    // 11. Only these genuine mutations run — every later exact revision is
+    // +1 from here (c10's free-root proof starts from free 11).
+    c8StageName = "free11-mutations";
+    await ensurePinnedTo(ana, "10", "c8 ana re-pin to 10");
+    const anaRelease = ana.page.locator("[data-action='release']");
+    assert(await anaRelease.isVisible() && await anaRelease.isEnabled(),
+      "c8: ana's Release is not a valid action (self-owned fresh pin 10)");
+    await anaRelease.click();
+    await waitBadge(ana, "", "11", "c8 ana free11");
+    await waitBadge(ben, "", "11", "c8 ben free11");
+    await ensurePinnedTo(ana, "11", "c8 ana to 11");
+    await ensurePinnedTo(ben, "11", "c8 ben to 11");
+    // VALID VISIBLE ENABLED Claim on the ACTUALLY FREE target (both tabs).
     const claimEnabled = await ana.page.locator("[data-action='claim']").isEnabled();
     assert(claimEnabled, "claim control not usable after recovery");
+    assert(await ana.page.locator("[data-action='claim']").isVisible(),
+      "ana's Claim is not VISIBLE on the free target after recovery");
+    const benClaim = ben.page.locator("[data-action='claim']");
+    assert(await benClaim.isVisible() && await benClaim.isEnabled(),
+      "ben's Claim is not valid/visible/enabled on the free target after recovery");
     const wsAfter = await wsSnapshot(ana);
     assert(wsAfter.live === 1, `ana has ${wsAfter.live} live streams after recovery`);
     // The watcher itself recovered: a trivial recompile after the failure produces a
     // terminal success event again (fail closed if it does not).
+    c8StageName = "recovery-probe";
     const recoveryEvents = watcher.events.length;
     writeFileSync(src, `${original}\n// c8 recovery probe\n`);
     await waitFor(async () => {
@@ -2483,7 +2928,39 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       return ev || false;
     }, { timeoutMs: 150000, intervalMs: 500 });
     return { pidBefore, readyDuringFailure: ready, failedEvent,
-             subDuring, readyAfter, claimEnabled, wsAfter };
+             subDuring, readyAfter, claimEnabled, wsAfter,
+             restoreSettledAs: restoreOk.kind };
+  }, async () => {
+    // M7 c8-only bounded SAFE diagnostic fallback (the SAME record() mechanism
+    // as c7's provider): STRUCTURAL stage name + child active/same-pid
+    // booleans + event counts ONLY. NO values, frames, paths, secrets or logs
+    // — never an event detail string, never raw text. Best-effort: null on any
+    // failure (never fails the run on the diagnostic).
+    try {
+      const since = c8RestoreMark === null ? [] : watcher.events.slice(c8RestoreMark);
+      const count = (k) => since.filter((e) => e.kind === k).length;
+      const readyStatus = await fetch(`${serverUrl}/dark-forest/ready`,
+        { signal: AbortSignal.timeout(3000) }).then((r) => r.status).catch(() => 0);
+      const anaConn = await ana.page.getAttribute("[data-connection]", "data-connection")
+        .catch(() => null);
+      const anaSnap = await wsSnapshot(ana).catch(() => null);
+      return {
+        stage: c8StageName,
+        restoreMarkReached: c8RestoreMark !== null,
+        eventsSinceMark: since.length,
+        compileFailedCount: count("compile-failed"),
+        redefineErrorCount: count("redefine-error"),
+        structuralCount: count("structural"),
+        redefinedCount: count("redefined"),
+        noClassChangeCount: count("compile-ok-no-class-change"),
+        skippedNotLoadedCount: count("skipped-not-loaded"),
+        childAlive: serverJvm.alive,
+        samePid: c8PidBase !== null && serverJvm.pid === c8PidBase,
+        readyStatus,
+        anaConnected: anaConn === "connected",
+        anaLiveStreams: anaSnap === null ? null : anaSnap.live,
+      };
+    } catch { return null; }
   });
 
   // ---- c9: bounded resources with REAL live counts.
@@ -2687,11 +3164,20 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       // remount AND after the restore remount. Matching "any digits" is not
       // proof — the pin must be the SAME captured value (never recaptured).
       // waitSelectionState THROWS on timeout (waitFor fails closed).
+      // M7: the HMR pin/anchor proof selects a FREE ROOT row (a depth-0 row —
+      // data-node carries the canonical conversation id, distinct from the
+      // node id — whose claim-owner attribute is EMPTY) for BOTH marker
+      // remounts; a claimed row is never the pin subject.
       const rowSel = await b.page.evaluate(() => {
-        const row = document.querySelector("[data-m2-id]");
-        return row ? row.getAttribute("data-m2-id") : null;
+        const rows = Array.from(document.querySelectorAll("[data-m2-id]"));
+        const freeRoot = rows.find((r) => {
+          if (r.getAttribute("data-node") === r.getAttribute("data-m2-id")) return false;
+          const owner = r.querySelector("[data-claim-owner]");
+          return owner !== null && owner.getAttribute("data-claim-owner") === "";
+        });
+        return freeRoot ? freeRoot.getAttribute("data-m2-id") : null;
       });
-      assert(rowSel !== null, `${name}: no progressive rows rendered`);
+      assert(rowSel !== null, `${name}: no FREE root row rendered for the HMR pin proof`);
       await b.page.click(`[data-m2-id="${rowSel}"]`);
       await b.page.waitForSelector(`[data-m2-id="${rowSel}"][data-selected='true']`, { timeout: 15000 });
       // Baseline selection + camera state BEFORE the HMR marker edit (the true
@@ -2711,10 +3197,12 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       assert(cameraBefore !== null, `${name}: progressive probes missing at pre-marker baseline`);
       const mountsBefore = await b.mountCount();
       const m2Marker = `hmr-m2-${runId}-${name}`;
-      const appText = readFileSync(forestApp, "utf8");
+      // M7: the HMR label anchor is the ACTUAL Claim button source —
+      // M7ClaimControls.scala (the frozen button label), not ForestApp.scala.
+      const appText = readFileSync(claimControls, "utf8");
       const anchorCount = appText.split('"Claim in DarkForest",').length;
       assert(anchorCount === 2, `label anchor not unique for ${name}`);
-      writeFileSync(forestApp, appText.replace('"Claim in DarkForest",', `"Claim in DarkForest ${m2Marker}",`));
+      writeFileSync(claimControls, appText.replace('"Claim in DarkForest",', `"Claim in DarkForest ${m2Marker}",`));
       await b.page.waitForSelector(`text=Claim in DarkForest ${m2Marker}`, { timeout: 120000 });
       // After-marker readiness (the remount happened) BEFORE the restore edit.
       await b.page.waitForFunction((n) => window.__dfMountCount > n, mountsBefore, { timeout: 30000 });
@@ -2740,6 +3228,10 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
           && selAfterMarker.conversation === selBefore.conversation
           && selAfterMarker.pin === selBefore.pin,
         `${name}: selection changed across the marker HMR: ${JSON.stringify(selBefore)} -> ${JSON.stringify(selAfterMarker)}`);
+      // M7: the HMR pin row must STILL be the FREE root after the marker remount.
+      const freeAfterMarker = await readRowOwner(b.page, rowSel);
+      assert(freeAfterMarker === "",
+        `${name}: the HMR pin row is not FREE after the marker remount (owner=${freeAfterMarker})`);
       // The REUSABLE epoch proof for the marker remount: a STRICTLY LATER real
       // watch->opened->ready TRIPLE (shared monotonic ordinals) with the SAME
       // sub+generation as the live DOM subscription; the generation strictly
@@ -2750,7 +3242,7 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
       // race (and could already include the restore remount).
       const mountsAfterMarker = await b.mountCount();
       const epochMarker = windowEpochBaseline(await wsSnapshot(b));
-      writeFileSync(forestApp, appText); // restore source; the next HMR cycle reverts it
+      writeFileSync(claimControls, appText); // restore source; the next HMR cycle reverts it
       // Wait for the RESTORE remount specifically (mount counter must exceed the
       // post-marker value), never reuse the pre-marker baseline.
       await b.page.waitForFunction((n) => window.__dfMountCount > n, mountsAfterMarker,
@@ -2778,6 +3270,10 @@ async function runChecks({ ana, ben, viteUrl, serverPort }) {
           && selAfterRestore.conversation === selBefore.conversation
           && selAfterRestore.pin === selBefore.pin,
         `${name}: selection changed across the restore HMR: ${JSON.stringify(selBefore)} -> ${JSON.stringify(selAfterRestore)}`);
+      // M7: the HMR pin row must STILL be the FREE root after the restore remount.
+      const freeAfterRestore = await readRowOwner(b.page, rowSel);
+      assert(freeAfterRestore === "",
+        `${name}: the HMR pin row is not FREE after the restore remount (owner=${freeAfterRestore})`);
       // CHECKPOINT 3 (post-restore): the measured visible state of the SAME
       // #forest active DOM window must match the pre-marker state — ordered
       // visible ids AND the first-visible-slot screen offset — within the

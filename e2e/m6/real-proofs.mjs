@@ -94,6 +94,23 @@ function bandInk(img, rect, delta) {
     if (cdist(px(img, x, y), bg) > delta) ink++;
   return { ink, area: c.area, ratio: c.area ? ink / c.area : 0 };
 }
+// ---- M7 adaptive-detail ramps (M7AdaptiveGL.scala GLSL + AdaptiveDetail,
+// keyed ONLY on the PROJECTED CSS-pixel width w — never zoom-%) -----------
+// hermite smoothstep, EXACT mirror of the shader's smoothW(v, a, b).
+const smoothW = (v, a, b) => {
+  const t = Math.max(0, Math.min(1, (v - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+// theme.text (#e2ece7, M6GraphScene:107) — the heading/status ink colour.
+const TEXT_RGB = [226, 236, 231];
+// Contrast-calibrated ink scan delta: text faded to alpha `alpha` over the
+// sampled fill has max-channel delta ~= alpha * |text-fill|, so the scan
+// threshold must sit BELOW that to observe the real (faded) ink, but ABOVE
+// flat-fill quantization noise. Capped at the legacy 22 so every
+// full-alpha stage is measured EXACTLY as before (never weakened); floored
+// at 3 for fill noise.
+const inkDeltaFor = (alpha, contrast) =>
+  Math.min(22, Math.max(3, Math.round(alpha * contrast * 0.5)));
 function cluster(values, tol) {
   const s = [...values].sort((a, b) => a - b);
   const groups = [];
@@ -366,6 +383,25 @@ export async function proveRealPair({ id, legacyPage, rewritePage, legacyPng, re
     }
 
     // ---- pixel corroboration: baked lines are really DRAWN ----------------
+    // M7 ADAPTIVE ladder — M7AdaptiveGL.scala GLSL + AdaptiveDetail.scala,
+    // keyed ONLY on the PROJECTED CSS-pixel width w (= h.w, never zoom-%):
+    //   titleA = smooth(w, 161, 182)    head = 32z * smooth(w, 121, 160)
+    //   statusA = smooth(w, 95, 105)    metaA = smooth(w, 225, 249)
+    // The heading is a REAL painted line only while titleA > 0; inside
+    // 161..182 it is genuinely FADED (alpha = titleA — at 55%, w=165,
+    // titleA ~= 0.095, so the blended ink sits BELOW a fixed delta-22 scan:
+    // the r1 zoom-55 agent:r1-s3-a1 ink=4 was a correctly faded title,
+    // i.e. a FALSE NEGATIVE), and below 161 (40% => w=120, head collapses
+    // to 0) the heading is INTENTIONALLY ABSENT (state-only card). There a
+    // blanket ">=10 ink in the top band at fixed delta" is vacuous: the
+    // band carries NO heading, so any ink up there is card fill / edge /
+    // adjacent-row bleed — never heading proof (FALSE POSITIVE class).
+    // This proof is stage-aware: every VISIBLE-TITLE stage keeps the >=10
+    // floor (the mobile clipped band keeps its existing 6) scanning ONLY
+    // the title row at a delta calibrated to the ACTUAL expected alpha x
+    // real fill contrast; the intentionally-ABSENT stage proves STATE/METER
+    // instead (short-status row + the retained tile/meter strips). No
+    // threshold, count, or negative control is lowered.
     {
       const problems = [];
       const samples = [];
@@ -377,14 +413,105 @@ export async function proveRealPair({ id, legacyPage, rewritePage, legacyPng, re
         : vis.slice(0, 6);
       for (const h of targets) {
         const baseW = mobile ? Math.max(1, canvasRect.width - 8 * 2 - 26) : 300;
-        const zx = h.w / baseW;
+        const zx = h.w / baseW;               // == camera zoom z
+        const w = h.w;                        // PROJECTED css-pixel width
         const clip = clampRect(rewriteImg, { x: h.x, y: h.y, w: h.w, h: Math.min(h.h, (mobile ? canvasRect.y + canvasRect.height : rewriteImg.height) - h.y) });
         if (clip.area < 100) { problems.push(`${h.id}: no visible band to measure`); continue; }
-        // title band: headerHeight 32 world units, clipped to visible
-        const titleH = Math.min(28 * zx, clip.y1 - clip.y0);
-        const title = bandInk(rewriteImg, { x: Math.max(clip.x0, h.x + 4 * zx), y: clip.y0, w: Math.min(h.w - 8 * zx, clip.x1 - Math.max(clip.x0, h.x + 4 * zx)), h: titleH }, 22);
-        if (title.ink < (mobile ? 6 : 10)) problems.push(`${h.id}: title band ink ${title.ink} below floor (baked heading not visible?)`);
-        const sample = { id: h.id, titleInk: title.ink };
+        // shader constants (M7AdaptiveGL GLSL / AdaptiveDetail — EXACT match):
+        const titleA = smoothW(w, 161, 182);
+        const head = 32 * zx * smoothW(w, 121, 160);
+        const fs = Math.max(11, 14 * zx);
+        const crad = Math.min(9, 8 * zx); // corner radius
+        const sample = { id: h.id };
+        // Title-row scan CONSTRAINED AWAY from the frame / rounded corners
+        // (edge inset >= corner radius + 1), the header boundary, and the
+        // other body rows: the band sits on the TITLE ROW (centre head/2,
+        // tight height) clamped inside the header — a consistent expected
+        // position on every stage, with a comparable non-vacuous area.
+        const edgeInset = Math.max(4 * zx, crad + 1);
+        const bandX = Math.max(clip.x0, h.x + edgeInset);
+        const bandW = Math.min(h.w - 2 * edgeInset, clip.x1 - bandX);
+        // heading-ink contrast vs the ACTUAL sampled fill (modal colour).
+        const contrastOf = (rect) => {
+          const modal = modalColor(rewriteImg, rect).color;
+          return Math.max(...TEXT_RGB.map((t, i) => Math.abs(t - modal[i])));
+        };
+        // Full-opacity short-status body (role 9 at mid; opacity
+        // statusA*(1-metaA)). In the fading (161..182) and absent (<161)
+        // width ranges metaA=0 and statusA=1, so the short label is FULL
+        // OPACITY: the ORIGINAL delta-22 ink floor >= 10 applies to it
+        // directly — a meaningful state proof independent of the fade
+        // calibration (acceptance: 55% fading + 40% absent stages).
+        const statusBodyProof = () => {
+          const statusA = smoothW(w, 95, 105);
+          const metaA = smoothW(w, 225, 249);
+          const statusAlpha = statusA * (1 - metaA);
+          if (statusAlpha < 0.999) return { full: false, statusAlpha: r2(statusAlpha) };
+          const cardH = 105 * zx;
+          const mid = head + (cardH - head) / 2;
+          const tile = Math.min(84 * zx, w * 0.28);
+          const pad = Math.max(4, 8 * zx);
+          const mW = Math.max(6, 14 * zx);
+          const tx = tile + pad;
+          const tw = w - tx - mW - pad * 2;
+          const stX = Math.max(clip.x0, h.x + tx);
+          const stY = Math.max(clip.y0, h.y + mid - fs * 0.6);
+          const stW = Math.min(tw, clip.x1 - stX);
+          const stH = Math.min(fs * 1.2, clip.y1 - stY);
+          if (stW <= 0 || stH <= 0) return { full: true, degenerate: true, statusAlpha: r2(statusAlpha) };
+          const st = bandInk(rewriteImg, { x: stX, y: stY, w: stW, h: stH }, 22);
+          return { full: true, ink: st.ink, area: st.area, statusAlpha: r2(statusAlpha) };
+        };
+        if (titleA > 0) {
+          // VISIBLE-TITLE stage: full (w>=182) or genuinely faded (161..182).
+          // Calibrated genuine title ink on the TITLE ROW ONLY (centre head/2,
+          // tight height, clamped inside the header, edge-inset from the frame
+          // / rounded corners) at a delta calibrated to the expected alpha x
+          // real fill contrast. Floor stays 10 (mobile clipped band keeps its
+          // existing 6) — NO lowering. Comparable non-vacuous area enforced.
+          const rowTop = Math.max(clip.y0, h.y + 1, h.y + head * 0.5 - fs * 0.6);
+          const rowBottom = Math.min(clip.y1, h.y + head - 1, h.y + head * 0.5 + fs * 0.6);
+          const rowH = rowBottom - rowTop;
+          if (bandW <= 0 || rowH <= 0) { problems.push(`${h.id}: degenerate title row (w=${r2(w)}, bandW=${r2(bandW)}, rowH=${r2(rowH)})`); continue; }
+          const rect = { x: bandX, y: rowTop, w: bandW, h: rowH };
+          const contrast = contrastOf(rect);
+          const delta = inkDeltaFor(titleA, contrast);
+          const title = bandInk(rewriteImg, rect, delta);
+          const floor = mobile ? 6 : 10;
+          const MIN_TITLE_BAND_AREA = 60; // comparable, non-vacuous area
+          if (title.area < MIN_TITLE_BAND_AREA) problems.push(`${h.id}: title band area ${title.area} below ${MIN_TITLE_BAND_AREA} (not comparable)`);
+          if (title.ink < floor) problems.push(`${h.id}: title row ink ${title.ink} below floor ${floor} (titleAlpha=${r2(titleA)}, w=${r2(w)}, delta=${delta}, fillContrast=${contrast}, area=${title.area})`);
+          Object.assign(sample, { titleInk: title.ink, titleAlpha: r2(titleA), titleDelta: delta, titleFillContrast: contrast, titleStage: titleA >= 0.999 ? "full" : "fading", titleBandArea: title.area, titleRowTopRel: r2(rowTop - h.y) });
+          // FADING stage additionally insists on the ORIGINAL delta-22 floor
+          // >= 10 on the full-opacity status body (acceptance requirement).
+          if (titleA < 0.999) {
+            const sb = statusBodyProof();
+            if (sb.full) {
+              sample.statusBodyInk = sb.ink; sample.statusBodyAlpha = sb.statusAlpha;
+              if (sb.degenerate) problems.push(`${h.id}: degenerate status body band (w=${r2(w)})`);
+              else if (sb.ink < 10) problems.push(`${h.id}: full-opacity status body ink ${sb.ink} below original delta-22 floor 10 (w=${r2(w)}, statusAlpha=${sb.statusAlpha})`);
+            }
+          }
+        } else {
+          // heading INTENTIONALLY ABSENT (w < 161): the top band carries no
+          // heading, so title ink there would be vacuous. Prove STATE/METER:
+          // the full-opacity short-status body at the ORIGINAL delta-22 floor
+          // >= 10 (plus the retained tile/meter strips below).
+          const sb = statusBodyProof();
+          if (sb.full && !sb.degenerate) {
+            sample.headingAbsent = true; sample.statusBodyInk = sb.ink; sample.statusBodyAlpha = sb.statusAlpha;
+            if (sb.ink < 10) problems.push(`${h.id}: heading absent (w=${r2(w)}) but full-opacity status body ink ${sb.ink} below original delta-22 floor 10`);
+          } else if (sb.full && sb.degenerate) {
+            problems.push(`${h.id}: heading absent and degenerate status body band (w=${r2(w)})`);
+          } else {
+            // status body not full-opacity (w < 95 region): only a metered
+            // context bar can carry meaningful proof (the meter strip is
+            // checked below).
+            const r = h.raw;
+            if (r.meter === null || r.meter === undefined) problems.push(`${h.id}: heading absent AND no status/meter facts — no meaningful visual proof possible`);
+            Object.assign(sample, { headingAbsent: true, statusAlpha: sb.statusAlpha, meterProofAvailable: r.meter !== null && r.meter !== undefined });
+          }
+        }
         if (!mobile) {
           const cx = h.x + (2 + tileW / 2) * zx, cy = h.y + (tileTop + (71 - emojiSize) / 2 - 7 + emojiSize / 2) * zx;
           const rad = (emojiSize / 2 + 4) * zx;
@@ -583,22 +710,75 @@ export async function proveRealPair({ id, legacyPage, rewritePage, legacyPng, re
         add("legacy-shared-titles-100", compared >= 1 && problems.length === 0,
           problems.length ? problems.slice(0, 6).join("; ") : `${compared} shared fully visible cards: legacy .shell/.card-heading exact/deliberate-prefix at 100%`);
       }
-      // geometry deltas: legacy .shell rects vs GL canvas->viewport page
-      // coords. Desktop: the full shared visible set. Mobile: ONLY the
-      // genuine selected clipped root (never unrelated cards), with the
-      // in-canvas origin + minimum visible area already enforced.
+      // geometry deltas: legacy .shell rects vs GL card rects, measured
+      // RELATIVE TO EACH SURFACE'S OWN FOREST ORIGIN. M7 intentionally
+      // COMPACTED THE MOBILE HEADER and made the slider full-width, so the
+      // rewrite canvas origin sits ABOVE the legacy forest origin by the
+      // chrome delta — the r1 mobile-selected root showed raw dx=0 dy=-53,
+      // pure header compaction, NOT a layout regression. The 16px
+      // gross-drift cap is UNCHANGED but now gates the IN-FOREST delta
+      // (each surface's card position minus its own forest origin: the GL
+      // hit is already canvas-local, the legacy .shell rect minus the
+      // #forest svg origin); the RAW page-coordinate deltas are still
+      // recorded as evidence, not gated. Desktop: the full shared visible
+      // set. Mobile: ONLY the genuine selected clipped root (never
+      // unrelated cards), with the in-canvas origin + minimum visible area
+      // already enforced.
+      const legacyForest = await legacyPage.evaluate(() => {
+        const el = document.querySelector("#forest");
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y };
+      });
+      if (!legacyForest) throw new Error("legacy #forest svg origin missing — cannot measure in-forest geometry (fail closed)");
       const geomTargets = mobile
         ? (clippedSel ? [clippedSel] : [])
         : vis;
       const shared = geomTargets.map((gl) => {
         const lr = legacyFacts[gl.id] && legacyFacts[gl.id].rect;
-        return lr ? { id: gl.id, dx: r2(gl.x - lr.x), dy: r2(gl.y - lr.y) } : null;
+        if (!lr) return null;
+        // in-forest positions: GL hit minus the canvas origin (= hit.x/y,
+        // canvas-local); legacy .shell rect minus the #forest origin.
+        const rwX = gl.x - canvasRect.x, rwY = gl.y - canvasRect.y;
+        const lgX = lr.x - legacyForest.x, lgY = lr.y - legacyForest.y;
+        return {
+          id: gl.id,
+          // raw page-coordinate deltas (evidence; includes chrome offset)
+          dx: r2(gl.x - lr.x), dy: r2(gl.y - lr.y),
+          // in-forest deltas (what the unchanged 16px cap gates)
+          dxRel: r2(rwX - lgX), dyRel: r2(rwY - lgY),
+        };
       }).filter(Boolean);
       const minShared = mobile ? 1 : 3;
-      const worstDrift = shared.length ? Math.max(...shared.map((s) => Math.max(Math.abs(s.dx), Math.abs(s.dy)))) : null;
-      add("geometry-delta-shared", shared.length >= minShared && worstDrift !== null && worstDrift <= 16,
-        `${mobile ? "selected clipped root" : "shared visible set"}: shared=${shared.length} (min ${minShared}), worst drift ${worstDrift === null ? "n/a" : worstDrift}px vs legacy .shell (gross-drift cap 16px): ${JSON.stringify(shared.slice(0, 10))}`);
-      observations.geometryDelta = { shared: shared.slice(0, 10), mobileClippedRoot: mobile ? (clippedSel ? clippedSel.id : null) : undefined };
+      // Desktop 100% keeps the ORIGINAL RAW <= 16 page-coordinate gate IN
+      // ADDITION to the in-forest RELATIVE gate (desktop chrome aligns, so
+      // raw == relative there). Mobile: the M7 header compaction makes the
+      // raw vertical offset a legitimate chrome shift (r1 raw dy=-53), so
+      // the RAW gate becomes: NO DOWNWARD raw regression beyond 16 (max raw
+      // dy <= +16; upward compaction allowed) AND abs(raw dx) <= 16; the
+      // in-forest RELATIVE displacement stays <= 16. Plus the visible forest
+      // top (rewrite canvas origin y) must stay <= 320 on the 390x844 mobile
+      // viewport — the compacted header must not push the forest down.
+      const worstRel = shared.length ? Math.max(...shared.map((s) => Math.max(Math.abs(s.dxRel), Math.abs(s.dyRel)))) : null;
+      const worstRaw = shared.length ? Math.max(...shared.map((s) => Math.max(Math.abs(s.dx), Math.abs(s.dy)))) : null;
+      const worstRawDx = shared.length ? Math.max(...shared.map((s) => Math.abs(s.dx))) : null;
+      const maxRawDy = shared.length ? Math.max(...shared.map((s) => s.dy)) : null;
+      const minRawDy = shared.length ? Math.min(...shared.map((s) => s.dy)) : null;
+      const forestTopY = r2(canvasRect.y);
+      let geomOk = shared.length >= minShared && worstRel !== null && worstRel <= 16;
+      const geomNotes = [];
+      if (!mobile) {
+        if (worstRaw === null || worstRaw > 16) geomOk = false;
+        geomNotes.push(`desktop RAW<=16: worst |dx|,|dy| ${worstRaw === null ? "n/a" : worstRaw}`);
+      } else {
+        if (maxRawDy === null || maxRawDy > 16) geomOk = false;
+        if (worstRawDx === null || worstRawDx > 16) geomOk = false;
+        if (!(forestTopY <= 320)) geomOk = false;
+        geomNotes.push(`mobile: raw dy<=+16 (max ${maxRawDy}, up ${minRawDy}), |raw dx|<=16 (${worstRawDx}), forestTopY ${forestTopY}<=320`);
+      }
+      add("geometry-delta-shared", geomOk,
+        `${mobile ? "selected clipped root" : "shared visible set"}: shared=${shared.length} (min ${minShared}), worst IN-FOREST drift ${worstRel === null ? "n/a" : worstRel}px (cap 16) [${geomNotes.join("; ")}]: ${JSON.stringify(shared.slice(0, 10))}`);
+      observations.geometryDelta = { shared: shared.slice(0, 10), forestOrigins: { rewrite: { x: r2(canvasRect.x), y: r2(canvasRect.y) }, legacy: { x: r2(legacyForest.x), y: r2(legacyForest.y) } }, forestTopY, mobileClippedRoot: mobile ? (clippedSel ? clippedSel.id : null) : undefined };
     }
 
     // ---- selection visibility (exact, per case) ---------------------------

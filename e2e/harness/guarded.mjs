@@ -429,6 +429,216 @@ function guardedCaptureInitScript() {
 `;
 }
 
+// [M7-ACCEPT-INVESTIGATE-NOW] ALTERNATIVE REVOCATION PATH — extension of the
+// capture init script for the SECOND real Ben page ONLY. Adds (a) tracking of
+// this page's CURRENT real ws, (b) a once-only closure that closes ONLY that
+// socket (the closure body never reads message data — no frames/secrets), and
+// (c) post-close Welcome observation exposing COUNT + Read-absence BOOL ONLY
+// (never frame values/ids/private material). Composed AFTER
+// guardedCaptureInitScript() so the two WebSocket wrappers stack cleanly.
+function guardedSecondPageCloseScript() {
+  return `
+(function () {
+  const TrackedOrig = window.WebSocket; // the capture wrapper from script 1
+  window.__dfPostClose = { closed: false, welcomes: 0, readAbsentAll: null };
+  let currentWs = null; // CLOSURE-PRIVATE current socket (reconnect updates it)
+  function TrackedWS(url, protocols) {
+    const ws = protocols === undefined ? new TrackedOrig(url) : new TrackedOrig(url, protocols);
+    currentWs = ws; // closure-private; NEVER a window global
+    ws.addEventListener("message", function (ev) {
+      try {
+        if (window.__dfPostClose.closed !== true) return; // post-mark only
+        const text = String(ev.data ?? "");
+        let type = "?";
+        let grants = null;
+        try {
+          const parsed = JSON.parse(text);
+          type = String(parsed.type ?? "?");
+          grants = Array.isArray(parsed.grants) ? parsed.grants : null;
+        } catch (e) { return; } // unparseable: never counts, never claims absence
+        if (type !== "welcome") return;
+        window.__dfPostClose.welcomes += 1;
+        if (grants !== null) {
+          const absent = grants.indexOf("Read") < 0;
+          window.__dfPostClose.readAbsentAll =
+            window.__dfPostClose.readAbsentAll === null ? absent
+              : (window.__dfPostClose.readAbsentAll && absent);
+        }
+      } catch (e) { /* tracking must never break the app */ }
+    });
+    return ws;
+  }
+  TrackedWS.prototype = TrackedOrig.prototype;
+  window.WebSocket = TrackedWS;
+  // Close ONLY this page's current real ws, EXACTLY ONCE. Requires
+  // readyState OPEN; a close THROW PROPAGATES (evaluate rejects -> setup
+  // fails closed). The post-close mark is set only AFTER close() succeeds
+  // (no false post-mark welcome counting on a failed close). No message
+  // data is read or exposed here.
+  window.__dfCloseWsOnce = function () {
+    if (window.__dfPostClose.closed === true) return false;
+    const ws = currentWs;
+    if (!ws || ws.readyState !== 1) return false; // require READYSTATE OPEN
+    ws.close(); // throw propagates -> fail closed (mark NOT set)
+    window.__dfPostClose.closed = true; // mark AFTER successful close
+    return true;
+  };
+})();
+`;
+}
+
+// [M7-LEGACY-PARALLEL-INVESTIGATION] SHARED structural control probes —
+// page-context functions shared by BOTH real pages (peer tab + second page)
+// and by the PRE / badgesGone-instant POST / late-recheck evaluations.
+// SAFETY: expected owner/rev are compared IN-PAGE (passed as evaluate args);
+// ONLY booleans/counts leave the page — no owner/ID/text/secret/frame/attr
+// values are returned or recorded. Pure DOM reads of frozen selectors — no
+// product hooks, no test-only product surface.
+function probeControls(args) {
+  const { nodeId, expectedOwner, expectedRev } = args ?? {};
+  // Hidden when: self hidden/attr, computed display/visibility hidden, OR
+  // ANY ancestor hidden/display:none/visibility:hidden (a display:none
+  // parent hides M7 buttons too — never "merely zero-size").
+  const hiddenDeep = (el) => {
+    for (let n = el; n && n.nodeType === Node.ELEMENT_NODE; n = n.parentElement) {
+      if (n.hidden || n.hasAttribute("hidden")) return true;
+      const cs = getComputedStyle(n);
+      if (cs.display === "none" || cs.visibility === "hidden") return true;
+    }
+    return false;
+  };
+  // Visible = deep-not-hidden AND computed display/visibility OK AND nonzero
+  // rect.
+  const vis = (el) => {
+    if (hiddenDeep(el)) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const q = (s) => [...document.querySelectorAll(s)];
+  const btn = (action) => {
+    const els = q(`[data-action="${action}"]`);
+    return {
+      total: els.length,
+      visible: els.filter(vis).length,
+      enabled: els.filter((e) => !e.disabled).length,
+      enabledVisible: els.filter((e) => vis(e) && !e.disabled).length,
+      hiddenEnabled: els.filter((e) => hiddenDeep(e) && !e.disabled).length,
+      // FROZEN triplet contract: absent OR every mounted button EXPLICITLY
+      // hidden (hiddenDeep — zero-size alone is NOT hidden) AND disabled.
+      // enabled-even-hidden FAILS.
+      ok: els.length === 0 || els.every((e) => hiddenDeep(e) && e.disabled),
+      allHiddenDisabled: els.length >= 1 && els.every((e) => hiddenDeep(e) && e.disabled),
+    };
+  };
+  const claim = btn("claim");
+  const release = btn("release");
+  const refresh = btn("refresh-selection");
+  // PRE facts (only when args supplied): EXACT matches compared IN-PAGE.
+  const pre = args ? (() => {
+    const row = document.querySelector(`[data-m2-id='${nodeId}']`);
+    const revEl = row ? row.querySelector("[data-claim-rev]") : null;
+    const ownerEl = row ? row.querySelector("[data-claim-owner]") : null;
+    const ownerVal = ownerEl ? (ownerEl.getAttribute("data-claim-owner") ?? "").trim() : "";
+    const readout = document.querySelector("[data-m7-claim-owner]");
+    return {
+      rowMounted: row !== null,
+      selected: row !== null && row.getAttribute("data-selected") === "true",
+      // row revAttr AND text BOTH equal expected (nonempty expected).
+      revMatches: revEl !== null && expectedRev !== undefined && expectedRev !== ""
+        && (revEl.getAttribute("data-claim-rev") ?? "").trim() === expectedRev
+        && (revEl.textContent ?? "").trim() === expectedRev,
+      ownerMatches: expectedOwner !== undefined && expectedOwner !== ""
+        && ownerVal === expectedOwner,
+      historyPopulated: document.querySelectorAll("[data-history-row]").length >= 1,
+      // readout: VISIBLE, attr AND text BOTH exact nonempty matches.
+      readoutExact: readout !== null && vis(readout)
+        && expectedOwner !== undefined && expectedOwner !== ""
+        && (readout.getAttribute("data-m7-claim-owner") ?? "").trim() === expectedOwner
+        && (readout.textContent ?? "").trim() === expectedOwner,
+      // good connection: connected + M2 active + phase live.
+      connectedOk: (document.querySelector("[data-connection]")?.getAttribute("data-connection") ?? "?") === "connected"
+        && (document.querySelector("[data-m2]")?.getAttribute("data-m2") ?? "") === "active"
+        && (document.querySelector("[data-region='progressive']")?.getAttribute("data-phase") ?? "") === "live",
+      refreshActionable: refresh.visible >= 1 && refresh.enabledVisible >= 1,
+      claimHiddenDisabled: claim.allHiddenDisabled,
+      releaseHiddenDisabled: release.allHiddenDisabled,
+    };
+  })() : null;
+  // POST facts: zero-residual strict counts (enabled vs visible separate).
+  // Warning identity: DIRECT text nodes + aria-label ONLY (permanent button
+  // captions are NOT metadata) — checked EVEN when hidden via ancestor.
+  const warns = q('[data-testid="hidden-selection"]');
+  const warnVisible = warns.filter(vis).length;
+  const warnStale = warns.filter((el) => {
+    if (!hiddenDeep(el)) return false;
+    const directText = [...el.childNodes].some(
+      (n) => n.nodeType === Node.TEXT_NODE && (n.textContent ?? "").trim() !== "");
+    return directText || (el.getAttribute("aria-label") ?? "").trim() !== "";
+  }).length;
+  const manageReviewEls = q('[data-action="manage-review-archive"], [data-action="manage-review-delete"]');
+  return {
+    pre: pre,
+    post: {
+      revTotal: q("[data-claim-rev]").length, // hidden-inclusive
+      revVisible: q("[data-claim-rev]").filter(vis).length,
+      ownerNonEmpty: q("[data-claim-owner]").filter(
+        (e) => (e.getAttribute("data-claim-owner") ?? "").trim() !== "").length,
+      // no owner attr OR visible/hidden stale owner text
+      ownerTextStale: q("[data-claim-owner]").filter(
+        (e) => /owned by/i.test(e.textContent ?? "")).length,
+      m7ReadoutNonEmpty: q("[data-m7-claim-owner]").filter((e) =>
+        (e.getAttribute("data-m7-claim-owner") ?? "").trim() !== ""
+        || (e.textContent ?? "").trim() !== "").length,
+      selected: q("[data-selected='true']").length,
+      historyRows: q("[data-history-row]").length,
+      hintVisible: q("[data-m7-refresh-hint]").filter(vis).length,
+      warnVisible: warnVisible,
+      warnStale: warnStale,
+      m6Identity: q(".m6-identity").length, // pinned-bar identity, hidden-inclusive
+      // pinned-history shell PERSISTS (empty shell OK): its text must be EMPTY
+      historyIdentityNonEmpty: q("[data-m6-history-identity]").filter(
+        (e) => (e.textContent ?? "").trim() !== "").length,
+      claimBadge: q(".claim-badge").length, // no claim-badge nodes remain
+      manageTargets: q(".m4-manage-target").length,
+      claimRelease: q('[data-action="claim-release"]').length,
+      manageConfirm: q(".m4-manage-confirm").length,
+      manageNotes: q(".m4-manage-note").length, // no manage-note metadata
+      jobTargets: q("[data-m4-job-target]").length,
+      m4Claims: q("[data-m4-claim]").length,
+      manageReview: manageReviewEls.length,
+      // manage-review-archive/delete: disabled OR absent EVEN IF hidden
+      manageReviewOk: manageReviewEls.every((e) => e.disabled),
+      claim: claim,
+      release: release,
+      refresh: refresh,
+      tripletOk: claim.ok && release.ok && refresh.ok,
+    },
+  };
+}
+
+// Node-side predicates (records consume booleans ONLY).
+function probePreOk(p) {
+  return p !== null && p !== undefined
+    && p.rowMounted === true && p.selected === true
+    && p.revMatches === true && p.ownerMatches === true
+    && p.historyPopulated === true && p.readoutExact === true
+    && p.connectedOk === true && p.refreshActionable === true
+    && p.claimHiddenDisabled === true && p.releaseHiddenDisabled === true;
+}
+
+function probePostOk(p) {
+  return p !== null && p !== undefined
+    && p.revTotal === 0 && p.ownerNonEmpty === 0 && p.ownerTextStale === 0
+    && p.m7ReadoutNonEmpty === 0 && p.selected === 0 && p.historyRows === 0
+    && p.warnVisible === 0 && p.warnStale === 0 && p.hintVisible === 0
+    && p.m6Identity === 0 && p.historyIdentityNonEmpty === 0
+    && p.claimBadge === 0 && p.manageNotes === 0
+    && p.manageTargets === 0 && p.claimRelease === 0 && p.manageConfirm === 0
+    && p.jobTargets === 0 && p.m4Claims === 0
+    && p.manageReviewOk === true
+    && p.tripletOk === true;
+}
+
 // ---------------------------------------------------------------------------
 // Phase 1: fixtures ONLY through the real producer path + real M1 claims +
 // read-only SQL projection/ownership checks (head baseline).
@@ -1468,15 +1678,218 @@ async function phaseReadRevocation({ server, pg, recorder, pageBen }) {
   const beforeHold = await conversationFacts(pg, ROOT_HOLD);
   const beforeJobs = await pgCount(pg, `SELECT count(*) FROM manage_jobs WHERE forest_id = '${FOREST}'`);
   const wireMark = await pageBen.evaluate(() => (window.__dfGuardedWire ?? []).length);
+  // [M7-LEGACY-PARALLEL-INVESTIGATION] PRE verification of the ORIGINAL peer
+  // (selected by phaseNonOwner; survives the phase-19 server restart via ws
+  // reconnect — client-side selection persists). Bounded OBSERVABLE settling
+  // ONLY — NEVER re-select/click to mask a real failure. Expected row facts
+  // come from the authorized synthetic SQL baseline (beforeTarget); the
+  // comparison happens IN-PAGE (only booleans leave / are recorded).
+  let preOriginal = null;
+  const preOriginalWait = await boundedWait(async () => {
+    preOriginal = (await pageBen.evaluate(probeControls, {
+      nodeId: TARGET_NODE,
+      expectedOwner: beforeTarget?.[0] ?? "?",
+      expectedRev: beforeTarget?.[1] ?? "?",
+    })).pre;
+    return probePreOk(preOriginal);
+  }, `original peer PRE: target row selected, row rev/owner match the `
+    + `authorized SQL baseline, populated history, matching nonempty M7 `
+    + `readout, actionable Refresh, hidden+disabled Claim/Release`,
+  { timeoutMs: 5000, pollMs: 200 });
+  // [M7-ACCEPT-INVESTIGATE-NOW] ALTERNATIVE REVOCATION PATH (ADDITIVE — the
+  // original live-tab proof below stays byte-intact; SAME recorder id; NO new
+  // id, NO sleeps, NO weakening). Mechanism under test: socket reconnect AFTER
+  // grant DELETE -> fresh Welcome WITHOUT Read; suspicion: ForestApp's
+  // unconditional m2Stream.reconnected retains model badges there. Setup:
+  // SECOND real Ben page (same context allowed), genuine history/selection/
+  // nonempty rev-marker preconditions (phaseNonOwner pattern), then its OWN
+  // current ws closed EXACTLY ONCE just before the grant DELETE (the app
+  // reconnects ~1s). Fail closed: any precondition miss -> phase diagnostic
+  // + red record under the same id.
+  const ctxBen2 = pageBen.context();
+  const secondSetup = { ok: false, phase: "open", closedOnce: false,
+    historyRows: -1, revMarkerNonEmpty: false, preOk: false };
+  let pageBen2 = null;
+  try {
+    pageBen2 = await openM2App(ctxBen2, server,
+      { initScript: guardedCaptureInitScript() + guardedSecondPageCloseScript() });
+    secondSetup.phase = "reveal";
+    const reveal2 = await revealMountedRows(pageBen2, [TARGET_NODE],
+      `second page reveals ${TARGET_NODE} (pre-revocation)`, { timeoutMs: 15000 });
+    if (reveal2.ok !== true) {
+      secondSetup.phase = "reveal";
+    } else {
+      await clickRowById(pageBen2, TARGET_NODE);
+      secondSetup.phase = "history";
+      let histCount = -1; // GENUINE count (never a fabricated 1)
+      const history2 = await boundedWait(async () => {
+        histCount = await pageBen2.locator("[data-history-row]").count();
+        return histCount >= 1;
+      }, `second page loaded the authorized history`, { timeoutMs: 15000 });
+      secondSetup.historyRows = histCount;
+      if (history2.ok !== true) {
+        secondSetup.phase = "history";
+      } else {
+        secondSetup.phase = "markers";
+        // Genuine selection + NONEMPTY rev marker on TARGET (bool only — no
+        // attribute/text values leave the page).
+        const marker2 = await boundedWait(async () => pageBen2.evaluate((nodeId) => {
+          const row = document.querySelector(`[data-m2-id='${nodeId}']`);
+          const rev = row ? row.querySelector("[data-claim-rev]") : null;
+          const revNonEmpty = rev !== null
+            && ((rev.textContent ?? "").trim() !== ""
+              || (rev.getAttribute("data-claim-rev") ?? "").trim() !== "");
+          // EXACT row-scoped selection — never a global [data-selected]
+          // shadow from another row.
+          const selected = document.querySelector(
+            `[data-m2-id='${nodeId}'][data-selected='true']`) !== null;
+          return revNonEmpty && selected;
+        }, TARGET_NODE),
+        `second page shows genuine selection + nonempty TARGET rev marker`,
+        { timeoutMs: 15000 });
+        secondSetup.revMarkerNonEmpty = marker2.ok === true;
+        if (marker2.ok !== true) {
+          secondSetup.phase = "markers";
+        } else {
+          // [M7-LEGACY-PARALLEL-INVESTIGATION] PRE probe on the SECOND page —
+          // BEFORE the socket close (same authorized SQL baseline; bounded
+          // observable settling; NEVER re-select to mask a failure). No added
+          // delay between close and DELETE.
+          secondSetup.phase = "pre";
+          let preSecond = null; // latest stored probe — individual checks
+          const preSecondWait = await boundedWait(async () => {
+            preSecond = (await pageBen2.evaluate(probeControls, {
+              nodeId: TARGET_NODE,
+              expectedOwner: beforeTarget?.[0] ?? "?",
+              expectedRev: beforeTarget?.[1] ?? "?",
+            })).pre;
+            return probePreOk(preSecond);
+          }, `second page PRE: control/fact preconditions before close`,
+          { timeoutMs: 5000, pollMs: 200 });
+          secondSetup.preOk = preSecondWait.ok === true;
+          secondSetup.pre = preSecond;
+          if (preSecondWait.ok !== true) {
+            secondSetup.phase = "pre";
+          } else {
+            secondSetup.phase = "close";
+            secondSetup.closedOnce = await pageBen2.evaluate(
+              () => window.__dfCloseWsOnce() === true);
+            if (secondSetup.closedOnce === true) {
+              secondSetup.ok = true;
+              secondSetup.phase = "armed";
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // fail closed: keep the last phase diagnostic; ok stays false.
+    // NO err.message in diagnostics (bounded safe counts only).
+    secondSetup.exception = true;
+  }
   // Scoped synthetic revocation: drop ben's grants (disposable fixture DB).
   const revokedAt = Date.now();
+  // [M7-ACCEPT-INVESTIGATE-NOW] ALTERNATIVE PATH wait — created NOW (clock =
+  // revokedAt: the SAME 10000ms deadline from revocation, NOT extended by
+  // prior waits) and running CONCURRENTLY with the untouched original
+  // immediate purge below. Awaited after the original sequence completes.
+  let lastSecondState = null;
+  let lastPostSecond = null; // second-path POST probe at convergence (evidence)
+  let secondConvergedMs = -1; // elapsed (ms from revokedAt) AT convergence
+  const secondPurgePromise = secondSetup.ok === true
+    ? boundedWait(async () => {
+        lastSecondState = await pageBen2.evaluate(() => {
+          const nonEmptyText = (el) => (el?.textContent ?? "").trim() !== "";
+          const revs = [...document.querySelectorAll("[data-claim-rev]")];
+          const warns = [...document.querySelectorAll('[data-testid="hidden-selection"]')];
+          const warnVisible = warns.filter((el) => {
+            if (el.hasAttribute("hidden")) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }).length;
+          const warnStale = warns.filter((el) => {
+            if (!el.hasAttribute("hidden")) return false;
+            // DIRECT text nodes ONLY (Node.TEXT_NODE among childNodes with
+            // nonempty trimmed text) plus aria-label as-is: el.textContent
+            // would include the permanent button captions ("Reveal"/"Clear",
+            // ForestApp 1166–1188), which are NOT metadata.
+            const hasDirectText = [...el.childNodes].some(
+              (n) => n.nodeType === Node.TEXT_NODE
+                && (n.textContent ?? "").trim() !== "");
+            return hasDirectText
+              || (el.getAttribute("aria-label") ?? "").trim() !== "";
+          }).length;
+          return {
+            closed: window.__dfPostClose?.closed === true,
+            welcomes: window.__dfPostClose?.welcomes ?? 0,
+            readAbsent: window.__dfPostClose?.readAbsentAll === true,
+            live: (document.querySelector("[data-connection]")?.getAttribute("data-connection") ?? "?") === "connected",
+            // EXACT supported gate (prevent premature success): M2 active
+            // AND projection phase live.
+            supported: (document.querySelector("[data-m2]")?.getAttribute("data-m2") ?? "") === "active"
+              && (document.querySelector("[data-region='progressive']")?.getAttribute("data-phase") ?? "") === "live",
+            rows: document.querySelectorAll("[data-m2-id]").length,
+            // REAL GL hit JSON required — MISSING is a failure, never a
+            // vacuous empty pass.
+            hits: (() => {
+              if (window.__dfHits == null) return -1;
+              try {
+                const h = JSON.parse(window.__dfHits);
+                return Array.isArray(h) ? h.length : -1;
+              } catch { return -1; }
+            })(),
+            revTotal: revs.length, // querySelectorAll INCLUDES hidden (never ignored)
+            revVisible: revs.filter((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 && !el.hidden;
+            }).length,
+            ownerNonEmpty: [...document.querySelectorAll("[data-claim-owner]")].filter(
+              (el) => (el.getAttribute("data-claim-owner") ?? "").trim() !== "").length,
+            selected: document.querySelectorAll("[data-selected='true']").length,
+            m7ReadoutNonEmpty: [...document.querySelectorAll("[data-m7-claim-owner]")].filter(
+              (el) => (el.getAttribute("data-m7-claim-owner") ?? "").trim() !== ""
+                || nonEmptyText(el)).length,
+            historyRows: document.querySelectorAll("[data-history-row]").length,
+            // Hidden-selection container is ALWAYS mounted (a static hidden
+            // empty control is NOT metadata): gate on VISIBLE warnings and
+            // on STALE IDENTITY inside a hidden warning; report both.
+            warningTotal: warns.length,
+            warningVisible: warnVisible,
+            warningStaleIdentity: warnStale,
+          };
+        });
+        const st = lastSecondState;
+        // [M7-LEGACY-PARALLEL-INVESTIGATION] strict control-level POST probe
+        // on the SAME evaluation/deadline (unified probe, post subset):
+        // triplet absent-or-hidden+disabled, no stale hint/identity/manage
+        // residue. Captured for the compact AFTER-2nd evidence.
+        const post = (await pageBen2.evaluate(probeControls, null)).post;
+        lastPostSecond = post;
+        const okCond = st.closed === true && st.welcomes >= 1 && st.readAbsent === true
+          && st.live === true && st.supported === true
+          && st.rows === 0 && st.hits === 0
+          && st.revTotal === 0 && st.ownerNonEmpty === 0 && st.selected === 0
+          && st.m7ReadoutNonEmpty === 0 && st.historyRows === 0
+          && st.warningVisible === 0 && st.warningStaleIdentity === 0
+          && probePostOk(post);
+        if (okCond === true && secondConvergedMs < 0) {
+          secondConvergedMs = Date.now() - revokedAt; // elapsed AT convergence
+        }
+        return okCond;
+      }, `second page: reconnect-after-DELETE welcome without Read + fresh `
+        + `authorized-empty surface + zero residual metadata`,
+      { timeoutMs: 10000, pollMs: 200 })
+    : Promise.resolve({ ok: false, error: `setup phase "${secondSetup.phase}" failed closed` });
   await pg.sql(
     `DELETE FROM membership_grants WHERE forest_id = '${FOREST}' AND actor_id = 'ben'`);
   // Prompt re-authorization trigger: CLEAR the search field so the debounced
   // fresh-generation re-watch re-reads the window with the EMPTY view (no
   // client filter). Emptiness of the result can then ONLY come from the
   // server-side Read re-authorization — never from a matching needle.
-  await pageBen.fill("#run-search", "").catch(() => { /* the poller purge covers this */ });
+  // Bounded wake-up fill (never the 30s Playwright default); the poller
+  // purge covers a miss.
+  await pageBen.fill("#run-search", "", { timeout: 3000 })
+    .catch(() => { /* the poller purge covers this */ });
   const purged = await boundedWait(async () => {
     const ids = await domRowIds(pageBen);
     return ids.length === 0 ? true : false;
@@ -1484,16 +1897,106 @@ async function phaseReadRevocation({ server, pg, recorder, pageBen }) {
   { timeoutMs: 10000, pollMs: 200 });
   const purgeElapsedMs = Date.now() - revokedAt;
   const hitsGone = await boundedWait(async () => {
+    // FAIL CLOSED (like the second path): missing/null/malformed __dfHits
+    // is a FAILURE, never a vacuous pass — require a PARSED [] on the
+    // first peer.
     const hits = await pageBen.evaluate(() => window.__dfHits ?? null);
-    let parsed = [];
-    try { parsed = hits ? JSON.parse(hits) : []; } catch { parsed = []; }
-    return parsed.length === 0 ? true : false;
+    if (hits === null) return false;
+    let parsed;
+    try { parsed = JSON.parse(hits); } catch { return false; }
+    return Array.isArray(parsed) && parsed.length === 0;
   }, `the GL hit layer is purged (no drawn cards remain)`, { timeoutMs: 15000 });
   const historyGone = await boundedWait(async () =>
     (await pageBen.locator("[data-history-row]").count()) === 0,
     `the loaded history pane is purged`, { timeoutMs: 15000 });
   const badgesGone = await pageBen.evaluate(() =>
     document.querySelectorAll("[data-claim-rev]").length === 0);
+  // [M7-LEGACY-PARALLEL-INVESTIGATION] LIVE one-shot POST probe at the SAME
+  // badgesGone instant (no wait, no extended budget): strict control/marker
+  // counts — enabled vs visible SEPARATE, hidden-inclusive. Triplet contract:
+  // absent OR every mounted button individually hidden AND disabled
+  // (enabled-even-hidden FAILS). Stale hint must not be visible; no stale
+  // .m6-identity / manage / my-claims residue (static harmless disabled
+  // shells only).
+  const postOriginal = (await pageBen.evaluate(probeControls, null)).post;
+  // [M7-COMPLETE-ACCEPTANCE-20261227] SUPPLEMENT — IMMEDIATE structural
+  // snapshot of the remaining claim markers at the SAME badgesGone moment
+  // (ONE-shot evaluate: never a wait, never ignores hidden elements —
+  // visible and total are counted SEPARATELY; no blanket waiting). SAFETY:
+  // tag + class vocabulary + closest parent class + COUNTS ONLY — no
+  // element text, no attribute VALUES, no conversation ids, no actor
+  // names, no credentials. Diagnostic only: the strict fail conditions
+  // below are preserved EXACTLY (badgesGone stays the gate).
+  const claimLeakSnapshot = await pageBen.evaluate(() => {
+    const safeClasses = (el) => {
+      const raw = el && typeof el.className === "string" ? el.className : "";
+      return raw.trim().split(/\s+/)
+        .filter((c) => /^[A-Za-z0-9_-]+$/.test(c)).slice(0, 6);
+    };
+    const isVisible = (el) => {
+      if (el.hidden) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const rev = [...document.querySelectorAll("[data-claim-rev]")];
+    const bucket = (el) => {
+      if (el.closest(".m4-claim")) return "m4-claim";
+      if (el.closest("[data-m2-id]")) return "data-m2-id";
+      if (el.closest("[data-node]")) return "data-node";
+      return "other";
+    };
+    const revCounts = { m4Claim: 0, dataM2Id: 0, dataNode: 0, other: 0 };
+    rev.forEach((el) => {
+      const b = bucket(el);
+      if (b === "m4-claim") revCounts.m4Claim += 1;
+      else if (b === "data-m2-id") revCounts.dataM2Id += 1;
+      else if (b === "data-node") revCounts.dataNode += 1;
+      else revCounts.other += 1;
+    });
+    const revDetails = rev.slice(0, 8).map((el) => ({
+      tag: el.tagName.toLowerCase(),
+      classes: safeClasses(el),
+      parentClass: safeClasses(el.parentElement)[0] ?? null,
+      bucket: bucket(el),
+    }));
+    // Non-empty presence counts (COUNTS ONLY — never the values): legacy
+    // owner attr (the frozen badge carries the name on the attribute; the
+    // display text "— free" is not an owner leak), my-claims readout attr
+    // OR text, rev attr value.
+    const nonEmpty = (sel, useText) => {
+      const els = [...document.querySelectorAll(sel)];
+      // getAttribute takes the ATTRIBUTE name — derive it from the
+      // selector by stripping the brackets (never pass the selector
+      // itself: that would vacuously read null and MASK a leak).
+      const attrName = sel.replace(/^\[|\]$/g, "");
+      const hit = els.filter((el) => {
+        const v = el.getAttribute(attrName);
+        const attrHit = v !== null && v.trim() !== "";
+        const textHit = useText && (el.textContent ?? "").trim() !== "";
+        return attrHit || textHit;
+      });
+      return { total: hit.length, visible: hit.filter(isVisible).length };
+    };
+    const hiddenSel = [...document.querySelectorAll('[data-testid="hidden-selection"]')];
+    return {
+      revTotal: rev.length,
+      revNonEmptyValue: rev
+        .filter((el) => (el.getAttribute("data-claim-rev") ?? "").trim() !== "").length,
+      revCounts,
+      revDetails,
+      ownerNonEmpty: nonEmpty("[data-claim-owner]", false),
+      m7ReadoutNonEmpty: nonEmpty("[data-m7-claim-owner]", true),
+      hiddenSelection: {
+        total: hiddenSel.length, visible: hiddenSel.filter(isVisible).length,
+      },
+      dataSelectedTrue: document.querySelectorAll("[data-selected='true']").length,
+      runInfo: document.querySelectorAll("[data-run-info]").length,
+      historyRows: document.querySelectorAll("[data-history-row]").length,
+    };
+  });
+  // [M7-ACCEPT-INVESTIGATE-NOW] the alternative-path wait ran CONCURRENTLY
+  // with the original sequence above on the same revokedAt clock; collect it.
+  const secondPurge = await secondPurgePromise;
   // Receipt/status axis over a FRESH revoked-actor socket.
   let statusReply = null;
   let silentClaims = false;
@@ -1582,6 +2085,17 @@ async function phaseReadRevocation({ server, pg, recorder, pageBen }) {
       try { client.close(); } catch { /* already closed */ }
     }
   }
+  // [M7-LEGACY-PARALLEL-INVESTIGATION] AUTHORITATIVE LATE RECHECK — immediate
+  // one-shot evaluates (NO wait, no extended budget): catch any repopulation
+  // between the purge and the raw denials on BOTH pages. Fail closed.
+  const lateOriginal = (await pageBen.evaluate(probeControls, null)).post;
+  const lateOriginalOk = probePostOk(lateOriginal);
+  let lateSecond = null;
+  let lateSecondOk = false; // unarmed stays FALSE (never misleadingly true)
+  if (secondSetup.ok === true) {
+    lateSecond = (await pageBen2.evaluate(probeControls, null)).post;
+    lateSecondOk = probePostOk(lateSecond);
+  }
   // Zero durable effects of every denied operation above.
   const afterTarget = await conversationFacts(pg, TARGET);
   const afterHold = await conversationFacts(pg, ROOT_HOLD);
@@ -1597,21 +2111,120 @@ async function phaseReadRevocation({ server, pg, recorder, pageBen }) {
     return wire.every((f) => f.hit === false) ? wire.length : -1;
   }, wireMark);
   const rawLeak = rawFrames.every((f) => f.hit === false);
-  recorder.record("guarded-read-revocation-purge",
-    purged.ok === true && hitsGone.ok === true && historyGone.ok === true && badgesGone
-    && receiptDenied && silentClaims && rawClaimOutcome === "unavailable"
-    && rawReadRows === 0 && zeroEffects && leakAfter >= 0 && rawLeak,
-    `scoped grant DELETE purges the peer tab PROMPTLY (unfiltered re-watch; rows empty=`
-    + `${purged.ok === true} in ${purgeElapsedMs}ms of a 10000ms bound): ` +
-    `GL hits empty=${hitsGone.ok === true}, ` +
-    `history purged=${historyGone.ok === true}, badges purged=${badgesGone}; ` +
-    `receipt/status axis (socket at command time: ${socketAtCommand ? "live" : "closed"}): closed-only=${receiptDenied} ` +
-    `(reply=${statusReply?.type}/${statusReply?.outcome ?? statusReply?.code ?? "silent"}); ` +
-    `m4.myClaims silent over the LIVE socket=${silentClaims}; ` +
-    `direct raw claim -> ${rawClaimOutcome}, direct raw window read rows=${rawReadRows} (denied); ` +
-    `zero durable effects=${zeroEffects} (jobs ${beforeJobs}->${afterJobs}, owner/rev preserved); ` +
-    `post-mark frames leak-free=${leakAfter >= 0}/${rawLeak} ` +
-    `(${leakAfter} page frames checked, type+hit metadata only)`);
+  // [M7-LEGACY-PARALLEL-INVESTIGATION] COUNT-ONLY live proof of a post-mark
+  // m2.reset on the FIRST peer via the EXISTING type-only wire array (no new
+  // body capture). The first peer never reconnects, so >=1 reset after the
+  // in-session revocation distinguishes it from the second page's reconnect
+  // path. wireMark + all frame checks preserved.
+  const resetAfterMark = await pageBen.evaluate((mark) => {
+    const wire = (window.__dfGuardedWire ?? []).slice(mark);
+    return wire.filter((f) => f.type === "m2.reset").length;
+  }, wireMark);
+  // [M7-LEGACY-PARALLEL-INVESTIGATION] COMPACT record detail — a PASSING
+  // probe targets <1800 chars (report.mjs sanitizes at 2000). Compact
+  // labeled BEFORE/AFTER for BOTH pages; POST triplet counts (tot/vis/en)
+  // from BOTH the original badgesGone instant AND the second path (within
+  // the original deadline); late booleans (unarmed never says true); original
+  // outcomes/timings. Rich diagnostics ONLY on failure.
+  const yn = (b) => (b === true ? "y" : "n");
+  const trip = (p) => (p == null ? "?"
+    : [p.claim, p.release, p.refresh]
+        .map((b) => `${b.total}/${b.visible}/${b.enabled}`).join(","));
+  const preTxt = (p) => (p == null ? "?"
+    : `sel${yn(p.selected)} rev${yn(p.revMatches)} own${yn(p.ownerMatches)}`
+      + ` hist${yn(p.historyPopulated)} ro${yn(p.readoutExact)}`
+      + ` conn${yn(p.connectedOk)} ref${yn(p.refreshActionable)}`
+      + ` cl${yn(p.claimHiddenDisabled)} rel${yn(p.releaseHiddenDisabled)}`);
+  // Compact per-page POST segment: badge-rev total, owner attr, stale owner
+  // text, readout, selection, warning visible/stale, inspector/history,
+  // manage metadata counts, tripletOk + manageReviewOk (COUNTS/BOOLEANS
+  // ONLY — no secrets/attribute values).
+  const postSeg = (label, p) => (p == null ? `${label} ?`
+    : `${label} rev=${p.revTotal} ownA=${p.ownerNonEmpty}` +
+      ` ownT=${p.ownerTextStale} ro=${p.m7ReadoutNonEmpty} sel=${p.selected}` +
+      ` warn=${p.warnVisible}/${p.warnStale}` +
+      ` insp=${p.m6Identity}/${p.historyIdentityNonEmpty} hist=${p.historyRows}` +
+      ` mg=${p.manageTargets}/${p.claimRelease}/${p.manageConfirm}` +
+      `/${p.manageNotes}/${p.jobTargets}/${p.m4Claims}` +
+      ` tri=${yn(p.tripletOk)} mrY=${yn(p.manageReviewOk)}`);
+  // (3) ONE positive full verdict — the actual recorder conjuncts incl. the
+  // EXPLICIT deadline bounds (the clock starts BEFORE DELETE while the
+  // boundedWaits start after SQL+fill) and the snapshot zero conditions.
+  // Original IDs/checks preserved; no duplicated pass/fail expression.
+  const ok = purged.ok === true && hitsGone.ok === true && historyGone.ok === true
+    && badgesGone && receiptDenied && silentClaims
+    && rawClaimOutcome === "unavailable" && rawReadRows === 0 && zeroEffects
+    && leakAfter >= 0 && rawLeak
+    && secondSetup.ok === true && secondPurge.ok === true
+    && preOriginalWait.ok === true && secondSetup.preOk === true
+    && probePostOk(postOriginal) === true
+    && lateOriginalOk === true && lateSecondOk === true
+    && resetAfterMark >= 1
+    && purgeElapsedMs <= 10000
+    && secondConvergedMs >= 0 && secondConvergedMs <= 10000
+    && claimLeakSnapshot.revTotal === 0
+    && claimLeakSnapshot.ownerNonEmpty.total === 0
+    && claimLeakSnapshot.m7ReadoutNonEmpty.total === 0
+    && claimLeakSnapshot.dataSelectedTrue === 0
+    && claimLeakSnapshot.historyRows === 0;
+  // Failure diagnostics ONLY (appended when !ok): phase + exception marker,
+  // snapshot bucket counts, strict per-axis counts. Safe counts only.
+  const failureDetails =
+    `; FAIL ph=${secondSetup.phase} exc=${secondSetup.exception === true ? 1 : 0}` +
+    ` purge=${yn(purged.ok)} second=${yn(secondPurge.ok)}` +
+    ` snapB m4=${claimLeakSnapshot.revCounts.m4Claim}` +
+    ` m2=${claimLeakSnapshot.revCounts.dataM2Id}` +
+    ` node=${claimLeakSnapshot.revCounts.dataNode}` +
+    ` other=${claimLeakSnapshot.revCounts.other}` +
+    ` postOrig{rev=${postOriginal.revTotal} ownA=${postOriginal.ownerNonEmpty}` +
+    ` ownT=${postOriginal.ownerTextStale} sel=${postOriginal.selected}` +
+    ` m6i=${postOriginal.m6Identity} histId=${postOriginal.historyIdentityNonEmpty}` +
+    ` warnV=${postOriginal.warnVisible} warnS=${postOriginal.warnStale}` +
+    ` hintV=${postOriginal.hintVisible} cb=${postOriginal.claimBadge}` +
+    ` note=${postOriginal.manageNotes} mgC=${postOriginal.manageConfirm}` +
+    ` mgRev=${yn(postOriginal.manageReviewOk)} jobT=${postOriginal.jobTargets}` +
+    ` m4c=${postOriginal.m4Claims} tri=${yn(postOriginal.tripletOk)}}` +
+    ` late{rev=${lateOriginal.revTotal} own=${lateOriginal.ownerNonEmpty}` +
+    ` sel=${lateOriginal.selected} tri=${yn(lateOriginal.tripletOk)}` +
+    ` mgRev=${yn(lateOriginal.manageReviewOk)}}`;
+  recorder.record("guarded-read-revocation-purge", ok,
+    `purge ${yn(purged.ok)}/${purgeElapsedMs}ms hits ${yn(hitsGone.ok)}` +
+    ` hist ${yn(historyGone.ok)} badges ${yn(badgesGone)}` +
+    ` receipt ${yn(receiptDenied)} silent ${yn(silentClaims)}` +
+    ` rawClaim ${rawClaimOutcome} rawRead ${rawReadRows}` +
+    ` zeroEff ${yn(zeroEffects)} leak ${yn(leakAfter >= 0)}/${yn(rawLeak)}` +
+    ` frames ${leakAfter >= 0 ? leakAfter : -1} reset ${resetAfterMark}; ` +
+    `BEFORE orig ${preTxt(preOriginal)} | BEFORE 2nd ${yn(secondSetup.preOk)}` +
+    `${secondSetup.preOk === true ? "" : ` ph=${secondSetup.phase}`}; ` +
+    // Second PRE individual checks (latest stored probe).
+    `pre2 sel=${yn(secondSetup.pre?.selected)}` +
+    ` rev=${yn(secondSetup.pre?.revMatches)}` +
+    ` own=${yn(secondSetup.pre?.ownerMatches)}` +
+    ` hist=${yn(secondSetup.pre?.historyPopulated)}` +
+    ` ro=${yn(secondSetup.pre?.readoutExact)}` +
+    ` conn=${yn(secondSetup.pre?.connectedOk)}` +
+    ` ref=${yn(secondSetup.pre?.refreshActionable)}` +
+    ` cl=${yn(secondSetup.pre?.claimHiddenDisabled)}` +
+    ` rel=${yn(secondSetup.pre?.releaseHiddenDisabled)}; ` +
+    `AFTER orig trip(c,r/f tot-vis-en) ${trip(postOriginal)}; ` +
+    `AFTER 2nd trip ${trip(lastPostSecond)} conv ${secondConvergedMs}ms; ` +
+    `late orig ${yn(lateOriginalOk)} 2nd ${secondSetup.ok === true ? yn(lateSecondOk) : "unarmed"}; ` +
+    postSeg("postOrig", postOriginal) + " " + postSeg("post2nd", lastPostSecond) + "; " +
+    // Second-path setup + convergence facts (same original deadline).
+    `2nd setup closed=${yn(secondSetup.closedOnce)}` +
+    (lastSecondState === null ? " (unarmed)" :
+      ` welc=${lastSecondState.welcomes}` +
+      ` readAbsent=${yn(lastSecondState.readAbsent)}` +
+      ` live=${yn(lastSecondState.live)} supp=${yn(lastSecondState.supported)}` +
+      ` rows=${lastSecondState.rows} hits=${lastSecondState.hits}` +
+      ` hist=${lastSecondState.historyRows}`) + "; " +
+    // Snapshot zero conditions (verdict conjuncts above) — compact display.
+    `snap rev=${claimLeakSnapshot.revTotal}` +
+    ` own=${claimLeakSnapshot.ownerNonEmpty.total}` +
+    ` m7=${claimLeakSnapshot.m7ReadoutNonEmpty.total}` +
+    ` sel=${claimLeakSnapshot.dataSelectedTrue}` +
+    ` hist=${claimLeakSnapshot.historyRows}` +
+    (ok ? "" : failureDetails));
 }
 
 /** Inline claim over an EXISTING raw client (no fresh login — the revoked

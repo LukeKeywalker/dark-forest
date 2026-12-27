@@ -465,10 +465,17 @@ async function runLegacySide({ server, fixture, config, caseDef, selectedId, fea
           const plant = document.querySelector("#plant-node");
           const pr = plant && plant.getBoundingClientRect().height > 0
             ? plant.getBoundingClientRect() : null;
+          // A23/F17: the ACTUAL forest origin (NOT fitted) — the #forest svg
+          // bounding rect — so the mobile comparison measures in-forest
+          // (origin-relative) displacement separately from page coords (the
+          // compacted header shifts the page origin, not the forest layout).
+          const forest = document.querySelector("#forest");
+          const fr = forest ? forest.getBoundingClientRect() : null;
           return {
             targetId: id,
             cardTopLeft: cr ? { x: cr.x, y: cr.y, w: cr.width, h: cr.height } : null,
             plannerTopLeft: pr ? { x: pr.x, y: pr.y, w: pr.width, h: pr.height } : null,
+            forestTopLeft: fr ? { x: fr.x, y: fr.y } : null,
           };
         }, targetId);
       }
@@ -955,10 +962,18 @@ async function runRewriteSide({ server, fixture, config, caseDef, selectedId, fe
               ? plant.getBoundingClientRect() : null;
             plannerBox = pr ? { x: pr.x, y: pr.y, w: pr.width, h: pr.height } : null;
           }
+          // A23/F17: the ACTUAL forest origin (NOT fitted) — the
+          // canvas.progressive-canvas bounding rect — plus a canvas-visible
+          // fact, so the mobile comparison measures in-forest (origin-
+          // relative) displacement separately from page coords.
+          const cs = canvas ? window.getComputedStyle(canvas) : null;
           return {
             targetId: id,
             cardTopLeft: c && h ? { x: c.left + h.x, y: c.top + h.y, w: h.w, h: h.h } : null,
             plannerTopLeft: plannerBox,
+            forestTopLeft: c ? { x: c.left, y: c.top } : null,
+            canvasVisible: !!(canvas && c && c.width > 0 && c.height > 0 && cs
+              && cs.visibility !== "hidden" && cs.display !== "none"),
           };
         }, targetId);
       }
@@ -1115,26 +1130,69 @@ async function runCase(caseDef, args) {
         `legacy=${lz.readout} rewrite=${rz.readout} achieved=${rz.achieved} target=${t}% (exact)`);
     }
   }
-  // A23: mobile root-origin gate ENFORCED for both mobile scenarios: both
-  // sides must have captured card AND planner rects with the SAME target id;
-  // x<=8px, y<=16px, size agreement +/-2px. Missing facts record FALSE (no
-  // throw, no silent skip).
+  // A23/F17: mobile root-origin gate ENFORCED for both mobile scenarios. Both
+  // sides must have captured card AND planner rects with the SAME target id,
+  // PLUS the ACTUAL forest origins (#forest on legacy, canvas.progressive-
+  // canvas on rewrite — MEASURED, never fitted). The comparison measures BOTH
+  // page coordinates AND in-forest (origin-relative) displacement. ROOT keeps
+  // x<=8, y<=16, size<=2, same target, presence; an EQUIVALENT planner gate
+  // is added. The full RAW x bound is preserved; relative x/y are enforced;
+  // the RAW y displacement is bounded as EITHER the old <=16 OR precisely the
+  // deliberate F17 header compaction (measured forest-top diff -52 +/-2 AND
+  // raw dy within 16 of -52) — NO blanket allowance for upward drift. Canvas
+  // must be visible, forest top <=320, origins finite; all deltas recorded.
+  // Missing facts record FALSE (no throw, no silent skip).
   if (caseDef.scenario === "mobile-graph" || caseDef.scenario === "mobile-selected") {
     const mobL = legacy?.obs?.mobile ?? null;
     const mobR = rewrite?.obs?.mobile ?? null;
-    const okCard = !!mobL?.cardTopLeft && !!mobR?.cardTopLeft;
-    const okPlanner = !!mobL?.plannerTopLeft && !!mobR?.plannerTopLeft;
+    const COMPACTION = -52; // the deliberate F17 mobile header compaction
+    const fin = (v) => typeof v === "number" && Number.isFinite(v);
+    const rect = (r) => !!r && fin(r.x) && fin(r.y) && fin(r.w) && fin(r.h);
+    const point = (r) => !!r && fin(r.x) && fin(r.y);
+    const okCard = rect(mobL?.cardTopLeft) && rect(mobR?.cardTopLeft);
+    const okPlanner = rect(mobL?.plannerTopLeft) && rect(mobR?.plannerTopLeft);
+    const okOrigins = point(mobL?.forestTopLeft) && point(mobR?.forestTopLeft);
     const sameTarget = !!mobL && !!mobR && mobL.targetId === mobR.targetId;
-    const sizeOk = okCard &&
-      Math.abs(mobL.cardTopLeft.w - mobR.cardTopLeft.w) <= 2 &&
-      Math.abs(mobL.cardTopLeft.h - mobR.cardTopLeft.h) <= 2;
-    const aligned = okCard &&
-      Math.abs(mobL.cardTopLeft.y - mobR.cardTopLeft.y) <= 16 &&
-      Math.abs(mobL.cardTopLeft.x - mobR.cardTopLeft.x) <= 8;
+    const canvasVisible = mobR?.canvasVisible === true;
+    // measured forest-top displacement (rewrite minus legacy); the deliberate
+    // F17 header compaction is -52 +/-2. This VALIDATES the compaction is the
+    // expected one — it is NOT a blanket allowance for arbitrary drift.
+    const forestTopDiff = okOrigins ? mobR.forestTopLeft.y - mobL.forestTopLeft.y : null;
+    const compactionExpected = forestTopDiff !== null && Math.abs(forestTopDiff - COMPACTION) <= 2;
+    const forestTopOk = okOrigins && mobR.forestTopLeft.y <= 320;
+    // Per-element gate (root AND planner): full RAW x bound (<=8); relative
+    // x/y enforced (<=8 / <=16) against the MEASURED forest origins; RAW y
+    // bounded as the old <=16 OR precisely the compaction (validated
+    // forest-top diff AND raw dy within 16 of -52); size agreement <=2.
+    const elementGate = (lR, rR) => {
+      if (!rect(lR) || !rect(rR)) return { ok: false, missing: true };
+      const dx = rR.x - lR.x, dy = rR.y - lR.y;
+      const dxRel = okOrigins ? (rR.x - mobR.forestTopLeft.x) - (lR.x - mobL.forestTopLeft.x) : null;
+      const dyRel = okOrigins ? (rR.y - mobR.forestTopLeft.y) - (lR.y - mobL.forestTopLeft.y) : null;
+      const sizeOk = Math.abs(lR.w - rR.w) <= 2 && Math.abs(lR.h - rR.h) <= 2;
+      const rawXOk = Math.abs(dx) <= 8;
+      const relOk = dxRel !== null && dyRel !== null && Math.abs(dxRel) <= 8 && Math.abs(dyRel) <= 16;
+      const compactionTracked = compactionExpected && Math.abs(dy - COMPACTION) <= 16;
+      const rawYOk = Math.abs(dy) <= 16 || compactionTracked;
+      const rr = (v) => (v === null ? null : Math.round(v * 100) / 100);
+      return {
+        ok: sizeOk && rawXOk && relOk && rawYOk,
+        dx: rr(dx), dy: rr(dy), dxRel: rr(dxRel), dyRel: rr(dyRel),
+        sizeOk, rawXOk, relOk, rawYOk, compactionTracked,
+      };
+    };
+    const cardGate = elementGate(mobL?.cardTopLeft, mobR?.cardTopLeft);
+    const plannerGate = elementGate(mobL?.plannerTopLeft, mobR?.plannerTopLeft);
+    const ok = okCard && okPlanner && okOrigins && sameTarget && canvasVisible
+      && forestTopOk && cardGate.ok && plannerGate.ok;
     assertions.push({
       name: "mobile-root-origin-aligned",
-      ok: aligned && sizeOk && sameTarget && okPlanner,
-      detail: JSON.stringify({ legacy: mobL, rewrite: mobR, sameTarget, okPlanner, sizeOk, aligned }),
+      ok,
+      detail: JSON.stringify({
+        legacy: mobL, rewrite: mobR, sameTarget, canvasVisible,
+        forestTopDiff: forestTopDiff === null ? null : Math.round(forestTopDiff * 100) / 100,
+        compactionExpected, forestTopOk, card: cardGate, planner: plannerGate,
+      }),
     });
   }
   const skipped = (legacy?.skipped || rewrite?.skipped);

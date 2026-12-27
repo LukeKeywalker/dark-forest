@@ -4325,14 +4325,37 @@ final class ForestApp(
   def handleFrame(frame: ServerFrame): Unit =
     frame match
       case w: ServerFrame.Welcome =>
+        // Capture the PRIOR scope BEFORE publishing the new one: a genuine
+        // reconnect Welcome that LOST the previous Read grant, DROPPED an
+        // authorized workspace, or bound a DIFFERENT actor is an AUTHORIZED
+        // scope shrink — the retained window/history specs (stale pins) must
+        // be hard-purged, NOT unconditionally re-watched. Server order is
+        // Welcome then m2.emitSupported (WsSession.scala:546), so the fresh
+        // Supported re-activates afterwards into an authorized-empty state.
+        val prevGrants = model.now().grants
+        val prevWorkspaces = workspacesVar.now()
+        val prevActor = model.now().actor
         model.update(Model.applyFrame(_, w))
         // M4: the AUTHORIZED workspace set for the workspace filter (never
         // invented; a reconnect refreshes it).
         workspacesVar.set(w.workspaces)
+        val scopeShrunk =
+          (prevGrants.contains("Read") && !w.grants.contains("Read")) ||
+          prevWorkspaces.exists(ws => !w.workspaces.contains(ws)) ||
+          prevActor.exists(_ != w.actor)
         if m2Stream.isActive then
-          // Reconnect under progressive mode: re-watch BOTH slots at fresh
-          // generations; the M1 watch is NOT sent on the M2 path.
-          m2Stream.reconnected()
+          if scopeShrunk then
+            // Authorized scope shrink on reconnect: hard-purge BOTH slots, the
+            // stale window/history specs and support via the SAME purge the
+            // AccessRevoked reset path uses; onM2Purged clears the application.
+            // Generations are NOT reset and NO stale request goes out; the fresh
+            // Supported re-activates with NO stale pin (onM2Purged cleared
+            // savedViewAnchor/selection, so the first watch anchors at TOP).
+            m2Stream.purgeRescope()
+          else
+            // Reconnect under progressive mode: re-watch BOTH slots at fresh
+            // generations; the M1 watch is NOT sent on the M2 path.
+            m2Stream.reconnected()
         else scheduleM1Fallback()
         // M3: re-bind the session actor (the PURE machine decides purge vs
         // resume: a DIFFERENT actor purges the pending command — no prior id

@@ -136,9 +136,10 @@ final class M2Stream(
       // Revocation purges EVERYTHING (contract §4): reset the projection to a
       // clean slate (both slots) so a later reauthorization re-subscribes
       // from scratch. Generations are NOT reset (monotonic for the tab).
-      projection = M2Projection.State()
-      support = None
-      onPurged()
+      // Shared helper with the scope-shrink re-Welcome purge (purgeRescope);
+      // it ALSO clears the retained window/history specs so nothing stale
+      // re-fires after the purge.
+      purgeLocalSlots()
       return // the region is closed; nothing else applies to this frame
     // Gap / stale base / unexpected frame: resubscribe the affected slot at a
     // fresh generation. Newer/foreign generations were already discarded by
@@ -267,6 +268,31 @@ final class M2Stream(
     historyOpened = false
     // NOTE: the generation counters are NOT reset here — UiState persists
     // them across remounts (read by ForestApp.dispose BEFORE this runs).
+
+  /** Local hard purge shared by the AccessRevoked reset path and the
+   *  scope-shrunk re-Welcome ([[purgeRescope]]): clear BOTH slots, the retained
+   *  window/history specs (stale pins) and support, then notify the app via
+   *  [[onPurged]]. Sends NO wire frames and does NOT reset the generation
+   *  counters (monotonic for the tab; stale-generation frames are discarded by
+   *  the revocationCurrent guard). */
+  private def purgeLocalSlots(): Unit =
+    projection = M2Projection.State()
+    windowSpec = None
+    historyRequest = None
+    historyOpened = false
+    support = None
+    onPurged()
+
+  /** AUTHORIZED scope shrink on a genuine reconnect Welcome (previous Read
+   *  grant lost, an authorized workspace dropped, or actor changed — while M2
+   *  is active): hard-purge BOTH slots, the stale window/history specs and
+   *  support BEFORE reauthorization, reusing the AccessRevoked purge
+   *  ([[purgeLocalSlots]]). The server re-emits Supported right after Welcome
+   *  (WsSession.scala:546), so `support = None` lets the fresh Supported
+   *  re-activate into an authorized-empty state with NO stale-pin rewatch.
+   *  Generations are preserved (continuity); no stale request goes out. */
+  def purgeRescope(): Unit =
+    if !disposed then purgeLocalSlots()
 
   def dispose(): Unit =
     unwatch()

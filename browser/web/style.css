@@ -1870,10 +1870,24 @@ body {
    stops the column squeezing cards into overflow; overflow:hidden ends the
    claim-badge spill; the strong global [hidden] guard still hides (no
    display is set on card children here); the native focus-visible outline
-   and the compact card height (<= 80px pitch) are preserved. ---- */
+   and the compact card height (<= 80px pitch) are preserved.
+   M7 F18 FIX (R3, 390x844): the middle track was a bare `auto`, whose
+   MIN sizing is min-content — with the nowrap badge that is the FULL
+   64-char owner width, so a long owner blew the track to intrinsic size,
+   collapsed the minmax(0,1fr) status column to ~0 and spilled the badge
+   LEFT out of the card clip ("only the trailing part visible"). The track
+   is now the STANDALONE valid `fit-content(45%)`: the track fits its
+   content but never exceeds 45% of the card's inline size (the badge's
+   overflow:hidden makes the auto minimum resolve to 0, and min-width:0 /
+   max-inline-size:100% keep the box inside the track). For ordinary
+   short badges the cap is the badge's own max-content width, so
+   desktop/graph sizing is unchanged; for a long owner the badge column
+   is a finite 45% share — room for "1 — owned by " plus an owner prefix
+   at 390px — while the actual status keeps its 1fr on the LEFT. Row
+   pitch, title span, fold column, indent and focus ring untouched. ---- */
 .darkforest-screen.m6[data-list-view="true"] .band-list .card {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) fit-content(45%) auto;
   grid-template-rows: repeat(2, minmax(0, 1fr));
   align-items: center;
   column-gap: 8px;
@@ -1905,6 +1919,11 @@ body {
   grid-row: 2;
   justify-self: end;
   min-width: 0;
+  /* M7 F18: the badge's OWN box stays within its (now finite) track
+     share; trailing ellipsis does the clipping, never a left spill.
+     (min-width:0 above + overflow:hidden keep the grid auto-minimum at
+     0 so the fit-content(45%) track can actually shrink.) */
+  max-inline-size: 100%;
   margin-top: 0;
   overflow: hidden;
   text-overflow: ellipsis;

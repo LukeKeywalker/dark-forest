@@ -497,6 +497,10 @@ export async function runUsability({
   let reopenOk = false;
   let claimOk = false;
   let claimFacts = {};
+  // F18 (additive): the display-only long-owner seed facts (run-owned PG
+  // only). Shape: { ok, targetNode, owner, sqlBefore, sqlAfter, returning }
+  // on success, { fault } otherwise, null when never attempted.
+  let f18Seed = null;
 
   const finalize = () => {
     // Fail-closed guard BEFORE any recorder call: an id that never gathered
@@ -613,6 +617,64 @@ export async function runUsability({
       return finalize();
     }
     contextFacts.ingest = { events: events.length, batches: batches.length, allStatuses204: true };
+
+    // --- F18 (additive): seed ONE synthetic DISPLAY-ONLY claim in the
+    // run-owned PG for the fixture's previewEllipsisCanvas root — the
+    // VALIDATED FULL canonical `canvas:<uuid>` node id (NEVER the selectedId
+    // and never a stock/otherwise-tested target). Display-only: a plain SQL
+    // UPDATE on conversations — no producer ownership, no fake browser
+    // state, NO real auth change, no grant. Ana's REAL claim below targets
+    // a DIFFERENT conversation, so this seed cannot touch it. BEFORE the
+    // first usability browser opens. Exact SQL delta proof via
+    // pg.conversationRow before/after + RETURNING.
+    try {
+      const previewNode = fixture.expected?.titleCases?.previewEllipsisCanvas?.node;
+      const faults = [];
+      if (typeof previewNode !== "string" || !CANONICAL_CONVERSATION_RE.test(previewNode)) {
+        faults.push(`previewEllipsisCanvas.node is not a full canvas:<uuid> ('${clip(String(previewNode), 60)}')`);
+      } else if (previewNode === fixture.selectedId) {
+        faults.push("previewEllipsisCanvas.node must NOT be the selectedId target");
+      }
+      // EXACTLY 64 unbroken ASCII LETTERS/DIGITS — the MAXIMUM valid wire
+      // length (M2Codec.scala:387/411, WireCodec.scala:393/444 and the
+      // SessionStore actor cap all limit owner at 64; a 72-char value is
+      // rejected before rows render). NO hyphens: a hyphen is a legitimate
+      // line-break opportunity (UAs break after "-"), so a hyphenated token
+      // would NOT truly exercise overflow-wrap:anywhere.
+      const owner = ("m7f18longownersyntheticonlyactor0123456789abcdefghij"
+        + "0123456789klmnopqrstuvwxyz0123456789").slice(0, 64);
+      if (!/^[A-Za-z0-9]{64}$/.test(owner)) {
+        faults.push("F18 owner literal is not 64 unbroken ASCII letters/digits");
+      }
+      if (faults.length === 0) {
+        const conversationId = safeId(previewNode); // canvas:<uuid> — the SQL node id
+        const before = await pg.conversationRow(conversationId);
+        const returning = await pg.sqlRow(
+          `UPDATE conversations SET owner_id='${owner}', claim_rev=1 ` +
+          `WHERE conversation_id='${conversationId}' AND owner_id IS NULL AND claim_rev=0 ` +
+          `RETURNING owner_id, claim_rev`);
+        const after = await pg.conversationRow(conversationId);
+        f18Seed = {
+          ok: JSON.stringify(before) === JSON.stringify(["", "0"])
+            && Array.isArray(returning) && returning[0] === owner && returning[1] === "1"
+            && JSON.stringify(after) === JSON.stringify([owner, "1"]),
+          targetNode: previewNode, owner, before, returning, after,
+        };
+        if (!f18Seed.ok) {
+          f18Seed.fault = `seed delta not exact: before=${JSON.stringify(before)} ` +
+            `returning=${JSON.stringify(returning)} after=${JSON.stringify(after)}`;
+        }
+      } else {
+        f18Seed = { fault: faults.join("; ") };
+      }
+      contextFacts.f18Seed = {
+        ok: f18Seed.ok === true, target: f18Seed.targetNode ?? null,
+        fault: f18Seed.fault ?? null,
+      };
+    } catch (seedErr) {
+      f18Seed = { fault: clip(errDetail(seedErr)) };
+      contextFacts.f18Seed = { ok: false, fault: f18Seed.fault };
+    }
   } catch (infraErr) {
     // NO abort ever escapes this module (the adaptive sibling tests must
     // never be blocked): every id records fail-closed and the run RETURNS
@@ -1657,10 +1719,314 @@ export async function runUsability({
         boundsDetail = `traverse=${tr.ok ? "ok" : tr.error} claimOk=${claimOk}`;
       }
       const afterShot = await shot(benPage, "mobile-after");
+      // --- F18 (additive): authentic long-owner WRAP proof on the SEEDED
+      // display-only claim — the REAL 390x844 Ben List keyboard traversal to
+      // the OTHER fixture root (70-row list), REAL click, then: the frozen
+      // inspector shape with the EXACT COMPLETE owner, the text-node Range
+      // wrap measurement (>= 2 actual client-rect lines, in-pane, no
+      // horizontal clip), the compact row badge (exact data-claim-owner +
+      // contained container with the CSS deliberate ellipsis), document
+      // bounds, connection and teammate-action facts, plus REAL viewport
+      // screenshots (inspector scrolled into view, then the List).
+      let f18Ok = false;
+      let f18Detail = "not-measured";
+      if (f18Seed && f18Seed.ok === true) {
+        try {
+          const target = f18Seed.targetNode; // canvas:<uuid> — validated above
+          const sqlBeforeClick = await pg.conversationRow(target);
+          let trF18 = await traverseToRow(benPage, target, { maxSteps: 20 });
+          let traversal = { steps: trF18.steps ?? null, extended: false };
+          if (!trF18.ok) {
+            // Not mounted within the first 20 focus steps: continue within
+            // the <=70 FULL-list traversal bound (FULL_LIST_ROWS = 70).
+            trF18 = await traverseToRow(benPage, target, { maxSteps: FULL_LIST_ROWS });
+            traversal = { steps: trF18.steps ?? null, extended: true };
+          }
+          if (!trF18.ok) {
+            throw new Error(`traverse to ${clip(target, 60)} failed: ${trF18.error}`);
+          }
+          await benPage.click(`[data-m2-id="${target}"]`);
+          await benPage.waitForFunction(
+            (id) => document.querySelector(`[data-m2-id="${id}"]`)?.getAttribute("data-selected") === "true",
+            target, { timeout: 10000 });
+          const sqlAfterClick = await pg.conversationRow(target);
+          const probe = { owner: f18Seed.owner, target };
+          const factsF18 = await boundedWait(async () => {
+            const f = await benPage.evaluate(({ owner, target: tid }) => {
+              const identity = document.querySelector(".m6-identity");
+              // Owner-token wrap: a Range over the EXACT owner substring of
+              // the text node inside .m6-identity — REAL client rects, no
+              // forced layout state.
+              let wrap = null;
+              if (identity) {
+                const walker = document.createTreeWalker(identity, NodeFilter.SHOW_TEXT);
+                let tn = null;
+                while (walker.nextNode()) {
+                  if ((walker.currentNode.nodeValue ?? "").includes(owner)) { tn = walker.currentNode; break; }
+                }
+                if (tn) {
+                  const idx = tn.nodeValue.indexOf(owner);
+                  const range = document.createRange();
+                  range.setStart(tn, idx);
+                  range.setEnd(tn, idx + owner.length);
+                  const rects = [...range.getClientRects()]
+                    .filter((r) => r.width > 0 && r.height > 0)
+                    .map((r) => ({ left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top) }));
+                  const pr = identity.getBoundingClientRect();
+                  wrap = {
+                    rects: rects.length,
+                    lines: new Set(rects.map((r) => r.top)).size,
+                    noHClip: rects.every((r) => r.left >= pr.left - 1 && r.right <= pr.right + 1),
+                    pane: { left: Math.round(pr.left), right: Math.round(pr.right) },
+                    css: {
+                      overflowWrap: getComputedStyle(identity).overflowWrap,
+                      whiteSpace: getComputedStyle(identity).whiteSpace,
+                    },
+                  };
+                }
+              }
+              // Compact List badge + row geometry (R3 strengthening): the
+              // REAL DOM row carries .card-heading, .m6-list-status,
+              // .aggregate-info, .fold-control and .claim-badge
+              // (ForestApp bandList). Record ROUNDED rects + sizes of
+              // row/badge/status/fold, the owner span containment, the
+              // GENUINE horizontal overflow ellipsis on the badge
+              // (scrollWidth > clientWidth + CSS) with text present, the
+              // readable non-zero Finished status, and pairwise overlap
+              // facts (1px touch tolerance) — no overlap with fold.
+              const row = document.querySelector(`[data-m2-id="${tid}"]`);
+              const ownerEl = row ? row.querySelector("[data-claim-owner]") : null;
+              const badge = row ? row.querySelector(".claim-badge") : null;
+              const status = row ? row.querySelector(".m6-list-status") : null;
+              const fold = row ? row.querySelector(".fold-control") : null;
+              const rectOf = (el) => {
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                return {
+                  left: Math.round(r.left), top: Math.round(r.top),
+                  right: Math.round(r.right), bottom: Math.round(r.bottom),
+                  width: Math.round(r.width), height: Math.round(r.height),
+                };
+              };
+              const rr = rectOf(row);
+              const br = rectOf(badge);
+              const sr = rectOf(status);
+              const fr = rectOf(fold);
+              const or_ = rectOf(ownerEl);
+              // Overlap with 1px touch tolerance.
+              const overlaps = (a, b) => !!a && !!b
+                && a.left + 1 < b.right && b.left + 1 < a.right
+                && a.top + 1 < b.bottom && b.top + 1 < a.bottom;
+              // The m2ClaimBadge owner is an INLINE span ' — owned by
+              // <owner>': during the deliberate ellipsis its right edge
+              // NATURALLY extends past the clipping parent, so full-span
+              // containment is INCOMPATIBLE with the intended design (kept
+              // only as a diagnostic). The POSITIVE proof is the INITIAL
+              // VISIBLE PREFIX: a DOM Range over the first 3 actual
+              // characters of the OWNER TOKEN (not 'owned by') — its rects
+              // must sit inside the badge's inner client width, leaving
+              // room for the ellipsis at the tail.
+              let ownerPrefix = null;
+              if (ownerEl) {
+                const pw = document.createTreeWalker(ownerEl, NodeFilter.SHOW_TEXT);
+                let ptn = null;
+                while (pw.nextNode()) {
+                  if ((pw.currentNode.nodeValue ?? "").includes(owner)) { ptn = pw.currentNode; break; }
+                }
+                if (ptn) {
+                  const pidx = ptn.nodeValue.indexOf(owner);
+                  const prange = document.createRange();
+                  prange.setStart(ptn, pidx);
+                  prange.setEnd(ptn, Math.min(pidx + 3, ptn.nodeValue.length));
+                  ownerPrefix = {
+                    chars: 3,
+                    // width/height are MEASURED values (R4 fix: the record
+                    // previously omitted them, so the r.width > 0 verify
+                    // could never pass on the serialized rect).
+                    rects: [...prange.getClientRects()]
+                      .filter((r) => r.width > 0 && r.height > 0)
+                      .map((r) => ({
+                        left: Math.round(r.left), right: Math.round(r.right),
+                        top: Math.round(r.top),
+                        width: Math.round(r.width), height: Math.round(r.height),
+                      })),
+                  };
+                }
+              }
+              const rowFacts = {
+                ownerAttr: ownerEl ? ownerEl.getAttribute("data-claim-owner") : null,
+                badgeContained: !!br && !!rr
+                  && br.left >= rr.left - 1 && br.right <= rr.right + 1,
+                ownerRectDiagnostic: or_, // diagnostic only — NOT a gate
+                ownerPrefix,
+                ownerText: (ownerEl?.textContent ?? "").trim(),
+                badgeCss: badge ? {
+                  whiteSpace: getComputedStyle(badge).whiteSpace,
+                  textOverflow: getComputedStyle(badge).textOverflow,
+                  overflow: getComputedStyle(badge).overflow,
+                } : null,
+                badge: {
+                  rect: br,
+                  scrollWidth: badge ? badge.scrollWidth : null,
+                  clientWidth: badge ? badge.clientWidth : null,
+                  overflowReal: !!badge && badge.scrollWidth > badge.clientWidth,
+                },
+                status: {
+                  rect: sr,
+                  text: (status?.textContent ?? "").trim(),
+                  // Fully readable = NO clipping of the status itself.
+                  clipped: status ? status.scrollWidth > status.clientWidth : null,
+                },
+                fold: {
+                  rect: fr,
+                  hidden: fold ? fold.hasAttribute("hidden") : null,
+                },
+                rowRect: rr,
+                overlaps: {
+                  badgeStatus: overlaps(br, sr),
+                  badgeFold: overlaps(br, fr),
+                  statusFold: overlaps(sr, fr),
+                },
+              };
+              // Teammate actions: ben is NOT the owner — claim/release/
+              // refresh must be unavailable (absent, hidden or disabled).
+              const actions = ["claim", "release", "refresh-selection"].map((a) => {
+                const el = document.querySelector(`[data-action="${a}"]`);
+                if (!el) return { action: a, present: false };
+                const r = el.getBoundingClientRect();
+                return {
+                  action: a, present: true,
+                  visible: r.width > 0 && r.height > 0,
+                  enabled: !el.disabled,
+                };
+              });
+              return {
+                identity: { present: !!identity, text: (identity?.textContent ?? "").trim() },
+                wrap, rowFacts, actions,
+                doc: {
+                  scrollWidth: document.documentElement.scrollWidth,
+                  vw: window.innerWidth,
+                },
+              };
+            }, probe);
+            return f && f.identity.present
+              && f.identity.text.includes(`owned by ${probe.owner}`) ? f : false;
+          }, "F18 inspector identity carries the exact complete owner", { timeoutMs: 10000 });
+          const fv = factsF18.ok ? factsF18.value : null;
+          const conn = await connectionState(benPage).catch(() => "unknown");
+          const wrapOk = !!fv?.wrap && fv.wrap.lines >= 2 && fv.wrap.noHClip;
+          const ownerExact = !!fv && fv.identity.text.includes(`owned by ${f18Seed.owner}`)
+            && fv.rowFacts.ownerAttr === f18Seed.owner;
+          // Null-guarded rf diagnostics: a missing rowFacts fails every
+          // geometry gate honestly (never a TypeError fault).
+          const rf = fv?.rowFacts ?? null;
+          const badgeOk = !!rf && !!rf.badgeContained
+            && rf.badgeCss?.whiteSpace === "nowrap"
+            && rf.badgeCss?.textOverflow === "ellipsis"
+            && rf.badgeCss?.overflow === "hidden";
+          // R3 additions: the INITIAL VISIBLE owner PREFIX (Range over the
+          // first 3 owner-token characters) contained POSITIVELY inside the
+          // badge's inner client width (room for the tail ellipsis); the
+          // GENUINE horizontal overflow ellipsis (scrollWidth > clientWidth
+          // + the CSS trio) with text present; a FULLY READABLE (unclipped)
+          // non-zero Finished status alongside; NO collisions with the fold
+          // control (or status/badge pairwise).
+          // Each prefix rect must carry a MEASURED positive width/height AND
+          // sit inside the badge's inner client width (actual room for the
+          // tail ellipsis: the boundary is left + clientWidth, +1 tolerance).
+          const ownerPrefixOk = !!rf && !!rf.badge && !!rf.badge.rect
+            && Array.isArray(rf.ownerPrefix?.rects) && rf.ownerPrefix.rects.length > 0
+            && rf.ownerPrefix.rects.every((r) => r.width > 0 && r.height > 0
+              && r.left >= rf.badge.rect.left - 1
+              && r.right <= rf.badge.rect.left + rf.badge.clientWidth + 1);
+          const badgeOverflowOk = !!rf && !!rf.badge && rf.badge.overflowReal === true
+            && rf.ownerText?.length > 0;
+          const statusOk = !!rf && !!rf.status && rf.status.text.length > 0
+            && /finished/i.test(rf.status.text)
+            && rf.status.rect !== null && rf.status.rect.width > 0
+            && rf.status.rect.height > 0
+            && rf.status.clipped !== true;
+          const noCollisions = !!rf && !!rf.overlaps && !rf.overlaps.badgeStatus
+            && !rf.overlaps.badgeFold && !rf.overlaps.statusFold;
+          const docOk = !!fv && fv.doc.scrollWidth <= fv.doc.vw + 2;
+          // FROZEN policy (M7ClaimPolicy.scala:199): refreshEnabled =
+          // hasSelection && !hiddenPrimary — Refresh is a VALID READ action
+          // and MUST be present/visible/enabled here. Claim (free-only) and
+          // Release (owner-self-only) are INVALID actions for a ben
+          // teammate on an other-owned row: EACH must be absent OR hidden
+          // AND disabled — measured separately, never one blanket check.
+          const act = (name) => (fv?.actions ?? []).find((c) => c.action === name) ?? null;
+          const refreshCtl = act("refresh-selection");
+          const refreshUsable = !!refreshCtl && refreshCtl.present === true
+            && refreshCtl.visible === true && refreshCtl.enabled === true;
+          const mutationInert = (name) => {
+            const c = act(name);
+            return !c || c.present !== true || (c.visible !== true && c.enabled !== true);
+          };
+          const claimInert = mutationInert("claim");
+          const releaseInert = mutationInert("release");
+          const sqlOk = JSON.stringify(sqlBeforeClick) === JSON.stringify([f18Seed.owner, "1"])
+            && JSON.stringify(sqlAfterClick) === JSON.stringify([f18Seed.owner, "1"]);
+          // REAL viewport screenshots at TWO INDEPENDENT scroll positions
+          // (a shared scroll position captured the SAME view twice): center
+          // .m6-identity, await real layout, capture the inspector; then
+          // center the SELECTED List row, await layout again, capture the
+          // List. Both captures must EXIST on disk (a missing/unavailable
+          // shot is a gate failure, never a vacuous pass).
+          const shotExists = (name) => typeof name === "string"
+            && !name.startsWith("unavailable")
+            && fs.existsSync(path.join(runDir, "screenshots", name));
+          await benPage.evaluate(() => {
+            document.querySelector(".m6-identity")?.scrollIntoView({ block: "center" });
+          });
+          await benPage.waitForTimeout(300); // real layout settle before the shot
+          const f18InspectorShot = await shot(benPage, "f18-long-owner-inspector");
+          await benPage.evaluate((tid) => {
+            document.querySelector(`[data-m2-id="${tid}"]`)?.scrollIntoView({ block: "center" });
+          }, target);
+          await benPage.waitForTimeout(300); // real layout settle before the shot
+          const f18ListShot = await shot(benPage, "f18-long-owner-list");
+          const shotsOk = shotExists(f18InspectorShot) && shotExists(f18ListShot);
+          f18Ok = wrapOk && ownerExact && badgeOk && docOk && shotsOk
+            && ownerPrefixOk && badgeOverflowOk && statusOk && noCollisions
+            && refreshUsable && claimInert && releaseInert
+            && sqlOk && conn === "connected";
+          // FULL F18 diagnostics to contextFacts (the note stays truncated;
+          // SQL, geometry and action facts are preserved in their entirety).
+          contextFacts.f18 = {
+            ok: f18Ok, owner: f18Seed.owner, target, traversal,
+            sql: {
+              seedBefore: f18Seed.before, seedReturning: f18Seed.returning,
+              seedAfter: f18Seed.after, beforeClick: sqlBeforeClick, afterClick: sqlAfterClick,
+            },
+            conn, wrap: fv?.wrap ?? null, rowFacts: fv?.rowFacts ?? null,
+            actions: fv?.actions ?? null, identityText: fv?.identity?.text ?? null,
+            gates: { wrapOk, ownerExact, badgeOk, docOk, shotsOk,
+              ownerPrefixOk, badgeOverflowOk, statusOk, noCollisions,
+              refreshUsable, claimInert, releaseInert, sqlOk },
+            shots: { inspector: f18InspectorShot, list: f18ListShot },
+          };
+          f18Detail = JSON.stringify({
+            conn, traversal,
+            wrapOk, ownerExact, badgeOk, docOk, shotsOk,
+            ownerPrefixOk, badgeOverflowOk, statusOk, noCollisions,
+            refreshUsable, claimInert, releaseInert, sqlOk,
+            shots: [f18InspectorShot, f18ListShot],
+            detail: "full SQL/geometry/actions in contextFacts.f18",
+          });
+        } catch (err) {
+          f18Detail = `fault: ${clip(errDetail(err))}`;
+          contextFacts.f18 = { ok: false, fault: clip(errDetail(err)) };
+        }
+      } else {
+        f18Detail = `seed not ok: ${clip(f18Seed?.fault ?? "seed never attempted", 140)}`;
+      }
       note("m7-mobile", idleOk && canvasTopOk && listTopOk && boundsOk,
         `idle=${JSON.stringify(idle)} canvas=${JSON.stringify(canvas)} firstRowTop=${firstRow ? firstRow.top : null} ` +
         `canvasTopOk=${canvasTopOk} listTopOk=${listTopOk} bounds=${boundsDetail} ` +
         `shots=${mobileBaselineShot}/${afterShot}`);
+      // Additive F18 gate under the SAME id (no existing assertion changed).
+      note("m7-mobile", f18Ok, `f18=${f18Detail}`, 900);
     }
   } catch (err) {
     note("m7-mobile", false, `phase fault: ${clip(errDetail(err))}`);

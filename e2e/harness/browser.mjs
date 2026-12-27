@@ -254,8 +254,24 @@ export async function connectionState(page) {
  *  2. the composited element screenshot decodes to >= 2 distinct colors
  *     (clear color + the drawn card quad) at a resized buffer width.
  * A selection must exist first: the card scene draws on demand.
+ *
+ * M7 List adaptation (assertion-preserving; real controls only): the M7
+ * synchronized row view HIDES the canvas while open (style.css
+ * `.darkforest-screen.m6[data-list-view="true"] .progressive-canvas` ->
+ * visibility:hidden, real laid-out rect kept for geometry only), so the
+ * composited screenshot would wait forever on an invisible element. When
+ * the List is open on the live app, webglCardCheck now CLOSES it through
+ * the REAL `button[data-action="list-view"]` control, waits for the REAL
+ * graph contribution (pressed state flipped AND the canvas computed
+ * visibility + non-zero rect), captures the UNCHANGED screenshot proof, and
+ * RESTORES the user's mode in `finally` (the same real control back to
+ * open; the toggle is roving-focus only, so the selection must be
+ * IDENTICAL before/after — drift fails closed). With NO list control
+ * (M1 surface) or the List already closed, the M1 behavior is untouched.
+ * No script state writes, no forced clicks, no fake evidence: the pixels
+ * are always the app's own composited frame.
  */
-export async function webglCardCheck(page, { minDistinct = 2 } = {}) {
+export async function webglCardCheck(page, { minDistinct = 2, listToggleTimeoutMs = 8000 } = {}) {
   // M2-surface adaptation (assertion-preserving): on the progressive surface
   // canvas.forest-canvas is HIDDEN ([hidden] — the band list is the real
   // representation) and canvas.progressive-canvas draws the real WebGL2 scene
@@ -278,14 +294,134 @@ export async function webglCardCheck(page, { minDistinct = 2 } = {}) {
     throw new Error(`drawing buffer was never resized by the scene (width=${size.width}); ` +
       "WebGL2 scene did not initialize");
   }
-  await page.waitForTimeout(400); // one animation frame + compositing
-  const shot = await page.locator(canvasSel).screenshot();
-  const info = decodePng(shot);
-  if (info.distinct < minDistinct) {
-    throw new Error(`rendered canvas is blank: only ${info.distinct} distinct color(s) ` +
-      `in ${info.width}x${info.height} (top: ${JSON.stringify(info.top)})`);
+  // M7 List: the canvas is hidden while the synchronized row view is open.
+  // Probe the USER's mode first (real control + screen root) so it can be
+  // restored exactly.
+  // Selection identity (review defect 1): on the PROGRESSIVE surface the
+  // selection is the FULL set of REAL rows `[data-m2-id][data-selected=true]`
+  // — sorted ids compared as arrays (a Claim-selected baseline is captured
+  // here and re-compared after restore). A GLOBAL [data-selected='true']
+  // ALSO matches hidden Plant option buttons and legacy M1 cardRows —
+  // unnamed shadows that are never the selection. On the M1/legacy fallback
+  // the real row carries data-node (a shadow without it can never count)
+  // and a GENUINE null stays null.
+  const readSelection = () => page.evaluate((isProgressive) => {
+    if (isProgressive) {
+      return [...document.querySelectorAll("[data-m2-id][data-selected='true']")]
+        .map((el) => el.getAttribute("data-m2-id"))
+        .sort();
+    }
+    const sel = document.querySelector("[data-selected='true'][data-node]");
+    return sel ? sel.getAttribute("data-node") : null;
+  }, progressive);
+  const selectedBefore = await readSelection();
+  const modeBefore = await page.evaluate((btnSel) => {
+    const btn = document.querySelector(btnSel);
+    const root = document.querySelector(".darkforest-screen.m6");
+    return {
+      button: !!btn,
+      pressed: btn ? btn.getAttribute("aria-pressed") : null,
+      listViewAttr: root ? root.getAttribute("data-list-view") : null,
+    };
+  }, LIST_VIEW_SELECTOR);
+  const listShown = modeBefore.button
+    && (modeBefore.pressed === "true" || modeBefore.listViewAttr === "true");
+  let closedForCapture = false;
+  let result = null;
+  // The try begins BEFORE the close-click: a failed post-click wait must
+  // still run the finally restoration (a wait outside the try would strand
+  // the user in graph mode). closedForCapture stays declared OUTSIDE.
+  try {
+    if (listShown) {
+      const btn = page.locator(LIST_VIEW_SELECTOR);
+      await btn.waitFor({ state: "visible", timeout: listToggleTimeoutMs });
+      await btn.click();
+      // The flag is raised IMMEDIATELY after the real click — a failing
+      // post-click wait STILL runs the finally restoration. The wait itself
+      // is UNCHANGED: the toggle landed (not pressed AND the screen root no
+      // longer list-view) AND the canvas is actually visible with a
+      // non-zero laid-out rect (the real frame the app composites next).
+      // Bounded, fail-closed — never faked.
+      closedForCapture = true;
+      // Wait the REAL graph contribution:
+      await page.waitForFunction(
+        ({ btnSel, canvas }) => {
+          const b = document.querySelector(btnSel);
+          if (b && b.getAttribute("aria-pressed") === "true") return false;
+          const root = document.querySelector(".darkforest-screen.m6");
+          if (root && root.getAttribute("data-list-view") === "true") return false;
+          const c = document.querySelector(canvas);
+          if (!c) return false;
+          const r = c.getBoundingClientRect();
+          const vis = getComputedStyle(c).visibility;
+          return r.width > 0 && r.height > 0 && vis !== "hidden" && vis !== "none";
+        },
+        { btnSel: LIST_VIEW_SELECTOR, canvas: canvasSel },
+        { timeout: listToggleTimeoutMs });
+    }
+    await page.waitForTimeout(400); // one animation frame + compositing
+    const shot = await page.locator(canvasSel).screenshot();
+    const info = decodePng(shot);
+    if (info.distinct < minDistinct) {
+      throw new Error(`rendered canvas is blank: only ${info.distinct} distinct color(s) ` +
+        `in ${info.width}x${info.height} (top: ${JSON.stringify(info.top)})`);
+    }
+    result = {
+      ...info, contextActive: true, canvas: canvasSel,
+      listMode: {
+        wasShown: listShown, closedForCapture,
+        selectedBefore,
+        restore: closedForCapture ? "pending" : "untouched",
+      },
+    };
+  } finally {
+    // Restore the user's mode on EVERY outcome (pass or fail): the List
+    // back open through the SAME real control, bounded. The toggle is
+    // roving-focus only — the selection must be IDENTICAL before/after;
+    // a drift is a real product failure and fails closed (never swallowed).
+    if (closedForCapture) {
+      try {
+        // Review defect 2: do NOT blindly invert — probe the current state
+        // and drive the SAME real control to the user's mode (open). A
+        // failed close-wait may leave the List STILL OPEN; clicking blind
+        // would close it instead of restoring.
+        const pressedNow = await page.evaluate((btnSel) =>
+          document.querySelector(btnSel)?.getAttribute("aria-pressed") ?? null,
+          LIST_VIEW_SELECTOR);
+        if (pressedNow !== "true") {
+          await page.locator(LIST_VIEW_SELECTOR).click();
+        }
+        await page.waitForFunction(
+          (sel) => document.querySelector(sel)?.getAttribute("aria-pressed") === "true",
+          LIST_VIEW_SELECTOR, { timeout: listToggleTimeoutMs });
+        const selectedAfter = await readSelection();
+        if (result) {
+          result.listMode.restore = "ok";
+          result.listMode.selectedAfter = selectedAfter;
+          // Selection identity re-compared with the SAME rules: progressive
+          // = full sorted id arrays; legacy = the single data-node value.
+          const sameSelection = progressive
+            ? JSON.stringify(selectedAfter) === JSON.stringify(selectedBefore)
+            : selectedAfter === selectedBefore;
+          if (!sameSelection) {
+            throw new Error(`list toggle changed the selection: ` +
+              `${JSON.stringify(selectedBefore)} -> ${JSON.stringify(selectedAfter)}`);
+          }
+        }
+      } catch (err) {
+        const note = String(err?.message ?? err).slice(0, 160);
+        if (result) {
+          // Pixels passed but the user's mode could not be restored (or the
+          // selection drifted): fail closed with the honest reason.
+          result.listMode.restore = `FAILED: ${note}`;
+          throw new Error(`webglCardCheck could not restore the user's List mode: ${note}`);
+        }
+        // The pixel check already failed (result never set): the restore
+        // attempt still ran; the original error stands unmasked.
+      }
+    }
   }
-  return { ...info, contextActive: true, canvas: canvasSel };
+  return result;
 }
 
 /**

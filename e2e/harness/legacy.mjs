@@ -155,7 +155,8 @@
 //   - synthetic fixtures only; no real data, state, logs, env files, keys or
 //     credentials; no external service is contacted; no raw frame/trace/log
 //     or secret capture (recorded details carry bounded ids/counts/statuses).
-import { makeContext, loginCookie, waitUntil, webglCardCheck, TARGET } from "./browser.mjs";
+import { makeContext, loginCookie, waitUntil, webglCardCheck, TARGET,
+  LIST_VIEW_SELECTOR, ensureListViewOpen } from "./browser.mjs";
 import {
   openM2App, domRowIds, clickRowById,
   connectRawM2, collectWindowParts, ackFrame,
@@ -163,6 +164,7 @@ import {
 import { RawWsClient, frameHello, frameCommand, frameClaim } from "./wsclient.mjs";
 import { decodePng } from "./png.mjs";
 import { postIngest } from "./ingest.mjs";
+import path from "node:path";
 
 export const FOREST = "main";
 export const T0 = 1700000000; // fixed synthetic epoch seconds (stable fixtures)
@@ -382,6 +384,85 @@ async function ensureFiltersClosed(page) {
   const done = page.locator(".m6-filter-done");
   if ((await done.count()) === 0) return;
   if (await done.isVisible()) await done.click();
+}
+
+// F5/M7: the synchronized row view HIDES the graph canvas (style.css
+// `.darkforest-screen.m6[data-list-view="true"] .progressive-canvas` ->
+// visibility:hidden; the real laid-out rect is kept for geometry only), so
+// while the List is open pointer events never reach the canvas (no marquee)
+// and the composited screenshot waits forever. Both the GL pixel proof and
+// the marquee gesture require the VISIBLE graph. Drive the REAL List control
+// to close it and wait the REAL graph contribution (pressed flipped AND the
+// screen root no longer list-view AND the canvas computed visible with a
+// non-zero laid-out rect) — the same discipline browser.mjs's webglCardCheck
+// uses. Real controls only; bounded, fail-closed; never faked, never forced.
+// Returns true when the List control is present (the caller then restores the
+// accessible List afterwards).
+async function enterVisibleGraph(page, { timeoutMs = 15000 } = {}) {
+  const btn = page.locator(LIST_VIEW_SELECTOR);
+  if ((await btn.count()) === 0) return false; // M1 surface: already the graph
+  const mode = await page.evaluate((btnSel) => {
+    const b = document.querySelector(btnSel);
+    const root = document.querySelector(".darkforest-screen.m6");
+    return {
+      pressed: b ? b.getAttribute("aria-pressed") : null,
+      listViewAttr: root ? root.getAttribute("data-list-view") : null,
+    };
+  }, LIST_VIEW_SELECTOR);
+  const listShown = mode.pressed === "true" || mode.listViewAttr === "true";
+  if (listShown) await btn.click(); // REAL control: close the row view
+  await page.waitForFunction(({ btnSel }) => {
+    const b = document.querySelector(btnSel);
+    if (b && b.getAttribute("aria-pressed") === "true") return false;
+    const root = document.querySelector(".darkforest-screen.m6");
+    if (root && root.getAttribute("data-list-view") === "true") return false;
+    const c = document.querySelector("canvas.progressive-canvas");
+    if (!c) return false;
+    const cs = getComputedStyle(c);
+    const r = c.getBoundingClientRect();
+    return cs.visibility !== "hidden" && cs.display !== "none" && r.width > 0 && r.height > 0;
+  }, { btnSel: LIST_VIEW_SELECTOR }, { timeout: timeoutMs });
+  return true;
+}
+
+// M7: after a phase has restored the accessible row view, read back the REAL
+// restored surface so the verdict can prove it (never assume it): the List
+// control is PRESSED, the screen root is in list mode, an ACTUAL tree row is
+// laid out and visible (non-zero rect, not visibility:hidden/display:none),
+// and the graph canvas is HIDDEN by the row view (style.css
+// `.darkforest-screen.m6[data-list-view="true"] .progressive-canvas` ->
+// visibility:hidden). Read-only; returns the measured facts (nulls when a
+// control is absent). Shared by the parity and marquee phases.
+async function readRestoredSurface(page) {
+  return page.evaluate(() => {
+    const btn = document.querySelector('button[data-action="list-view"]');
+    const root = document.querySelector(".darkforest-screen.m6");
+    const canvas = document.querySelector("canvas.progressive-canvas");
+    let visibleRow = false;
+    const vw = window.innerWidth; const vh = window.innerHeight;
+    for (const el of document.querySelectorAll("[data-m2-id]")) {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      // M7: the restored visible treeitem must ACTUALLY intersect the viewport
+      // (a non-zero rect laid out off-screen is NOT a visible row).
+      if (r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none"
+          && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw) {
+        visibleRow = true;
+        break;
+      }
+    }
+    let canvasHidden = false;
+    if (canvas) {
+      const cs = getComputedStyle(canvas);
+      canvasHidden = cs.visibility === "hidden" || cs.display === "none" || canvas.hidden === true;
+    }
+    return {
+      listPressed: btn ? btn.getAttribute("aria-pressed") : null,
+      rootListView: root ? root.getAttribute("data-list-view") : null,
+      visibleRow,
+      canvasHidden,
+    };
+  });
 }
 
 async function pgBool(pg, query) {
@@ -744,37 +825,120 @@ async function phaseFixture({ server, pg, recorder, producerToken }) {
 // a live WebGL2 context with a resized drawing buffer and nonblank output —
 // webglCardCheck parity — plus the published GL hit rectangles).
 // ---------------------------------------------------------------------------
-async function phaseGlDomParity({ page, recorder }) {
-  const gl = await webglCardCheck(page).then(
-    (info) => ({ ok: true, info }),
-    (err) => ({ ok: false, error: String(err?.message ?? err).slice(0, 200) }),
-  );
-  const domIds = await domRowIds(page);
-  const hitsRaw = await page.evaluate(() => window.__dfHits ?? null);
-  let hits = [];
-  try { hits = hitsRaw ? JSON.parse(hitsRaw) : []; } catch { hits = []; }
-  const hitIds = hits.map((h) => String(h.id ?? ""));
-  const hitsCovered = hitIds.length > 0 && hitIds.every((id) => domIds.includes(id));
-  const tree = await page.evaluate(() => {
-    const treeEl = document.querySelector('[role="tree"]');
-    const items = [...document.querySelectorAll('[role="treeitem"]')];
-    return {
-      tree: !!treeEl,
-      items: items.length,
-      allLevel: items.every((el) => el.getAttribute("aria-level") !== null),
-      allIds: items.every((el) => el.getAttribute("data-m2-id") !== null),
-      selectedAttr: items.some((el) => el.hasAttribute("data-selected")),
-    };
-  });
-  const parity = hitsCovered && domIds.length >= hitIds.length
-    && tree.tree && tree.items === domIds.length && tree.allLevel && tree.allIds && tree.selectedAttr;
-  recorder.record("legacy-gl-dom-tree-parity", gl.ok && parity,
-    gl.ok
-      ? `WebGL2 active + nonblank composited pixels (${gl.info.distinct} distinct colors, ${gl.info.canvas}); ` +
+async function phaseGlDomParity({ page, recorder, runDir }) {
+  // F5/M7: the synchronized row view HIDES the canvas (visibility:hidden; the
+  // laid-out rect is kept for geometry only) while the List is open, so the
+  // composited pixel proof AND the published GL hit rects both require the
+  // VISIBLE graph. Coordination with browser.mjs's webglCardCheck contract:
+  // this phase drives the REAL List control into the graph FIRST, so
+  // webglCardCheck finds the List already closed (its M1 path — a pure pixel
+  // check, no internal toggle/restore) and the hit read below is genuinely
+  // fresh. The accessible List is restored in `finally` (the band-list phases
+  // that follow require it). Every parity assertion is preserved; the verdict
+  // additionally fails closed on a phase fault so the evidence id is always
+  // recorded.
+  const hasList = (await page.locator(LIST_VIEW_SELECTOR).count()) > 0;
+  // M7: the verdict is recorded ONCE in `finally` (core proof + the ACTUALLY
+  // measured surface restoration). The recorder's first verdict wins, so the
+  // restore facts must be part of that single record — never a second one.
+  let coreOk = false;
+  let coreEvidence = "parity phase did not complete";
+  try {
+    await enterVisibleGraph(page);
+    const graphFacts = hasList
+      ? "List row view closed via the REAL control; canvas computed visible + non-zero rect"
+      : "no List control on this surface; canvas rendered";
+    const gl = await webglCardCheck(page).then(
+      (info) => ({ ok: true, info }),
+      (err) => ({ ok: false, error: String(err?.message ?? err).slice(0, 200) }),
+    );
+    // M7: actual private synthetic visual proof — capture the successfully
+    // rendered VISIBLE graph BEFORE the List is restored in `finally` (the graph
+    // is still visible here). No UI mutation.
+    if (gl.ok) {
+      await page.screenshot({ path: path.join(runDir, "legacy-graph.png"), fullPage: false });
+    }
+    // Fresh published GL hit rects in the visible graph (bounded; the scene
+    // repaints on the mode switch — never read a stale window).
+    const hitsReady = await boundedWait(async () => {
+      const raw = await page.evaluate(() => window.__dfHits ?? null);
+      let h = [];
+      try { h = raw ? JSON.parse(raw) : []; } catch { h = []; }
+      // FRESH variant-3 publication: the visible graph scene republishes its
+      // REAL M6 typed cards (variant 3); the list/minimal path carries no
+      // variant field, so a variant-3 hit is the freshness signal (never stale).
+      return h.length > 0 && h.some((x) => x && Number(x.variant) === 3) ? h : false;
+    }, `fresh variant-3 GL hit rects published in the visible graph`, { timeoutMs: 10000 });
+    const hits = hitsReady.ok === true ? hitsReady.value : [];
+    const domIds = await domRowIds(page);
+    const hitIds = hits.map((h) => String(h.id ?? ""));
+    const hitsCovered = hitIds.length > 0 && hitIds.every((id) => domIds.includes(id));
+    // M7 strengthening: the REAL variant-3 card ids must be NONEMPTY, DISTINCT
+    // (no duplicate id), PLANNER-FREE (the variant>3.5 planner sentinel carries
+    // an EMPTY id and hitRects never publishes it — the variant===3 + nonempty-id
+    // filters are the explicit guard), and every one present in the accessible
+    // DOM band list. The original all-hit coverage and tree checks are kept.
+    const v3Ids = hits
+      .filter((h) => h && Number(h.variant) === 3)
+      .map((h) => String(h.id ?? ""))
+      .filter((id) => id.length > 0);
+    const v3Distinct = new Set(v3Ids).size === v3Ids.length;
+    const v3Covered = v3Ids.length > 0 && v3Distinct && v3Ids.every((id) => domIds.includes(id));
+    const tree = await page.evaluate(() => {
+      const treeEl = document.querySelector('[role="tree"]');
+      const items = [...document.querySelectorAll('[role="treeitem"]')];
+      return {
+        tree: !!treeEl,
+        items: items.length,
+        allLevel: items.every((el) => el.getAttribute("aria-level") !== null),
+        allIds: items.every((el) => el.getAttribute("data-m2-id") !== null),
+        // M7: EVERY treeitem exposes data-selected (not merely SOME) — the
+        // selection attribute is bound to every row.
+        selectedAttr: items.every((el) => el.hasAttribute("data-selected")),
+      };
+    });
+    // M7: DOM ids must be UNIQUE and NON-EMPTY (a meaningful coverage target),
+    // and EVERY published hit must be a real variant-3 card.
+    const domIdsUniqueNonEmpty = domIds.length > 0 && domIds.every((id) => id.length > 0)
+      && new Set(domIds).size === domIds.length;
+    const allHitsVariant3 = v3Ids.length === hits.length;
+    const parity = hitsCovered && v3Covered && allHitsVariant3 && domIdsUniqueNonEmpty
+      && domIds.length >= hitIds.length
+      && tree.tree && tree.items === domIds.length && tree.allLevel && tree.allIds && tree.selectedAttr;
+    coreOk = gl.ok && parity;
+    coreEvidence = gl.ok
+      ? `WebGL2 active + nonblank composited pixels on the VISIBLE graph (${graphFacts}) ` +
+        `(${gl.info.distinct} distinct colors, ${gl.info.canvas}); ` +
         `GL hit rects=${hitIds.length}, every hit id present in the DOM band list=${hitsCovered}; ` +
+        `variant-3 real ids=${v3Ids.length} distinct=${v3Distinct} (planner-free: variant==3 + nonempty id) covered-by-DOM=${v3Covered}; ` +
         `accessible tree: role=tree=${tree.tree}, treeitems=${tree.items} == DOM rows=${domIds.length}, ` +
         `aria-level on every row=${tree.allLevel}, data-m2-id on every row=${tree.allIds}`
-      : `WebGL2/pixel check failed: ${gl.error}`);
+      : `WebGL2/pixel check failed: ${gl.error}`;
+  } catch (err) {
+    coreOk = false;
+    coreEvidence = `parity phase fault (fail closed): ${String(err?.message ?? err).slice(0, 200)}`;
+  } finally {
+    // Restore the accessible List through the REAL control, verify the REAL
+    // restored surface, and record the verdict ONCE (first verdict wins). A
+    // restore fault is folded into the single recorded verdict — never silent.
+    let listFault = null; let restored = null;
+    try {
+      if (hasList) await ensureListViewOpen(page, { rowSelector: "[data-m2-id]", timeoutMs: 15000 });
+      restored = hasList ? await readRestoredSurface(page) : null;
+    } catch (err) {
+      listFault = `List restore fault: ${String(err?.message ?? err).slice(0, 200)}`;
+    }
+    // M7: a REAL List control is REQUIRED on this surface — no hasList=false
+    // success.
+    const restoreOk = listFault === null && hasList && restored !== null
+      && restored.listPressed === "true" && restored.rootListView === "true"
+      && restored.visibleRow === true && restored.canvasHidden === true;
+    const restorePart = restoreOk
+      ? `restored surface verified: List aria-pressed=${restored.listPressed}, root data-list-view=${restored.rootListView}, visible tree row=${restored.visibleRow}, canvas hidden=${restored.canvasHidden}`
+      : `RESTORE FAULT (fail closed): ${!hasList ? "no real List control on this M7 surface" : listFault ?? `unexpected surface (pressed=${restored?.listPressed} listMode=${restored?.rootListView} visibleRow=${restored?.visibleRow} canvasHidden=${restored?.canvasHidden})`}`;
+    recorder.record("legacy-gl-dom-tree-parity", coreOk && restoreOk,
+      `${coreEvidence}; ${restorePart}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1777,62 +1941,319 @@ async function phaseAnchorPins({ page, server, recorder, producerToken }) {
 // Phase 8: mouse marquee (marquee MODE button + drag over the GL hit rects —
 // M4Selection: picked SELECTABLE ROOTS only, bounded 32, ctrl adds).
 // ---------------------------------------------------------------------------
-async function phaseMarquee({ page, recorder }) {
-  const hitsRaw = await page.evaluate(() => window.__dfHits ?? null);
-  const hits = hitsRaw ? JSON.parse(hitsRaw) : [];
-  const rootHits = hits.filter((h) => String(h.id ?? "").startsWith("canvas:"));
-  if (rootHits.length < 2) {
-    recorder.record("legacy-marquee-mouse", false,
-      `need >= 2 drawn root cards for the marquee gesture (got ${rootHits.length})`);
-    return;
-  }
-  // Rectangle covering the first two root cards (canvas-relative CSS pixels),
-  // CLAMPED inside the canvas: pointerdown must land ON the canvas element
-  // for the marquee to start there (the canvas captures the gesture after).
-  const [a, b] = rootHits.slice(0, 2);
-  const canvasBox = await page.locator("canvas.progressive-canvas").boundingBox();
-  if (!canvasBox) {
-    recorder.record("legacy-marquee-mouse", false, "progressive canvas bounding box unavailable");
-    return;
-  }
-  const x1 = Math.max(1, Math.min(a.x, b.x) - 4);
-  const y1 = Math.max(1, Math.min(a.y, b.y) - 4);
-  const x2 = Math.min(canvasBox.width - 1, Math.max(a.x + a.w, b.x + b.w) + 4);
-  const y2 = Math.min(canvasBox.height - 1, Math.max(a.y + a.h, b.y + b.h) + 4);
-  // M6 navigation: the marquee MODE button rides the collapsible filter row.
-  await ensureFiltersOpen(page);
-  await page.click('button[data-action="marquee"]');
-  const modePressed = await page.evaluate(() =>
-    document.querySelector('button[data-action="marquee"]')?.getAttribute("aria-pressed"));
-  // M6: the canvas gesture is OUTSIDE the dialog — close it via the real
-  // Done AFTER the mode toggle (the pressed MODE state persists).
-  await ensureFiltersClosed(page);
-  const start = { x: canvasBox.x + x1, y: canvasBox.y + y1 };
-  const end = { x: canvasBox.x + x2, y: canvasBox.y + y2 };
-  await page.mouse.move(start.x, start.y);
-  await page.mouse.down();
-  await page.mouse.move(end.x, end.y, { steps: 6 });
-  // Live marquee rectangle while the gesture is held: the overlay is the
-  // .marquee-box element (data-marquee true/false), NOT a region attribute.
-  const liveRect = await boundedWait(async () => {
-    const v = await page.getAttribute(".marquee-box", "data-marquee");
-    return v === "true" ? true : false;
-  }, `the live marquee rectangle renders during the gesture`, { timeoutMs: 5000 });
-  await page.mouse.up();
-  // Expected set: drawn root cards intersecting the marquee rectangle.
-  const expected = rootHits
-    .filter((h) => h.x < x2 && h.x + h.w > x1 && h.y < y2 && h.y + h.h > y1)
-    .map((h) => String(h.id));
-  const selected = await boundedWait(async () => {
-    const sel = await page.evaluate(() =>
+async function phaseMarquee({ page, recorder, runDir }) {
+  // F5/M7 + review: the marquee gesture rides the VISIBLE graph canvas — the
+  // List view HIDES it (visibility:hidden), so pointer events never reach the
+  // canvas there (no live rectangle, no selection). ORDER (per review): the
+  // REAL marquee MODE toggle + filter-dialog close happen FIRST (settling the
+  // layout and the pressed mode), THEN we enter the visible graph and measure
+  // — the click geometry is NEVER acquired before the dialog/mode operations.
+  // We require a FRESH variant-3 __dfHits publication (the real M6 typed
+  // cards; the list/minimal path carries no variant field), >= 2 canvas: root
+  // hit slots fully ON-SCREEN, and — if that needs it — an actual zoom-out
+  // through the real zoom-out control toward ~65% (the discrete ladder
+  // 100/85/70/55/40 keeps the single real card design at every zoom). The
+  // start point is confirmed over the canvas via elementFromPoint and the
+  // rectangle is genuine/nondegenerate. EXACTLY the two intended selectable
+  // roots must end up selected (pinned per M4-K1); no phantom. Zoom is
+  // restored to 100% via the REAL reset control BEFORE the accessible List is
+  // restored; restore failures surface (no silent catch).
+  const hasList = (await page.locator(LIST_VIEW_SELECTOR).count()) > 0;
+  const readScale = async () => {
+    const s = await page.evaluate(() => {
+      const el = document.querySelector("[data-region='progressive']");
+      return el ? el.getAttribute("data-camera-scale") : null;
+    });
+    const n = s === null ? NaN : Number(s);
+    return Number.isFinite(n) ? n : NaN;
+  };
+  const readHits = async () => {
+    const raw = await page.evaluate(() => window.__dfHits ?? null);
+    let h = [];
+    try { h = raw ? JSON.parse(raw) : []; } catch { h = []; }
+    return h;
+  };
+  const variant3Roots = (hits) => hits.filter((h) => h && String(h.id ?? "").startsWith("canvas:")
+    && Number(h.variant) === 3 && Number.isFinite(h.x) && Number.isFinite(h.y)
+    && Number.isFinite(h.w) && Number.isFinite(h.h));
+  // M7: the verdict is recorded ONCE in `finally` (core proof + the ACTUALLY
+  // measured surface restoration). Early fail-closed exits route through
+  // `failClosed` so there is exactly ONE record per id (first verdict wins).
+  let coreOk = false;
+  let coreEvidence = "marquee phase did not complete";
+  const failClosed = (msg) => { coreOk = false; coreEvidence = msg; };
+  try {
+    // 1) REAL mode toggle + filter-dialog close FIRST (settles layout/mode).
+    await ensureFiltersOpen(page);
+    await page.click('button[data-action="marquee"]');
+    const modePressed = await page.evaluate(() =>
+      document.querySelector('button[data-action="marquee"]')?.getAttribute("aria-pressed"));
+    // M6: the canvas gesture is OUTSIDE the dialog — close it via the real
+    // Done AFTER the mode toggle (the pressed MODE state persists across the
+    // renderer switch: setM6ListView never touches marqueeModeVar).
+    await ensureFiltersClosed(page);
+    // 2) THEN enter the VISIBLE graph and measure (geometry acquired AFTER
+    //    the dialog/mode operations — never before).
+    await enterVisibleGraph(page);
+    const hitsReady = await boundedWait(async () => {
+      const h = await readHits();
+      // FRESH variant-3 publication (real M6 typed cards; the minimal/list
+      // path carries no variant field, so this is the freshness signal).
+      return h.length > 0 && h.some((x) => x && Number(x.variant) === 3) ? h : false;
+    }, `fresh variant-3 GL hit rects published in the visible graph`, { timeoutMs: 10000 });
+    if (hitsReady.ok !== true) {
+      failClosed(`initial fresh variant-3 __dfHits publication (ANY genuine card) did not succeed on the ` +
+        `visible graph — fail closed`);
+      return;
+    }
+    // Graph publication is VISIBLE ONLY: one root at 100% can be correct even
+    // though 2 are available after zoom-out — NO premature >= 2 return here.
+    // The strict >= 2 fully-onscreen threshold is enforced AFTER the bounded
+    // real zoom-out steps (and re-measurement), never before.
+    let rootHits = variant3Roots(hitsReady.value);
+    let canvasBox = await page.locator("canvas.progressive-canvas").boundingBox();
+    if (!canvasBox) {
+      failClosed("progressive canvas bounding box unavailable on the visible graph");
+      return;
+    }
+    const onScreen = (list) => list.filter((h) =>
+      h.x >= 0 && h.y >= 0 && h.x + h.w <= canvasBox.width && h.y + h.h <= canvasBox.height);
+    let screenRoots = onScreen(rootHits);
+    // 3) If necessary, an ACTUAL zoom-out through the real control toward
+    //    ~65% (discrete ladder 100/85/70/55). Bounded; the single real card
+    //    design is kept at every zoom (no icon-only/compact variants).
+    let zoomClicks = 0;
+    while (screenRoots.length < 2 && zoomClicks < 6) {
+      const scale = await readScale();
+      if (!Number.isFinite(scale) || scale <= 0.55 + 1e-6) break; // at/below the ~55% rung
+      await page.click('button[data-action="zoom-out"]'); // REAL user control
+      zoomClicks += 1;
+      const scaleLanded = await boundedWait(async () => {
+        const s = await readScale();
+        return Number.isFinite(s) && s < scale - 1e-6 ? true : false;
+      }, `the zoom-out landed (camera scale decreased)`, { timeoutMs: 5000 });
+      if (scaleLanded.ok !== true) {
+        failClosed(`zoom-out step ${zoomClicks} did not land (camera scale did not decrease from ${scale}) — ` +
+          `fail closed`);
+        return;
+      }
+      const fresh = await boundedWait(async () => {
+        const h = await readHits();
+        return h.length > 0 && h.some((x) => x && Number(x.variant) === 3) ? h : false;
+      }, `fresh variant-3 GL hit rects after the zoom-out`, { timeoutMs: 8000 });
+      rootHits = variant3Roots(fresh.ok === true ? fresh.value : []);
+      screenRoots = onScreen(rootHits);
+    }
+    // Re-read the canvas box AFTER the geometry changed (zoom settled) so the
+    // acquisition uses a fresh measure, then re-derive the on-screen roots.
+    const boxAfterZoom = await page.locator("canvas.progressive-canvas").boundingBox();
+    if (!boxAfterZoom) {
+      failClosed("progressive canvas bounding box unavailable after the zoom-out steps");
+      return;
+    }
+    canvasBox = boxAfterZoom;
+    screenRoots = onScreen(rootHits);
+    // STRICT final threshold (never loosened): >= 2 fully-onscreen, measurable
+    // variant-3 root slots.
+    if (screenRoots.length < 2) {
+      failClosed(`could not get >= 2 on-screen variant-3 root slots even after ${zoomClicks} real zoom-out step(s) ` +
+        `(on-screen=${screenRoots.length}, scale=${await readScale()}) — fail closed`);
+      return;
+    }
+    // Geometry freshness at the CURRENT scale BEFORE acquisition: the desktop
+    // card world width is 300 (M6GraphLayout Metrics.width; cardWidth is
+    // depth-independent on desktop) and the published hit width is
+    // card.width * camera.scale, so every on-screen root's h.w must agree with
+    // 300 * scale. A mismatch means a STALE publication (a different frame's
+    // camera) — never acquire (drag) with it.
+    const scaleForGeom = await readScale();
+    if (!Number.isFinite(scaleForGeom) || scaleForGeom <= 0) {
+      failClosed(`camera scale unreadable before acquisition (scale=${scaleForGeom}) — fail closed`);
+      return;
+    }
+    const expectedW = 300 * scaleForGeom;
+    const widthTol = Math.max(2, expectedW * 0.02);
+    const widthBad = screenRoots.filter((h) => Math.abs(h.w - expectedW) > widthTol);
+    if (widthBad.length > 0) {
+      failClosed(`published card widths disagree with 300*scale=${expectedW.toFixed(1)}±${widthTol.toFixed(1)} ` +
+        `(stale geometry: ${widthBad.length}/${screenRoots.length} off, e.g. w=${widthBad[0].w}) — fail closed`);
+      return;
+    }
+    // 4) EXACTLY two intended roots: the first y-consecutive pair of ON-SCREEN
+    //    variant-3 root cards whose tight rectangle (canvas-relative CSS
+    //    pixels, +4px, clamped inside the canvas) isolates EXACTLY those two
+    //    among ALL measured root hits (no phantom, incl. partially offscreen).
+    //    Every drawn canvas: root is a depth-0 conversation root, hence a valid
+    //    M4-K1 pin (conversation + displayed claim revision). Deterministic.
+    const sorted = [...screenRoots].sort((p, q) => p.y - q.y);
+    let chosen = null;
+    let x1 = 0; let y1 = 0; let x2 = 0; let y2 = 0;
+    let intended = [];
+    for (let i = 0; i + 1 < sorted.length; i += 1) {
+      const a = sorted[i];
+      const b = sorted[i + 1];
+      const px1 = Math.max(1, Math.min(a.x, b.x) - 4);
+      const py1 = Math.max(1, Math.min(a.y, b.y) - 4);
+      const px2 = Math.min(canvasBox.width - 1, Math.max(a.x + a.w, b.x + b.w) + 4);
+      const py2 = Math.min(canvasBox.height - 1, Math.max(a.y + a.h, b.y + b.h) + 4);
+      const inter = rootHits
+        .filter((h) => h.x < px2 && h.x + h.w > px1 && h.y < py2 && h.y + h.h > py1)
+        .map((h) => String(h.id));
+      if (inter.length === 2 && String(a.id) !== String(b.id)
+        && inter.includes(String(a.id)) && inter.includes(String(b.id))) {
+        chosen = [a, b];
+        x1 = px1; y1 = py1; x2 = px2; y2 = py2;
+        intended = [String(a.id), String(b.id)];
+        break;
+      }
+    }
+    if (!chosen) {
+      failClosed(`no consecutive pair of ${screenRoots.length} on-screen roots isolates EXACTLY two among the ` +
+        `${rootHits.length} measured root hits (fail closed, no phantom tolerance)`);
+      return;
+    }
+    // Genuine NONDEGENERATE gesture rectangle (positive area).
+    if (!(x2 > x1 && y2 > y1)) {
+      failClosed(`marquee rectangle is degenerate (x:[${x1},${x2}] y:[${y1},${y2}]) — fail closed`);
+      return;
+    }
+    const start = { x: canvasBox.x + x1, y: canvasBox.y + y1 };
+    const end = { x: canvasBox.x + x2, y: canvasBox.y + y2 };
+    // 5) Confirm the start point is genuinely OVER the canvas (elementFromPoint).
+    const startOverCanvas = await page.evaluate(({ px, py }) => {
+      const el = document.elementFromPoint(px, py);
+      const canvas = document.querySelector("canvas.progressive-canvas");
+      return !!el && !!canvas && el === canvas;
+    }, { px: start.x, py: start.y });
+    if (!startOverCanvas) {
+      failClosed(`marquee start (${Math.round(start.x)},${Math.round(start.y)}) is NOT over the canvas per elementFromPoint — fail closed`);
+      return;
+    }
+    // 6) Capture the PRE-DRAG selected set (the anchor-pins phase leaves one
+    //    pin). The marquee must NOT begin with the target pair already
+    //    selected — that would make the selection proof vacuous.
+    const preSel = await page.evaluate(() =>
       [...document.querySelectorAll('[data-m2-id][data-selected="true"]')].map((el) => el.getAttribute("data-m2-id")));
-    return sel.length === expected.length && expected.every((id) => sel.includes(id)) ? sel : false;
-  }, `marquee selects exactly the intersecting selectable roots`, { timeoutMs: 10000 });
-  recorder.record("legacy-marquee-mouse",
-    modePressed === "true" && liveRect.ok === true && selected.ok === true && expected.length >= 2,
-    `marquee mode aria-pressed=${modePressed}; live rectangle during the gesture=${liveRect.ok === true}; ` +
-    `selected=${selected.ok === true} (expected exactly the ${expected.length} intersecting drawn roots: ` +
-    `${expected.join(", ").slice(0, 120)})`);
+    const preDiffers = !(preSel.length === intended.length
+      && intended.every((id) => preSel.includes(id)) && preSel.every((id) => intended.includes(id)));
+    if (!preDiffers) {
+      failClosed(`the target pair is ALREADY selected before the drag (pre-selected=${JSON.stringify(preSel)}) — the selection proof would be vacuous — fail closed`);
+      return;
+    }
+    // The live rectangle must be INACTIVE before the gesture (gesture-scoped).
+    const inactiveBefore = await page.evaluate(() =>
+      !document.querySelector(".marquee-box[data-marquee='true']"));
+    if (!inactiveBefore) {
+      failClosed("a marquee rectangle is already ACTIVE before the drag starts — fail closed");
+      return;
+    }
+    // 6b) REAL drag with a LIVE genuine nondegenerate rectangle. The mouse is
+    //     ALWAYS released (finally) even if a step throws.
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    let liveRect;
+    try {
+      await page.mouse.move(end.x, end.y, { steps: 6 });
+      liveRect = await boundedWait(async () => {
+        const box = await page.evaluate(() => {
+          const el = document.querySelector(".marquee-box[data-marquee='true']");
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { w: r.width, h: r.height };
+        });
+        return box && box.w > 0 && box.h > 0 ? box : false;
+      }, `a genuine nondegenerate live marquee rectangle renders during the gesture`, { timeoutMs: 5000 });
+      // M7: actual private synthetic visual proof — capture WHILE the mouse is
+      // STILL HELD (live rectangle displayed). No UI mutation, no waits; the
+      // release happens in the `finally` below.
+      await page.screenshot({ path: path.join(runDir, "legacy-marquee-held.png"), fullPage: false });
+    } finally {
+      await page.mouse.up(); // ensure the mouse is released on EVERY path
+    }
+    // 7) The rectangle must be INACTIVE after release, and EXACTLY the two
+    //    intended DISTINCT roots selected (pinned per M4-K1) — no extras, no
+    //    duplicate id, not merely "includes". Folded into ONE bounded wait (the
+    //    existing 10s selection budget; no new budget) so the post-release DOM
+    //    update is race-safe.
+    const postDrag = await boundedWait(async () => {
+      const active = await page.evaluate(() =>
+        !!document.querySelector(".marquee-box[data-marquee='true']"));
+      if (active) return false; // still active — keep waiting (race-safe)
+      const sel = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-m2-id][data-selected="true"]')].map((el) => el.getAttribute("data-m2-id")));
+      const exact = sel.length === 2 && new Set(sel).size === 2
+        && intended.every((id) => sel.includes(id)) && sel.every((id) => intended.includes(id));
+      return exact ? sel : false;
+    }, `marquee inactive after release AND EXACTLY the two intended distinct roots selected (no extras)`, { timeoutMs: 10000 });
+    const selIds = postDrag.ok === true ? postDrag.value : [];
+    const selectionExact = postDrag.ok === true;
+    // M7: measure the live rectangle is INACTIVE after release (gesture-scoped)
+    // — a real measurement, single evaluate, no wait.
+    const inactiveAfter = await page.evaluate(() =>
+      !document.querySelector(".marquee-box[data-marquee='true']"));
+    // 8) Numeric drag facts + measured live rectangle for the record. Zoom is
+    //    restored to 100% and the List surface verified in `finally` BEFORE the
+    //    single verdict is recorded. Detail is kept under 2000 chars.
+    const rootWidthRatio = screenRoots.length > 0 && expectedW > 0
+      ? screenRoots[0].w / expectedW : NaN;
+    coreOk = modePressed === "true" && liveRect.ok === true && selectionExact && preDiffers
+      && inactiveBefore && inactiveAfter && intended.length === 2 && new Set(intended).size === 2;
+    coreEvidence =
+      `marquee on VISIBLE graph after real mode toggle + dialog close (List via REAL control): pressed=${modePressed}; ` +
+      `drag scale=${scaleForGeom}; rootW/(300*scale)=${Number.isFinite(rootWidthRatio) ? rootWidthRatio.toFixed(3) : "n/a"}; ` +
+      `drag (${Math.round(start.x)},${Math.round(start.y)})->(${Math.round(end.x)},${Math.round(end.y)}) canvas x:[${x1},${x2}] y:[${y1},${y2}]; ` +
+      `LIVE rect held=${liveRect.ok === true ? `${liveRect.value.w.toFixed(1)}x${liveRect.value.h.toFixed(1)}px @data-marquee=true` : "NOT rendered"}; ` +
+      `inactive before=${inactiveBefore} after=${inactiveAfter}; elementFromPoint=canvas:${startOverCanvas}; zoom-out steps=${zoomClicks}; ` +
+      `pre-selected=${preSel.length} ${JSON.stringify(preSel)} differs=${preDiffers}; ` +
+      `intended=${JSON.stringify(intended)}; selected(actual)=${JSON.stringify(selIds)} exact=${selectionExact}`;
+  } catch (err) {
+    coreOk = false;
+    coreEvidence = `marquee phase fault (fail closed): ${String(err?.message ?? err).slice(0, 200)}`;
+  } finally {
+    // Restore the REAL surface, verify it, and record the verdict ONCE (the
+    // recorder's first verdict wins, so the restore facts ride in this record).
+    // Zoom is restored BEFORE the List and the landing is checked at 1±0.01 EVEN
+    // when the phase never zoomed. A zoom-restore fault must NOT skip the List
+    // restore (separate guarded steps). NO silent restore faults: any failure is
+    // folded into the single recorded verdict.
+    let zoomFault = null; let zoomLandedOk = false; let finalScale = NaN;
+    try {
+      const s0 = await readScale();
+      finalScale = s0;
+      if (!Number.isFinite(s0) || Math.abs(s0 - 1.0) > 0.01) {
+        await page.click('button[data-action="zoom-reset"]'); // REAL control
+        const landed = await boundedWait(async () => {
+          const s = await readScale();
+          return Number.isFinite(s) && Math.abs(s - 1.0) <= 0.01 ? true : false;
+        }, `zoom restored to 100% via the real reset control`, { timeoutMs: 8000 });
+        zoomLandedOk = landed.ok === true;
+        finalScale = await readScale();
+      } else {
+        zoomLandedOk = true; // already at 100% — no zoom was needed
+      }
+    } catch (err) {
+      zoomFault = `zoom restore fault: ${String(err?.message ?? err).slice(0, 200)}`;
+    }
+    let listFault = null; let restored = null;
+    try {
+      if (hasList) await ensureListViewOpen(page, { rowSelector: "[data-m2-id]", timeoutMs: 15000 });
+      restored = hasList ? await readRestoredSurface(page) : null;
+    } catch (err) {
+      listFault = `List restore fault: ${String(err?.message ?? err).slice(0, 200)}`;
+    }
+    // M7: finalScale must ALSO be finite within 1±0.01 (not just the landing
+    // wait), and a REAL List control is REQUIRED (no hasList=false success).
+    const zoomLandedFinal = Number.isFinite(finalScale) && Math.abs(finalScale - 1.0) <= 0.01;
+    const restoreOk = zoomFault === null && listFault === null && zoomLandedOk === true
+      && zoomLandedFinal && hasList && restored !== null
+      && restored.listPressed === "true" && restored.rootListView === "true"
+      && restored.visibleRow === true && restored.canvasHidden === true;
+    const restorePart = restoreOk
+      ? `restored surface verified: camera landed at 100% (scale=${finalScale.toFixed(3)}), List aria-pressed=${restored.listPressed}, root data-list-view=${restored.rootListView}, visible tree row=${restored.visibleRow}, canvas hidden=${restored.canvasHidden}`
+      : `RESTORE FAULT (fail closed): ${!hasList ? "no real List control on this M7 surface" : zoomFault ?? listFault ?? `unexpected surface (pressed=${restored?.listPressed} listMode=${restored?.rootListView} visibleRow=${restored?.visibleRow} canvasHidden=${restored?.canvasHidden} zoomLanded=${zoomLandedOk} finalScale=${finalScale})`}`;
+    recorder.record("legacy-marquee-mouse", coreOk && restoreOk,
+      `${coreEvidence}; ${restorePart}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2703,7 +3124,7 @@ async function phaseRevokePurgeFocus({ page, server, pg, recorder }) {
 // repoRoot is accepted for dispatcher-signature parity (this case spawns no
 // child process; the Python reporter belongs to the ingest case).
 // ---------------------------------------------------------------------------
-export async function runLegacyCase({ server, pg, browser, contexts, recorder, repoRoot, producerToken }) {
+export async function runLegacyCase({ server, pg, browser, contexts, recorder, repoRoot, producerToken, runDir }) {
   validatedRunOrigin(server);
   if (typeof producerToken !== "string" || producerToken.length === 0
       || producerToken.length > 512 || /[\r\n]/.test(producerToken)) {
@@ -2721,7 +3142,7 @@ export async function runLegacyCase({ server, pg, browser, contexts, recorder, r
   contexts.push(ctx);
   const page = await openM2App(ctx, server, { initScript: legacyCaptureInitScript() });
 
-  await phaseGlDomParity({ page, recorder });
+  await phaseGlDomParity({ page, recorder, runDir });
   await phaseReplayLate({ server, pg, recorder, producerToken });
   await phaseSearch({ page, server, recorder, producerToken });
   await phaseWorkspaceFilter({ page, server, recorder });
@@ -2731,7 +3152,7 @@ export async function runLegacyCase({ server, pg, browser, contexts, recorder, r
   await phaseSummaryReset({ page, recorder });
   await phaseKeyboardZoom({ page, server, recorder });
   await phaseAnchorPins({ page, server, recorder, producerToken });
-  await phaseMarquee({ page, recorder });
+  await phaseMarquee({ page, recorder, runDir });
   await phaseFoldsViewPrivate({ page, browser, server, contexts, recorder, producerToken });
   await phaseMobileTouch({ browser, server, contexts, recorder });
   await phaseThemes({ page, recorder });

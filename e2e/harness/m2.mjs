@@ -1178,15 +1178,71 @@ export async function canvasCenter(page) {
   });
 }
 
+// Stable drag START point: a point INSIDE the progressive region whose
+// topmost element is NOT a row ([data-m2-id]) AND that belongs to the region.
+// A drag that begins ON a row can lose its captured target when that row
+// UNMOUNTS mid-gesture (the window refetch / a server patch replaces the row)
+// — the observed partial "+24" drag. Two further constraints make the FIRST
+// grab move safe: (1) the point must be >= MARGIN (32px) INSIDE the region AND
+// viewport edges, so the first 24px grab move — which happens BEFORE pointer
+// capture is set — stays inside both; a start near an edge would let the
+// pointer leave the region before capture and the region would never see the
+// threshold-crossing move (the fatal down-pan -24). (2) The search is
+// CENTER-OUT (clamped region centre first, then outward along the centre line,
+// which crosses the 8px inter-row gaps), favouring points far from every edge
+// over the old top-down rr.y+2 scan. The camera input is attached to the
+// REGION div, so a pointerdown on the blank still arms the pan (bubbles to the
+// region, captured past DragThresholdPx). Falls back to the canvas centre when
+// no safe blank point exists (graph mode, where the canvas is the top element).
+async function stableDragStart(page) {
+  const pt = await page.evaluate(() => {
+    const region = document.querySelector("[data-region='progressive']");
+    if (!region) return null;
+    const rr = region.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const MARGIN = 32;
+    const x0 = Math.max(rr.x, 0) + MARGIN;
+    const x1 = Math.min(rr.x + rr.width, vw) - MARGIN;
+    const y0 = Math.max(rr.y, 0) + MARGIN;
+    const y1 = Math.min(rr.y + rr.height, vh) - MARGIN;
+    if (x1 <= x0 || y1 <= y0) return null; // too small for a safe start
+    const isRow = (el) => !!(el && el.closest && el.closest("[data-m2-id]"));
+    // A candidate is valid iff it is inside the safe box, the topmost element
+    // at that point EXISTS and BELONGS TO the region (region or a descendant —
+    // never an overlapping outside panel), and is NOT a row.
+    const valid = (x, y) => {
+      if (x < x0 || x > x1 || y < y0 || y > y1) return false;
+      const el = document.elementFromPoint(x, y);
+      return el !== null && region.contains(el) && !isRow(el);
+    };
+    // Centre-out: clamp the region centre into the safe box, then search
+    // OUTWARD from it (the vertical centre line crosses the inter-row gaps).
+    const ccx = Math.min(Math.max(rr.x + rr.width / 2, x0), x1);
+    const ccy = Math.min(Math.max(rr.y + rr.height / 2, y0), y1);
+    if (valid(ccx, ccy)) return { x: ccx, y: ccy };
+    const maxOff = Math.max(ccy - y0, y1 - ccy);
+    for (let off = 4; off <= maxOff; off += 4) {
+      if (valid(ccx, ccy - off)) return { x: ccx, y: ccy - off };
+      if (valid(ccx, ccy + off)) return { x: ccx, y: ccy + off };
+    }
+    return null; // no safe blank point found
+  });
+  if (pt !== null) return pt;
+  return canvasCenter(page); // fallback (graph mode / no region)
+}
+
 // Grab-pan drag over the CANVAS as ONE real gesture. Per-chunk settling was
 // removed: ~150 chunks x a 360ms settle (plus mouse steps each) alone cost
 // ~190s and breached the 300s case budget. Instead a SMALL in-canvas move
 // engages the app's grab threshold/capture; once the pointer is captured the
 // app tracks it, so the remaining travel uses LARGER captured steps (few, big
 // moves). Real pointer input throughout; the caller settles on the observable
-// window-boundary change (settleCamera), NOT per few rows.
+// window-boundary change (settleCamera), NOT per few rows. The default start
+// is a STABLE blank point (stableDragStart) — never a row that could unmount
+// mid-gesture and lose the captured target.
 export async function dragPan(page, dy, { steps = 8, x = null, y = null } = {}) {
-  const c = x === null ? await canvasCenter(page) : { x, y };
+  const c = x === null ? await stableDragStart(page) : { x, y };
   const px = x ?? c.x;
   const py = y ?? c.y;
   const sign = dy < 0 ? -1 : 1;
@@ -1209,9 +1265,163 @@ export async function dragPan(page, dy, { steps = 8, x = null, y = null } = {}) 
   await page.mouse.up();
 }
 
+// Safe diagnostic snapshot for the stall/error paths — NO arbitrary waits (one
+// synchronous region-probe read): sampled progress (recent worldTop + per-chunk
+// deltas), the REAL generation/anchor, and the window origin + visible range
+// from the region probe (data-window-origin-y / data-visible-slots).
+async function gestureDiag(page, samples) {
+  const d = await page.evaluate(() => {
+    const el = document.querySelector("[data-region='progressive']");
+    if (!el) return null;
+    const ds = el.dataset;
+    const num = (v) => (v === undefined ? null : Number(v));
+    return {
+      generation: ds.generation ?? null,
+      anchor: ds.anchor ?? null,
+      worldTop: num(ds.worldTop),
+      originY: num(ds.windowOriginY),
+      visible: ds.visibleSlots ?? null,
+      scale: num(ds.cameraScale),
+    };
+  });
+  const fmt = (v) => (typeof v === "number" ? v.toFixed(1) : String(v));
+  const tail = (samples || [])
+    .slice(-6)
+    .map((s) => `${fmt(s.worldTop)}(d=${fmt(s.delta)})`)
+    .join(",");
+  return `diag{gen=${d?.generation ?? "?"},anchor=${d?.anchor ?? "?"},worldTop=${fmt(d?.worldTop)},originY=${fmt(d?.originY)},visible=${d?.visible ?? "?"},scale=${fmt(d?.scale)},progress=[${tail}]}`;
+}
+
+// Real MIDDLE-BUTTON drag for dragPanRows. ForestCameraInput arms the middle
+// button (e.button==1) with IMMEDIATE setPointerCapture on pointerdown
+// (ForestCameraInput.scala:322) + preventDefault — no text selection, no click,
+// no browser middle-click auto-scroll, and NO DragThresholdPx gate: the FIRST
+// move already pans (Camera.panBy by the per-move client delta), and capture is
+// held from down, so it survives the pointer leaving the element OR a row
+// unmounting mid-gesture. This is the reliable pan gesture — the left-button
+// drag only ARMS on down and captures PAST the threshold, the unstable capture
+// behind the r1 +24 / R2 worldTop=15656 tiny-step stalls. Because capture is
+// taken at down, even a large past-top overtravel that leaves the region keeps
+// panning. Real pointer travel; the caller measures the actual motion.
+async function middleDragPan(page, dy, { x = null, y = null, steps = 6 } = {}) {
+  const total = Math.abs(dy);
+  if (total < 0.5) return;
+  const c = x === null ? await stableDragStart(page) : { x, y };
+  const px = x ?? c.x;
+  const py = y ?? c.y;
+  const sign = dy < 0 ? -1 : 1;
+  await page.mouse.move(px, py);
+  await page.mouse.down({ button: "middle" }); // IMMEDIATE capture + preventDefault
+  // Nontrivial REAL steps: a few large captured increments. Capture is already
+  // held at down, so travel past the region edge still pans.
+  const stepCount = Math.max(1, Math.min(steps, Math.ceil(total / 240)));
+  const stepDy = (total * sign) / stepCount;
+  for (let i = 1; i <= stepCount; i++) {
+    await page.mouse.move(px, py + stepDy * i);
+  }
+  await page.mouse.up({ button: "middle" }); // onPanEnd -> maybeRefetchWindow
+}
+
 // Drag until worldTop advances by `rows` rows (80 world px per row).
+// F5 LIST-mode reliability: pan is CLAMPED to the current window's slot
+// extent (ForestApp contentBounds), and a single long drag saturates at that
+// extent because the extension refetch (onPanEnd -> maybeRefetchWindow)
+// commits only ASYNCHRONOUSLY. Chunk the travel into <=25-row sub-drags and
+// track ACTUAL worldTop (the ground truth) toward the target; after a sub-drag
+// whose worldTop advance falls short of its pointer travel implies, WAIT
+// (bounded; REAL generation/anchor probes via awaitWindowCommit — never an
+// arbitrary sleep) for the extension refetch to commit before continuing. This
+// preserves the caller's "N rows == N*80 world px" semantics (the bidirectional
+// traversal) without per-chunk artificial settling. A consecutive-stall cap
+// fails closed instead of burning the gesture budget on a saturated window.
 export async function dragPanRows(page, rows, { x = null, y = null } = {}) {
-  await dragPan(page, -rows * 80, { x, y }); // drag up reveals content below
+  if (Math.abs(rows) < 0.5) return;
+  const startProbe = await cameraProbes(page);
+  const s = (startProbe?.cameraScale ?? 1) || 1;
+  // A NEGATIVE row count INTENTIONALLY drives past the top: pan is content-
+  // clamped at worldTop 0, so the target is max(0, start + rows*80/scale) —
+  // NEVER a negative world target (unreachable; it would only stall). The
+  // traversal's dragPanRows(-300) therefore clears to the EXACT clamp (0) —
+  // the genuine clamp proof — starting from whatever worldTop the probe reads
+  // (0 at the top). Positive counts still advance down-content by rows*80 px.
+  const target = Math.max(0, (startProbe?.worldTop ?? 0) + (rows * 80) / s);
+  const samples = []; // sampled progress (worldTop, chunk delta) for stall diagnostics
+  let stalled = 0;
+  for (let g = 0; g < 60; g++) {
+    const before = await cameraProbes(page); // full probe (generation/anchor + worldTop)
+    const cur = before?.worldTop ?? 0;
+    const delta = target - cur; // remaining world px
+    if (Math.abs(delta) < 0.5) {
+      // Intentionally-past-top gesture (target clamped to 0): VALIDATE the
+      // clamp PINNED worldTop to EXACTLY zero (the final chunk overtravelled
+      // past 0 and was clamped back) — not merely "close to" zero.
+      if (target === 0 && Math.abs(cur) > 0.01) {
+        throw new Error(`dragPanRows: past-top clamp did not pin worldTop to exact zero (worldTop ${cur}). ${await gestureDiag(page, samples)}`);
+      }
+      return;
+    }
+    // Sub-threshold remainder: the middle-button drag has NO threshold, but a
+    // chunk below ~8px of pointer travel would be a TRIVIAL drag step — finish
+    // the last few world px with the EXACT wheel pan instead (worldTop +=
+    // deltaY/scale). This keeps every REAL drag step nontrivial and the
+    // convergence deterministic; it is what lets an upward traversal reach the
+    // exact clamp (0) instead of stalling on sub-threshold remainder.
+    if (Math.abs(delta) * s < 8) {
+      await wheelPan(page, delta * s);
+      await settleCamera(page);
+      samples.push({ worldTop: (await cameraProbes(page)).worldTop ?? 0, delta });
+      continue;
+    }
+    // Chunk the remaining world delta into <=25-row pieces; pointer travel =
+    // worldDelta * scale (panBy moves the world by pointerDelta/scale). Sign:
+    // a positive world delta (down) drags UP (negative dy).
+    const isLastChunk = Math.abs(delta) <= 25 * 80;
+    let chunkWorld = Math.sign(delta) * Math.min(Math.abs(delta), 25 * 80);
+    // Intentionally-past-top gesture (target clamped to 0): the FINAL upward
+    // chunk must OVERSHOOT the clamp by >=80 world px so the clamp is genuinely
+    // EXERCISED (worldTop is driven below 0 and pinned back), not merely landed
+    // on. The convergence check at the top of the loop then validates the exact
+    // zero. (A clamp-shortened move is not a stall — see `reached` below.)
+    if (target === 0 && delta < 0 && isLastChunk) {
+      chunkWorld = delta - 80;
+    }
+    await middleDragPan(page, -chunkWorld * s, { x, y }); // REAL middle-button drag up reveals content below
+    await settleCamera(page);
+    const after = (await cameraProbes(page)).worldTop ?? 0;
+    const moved = Math.abs(after - cur); // ACTUAL motion of this real drag (measured each invocation)
+    samples.push({ worldTop: after, delta: chunkWorld });
+    // Reached the target (incl. the clamp pin after overtravel): do NOT count
+    // the clamp-shortened move as a stall — the loop's top delta check returns
+    // (and validates the exact zero for the past-top case).
+    const reached = Math.abs(target - after) < 0.5;
+    if (!reached && moved < Math.abs(chunkWorld) * 0.5) {
+      // Saturated at the current window extent: wait for the refetch commit.
+      stalled += 1;
+      if (stalled > 10) {
+        throw new Error(`dragPanRows: stalled at worldTop=${cur} ` +
+          `(target=${target}, rows=${rows}, chunk=${chunkWorld}) — window extent saturated, ` +
+          `no refetch committed. ${await gestureDiag(page, samples)}`);
+      }
+      // The drag's onPanEnd (and its camera publishes' onViewportChanged) already
+      // request the extension refetch — wait (bounded, REAL generation/anchor
+      // probes) for it to commit before the next real drag.
+      const committed = await awaitWindowCommit(page, before, { timeoutMs: 5000 });
+      if (!committed) {
+        // Extension did not commit: combine a REAL wheel chunk (onViewportChanged
+        // -> maybeRefetchWindow) to RE-REQUEST it. The wheel nudges EXTENSION
+        // only — the genuine MOTION stays the REAL (middle-button) drag above,
+        // never a wheel substitute.
+        await wheelPan(page, Math.sign(delta) * Math.min(Math.abs(delta) * s, 800));
+        await settleCamera(page);
+      }
+    } else {
+      stalled = 0;
+    }
+  }
+  const fin = (await cameraProbes(page)).worldTop ?? 0;
+  if (Math.abs(fin - target) >= 0.5) {
+    throw new Error(`dragPanRows: could not advance ${rows} rows (worldTop ${fin}, target ${target}). ${await gestureDiag(page, samples)}`);
+  }
 }
 
 export async function wheelAt(page, deltaX, deltaY, { x = null, y = null, ctrl = false } = {}) {
@@ -1270,6 +1480,34 @@ export async function settleCamera(page, { timeoutMs = 10000, pollMs = 120 } = {
   throw new Error("settleCamera: camera did not converge within timeout");
 }
 
+// Bounded WINDOW-COMMIT wait. The region's data-generation advances whenever a
+// re-watch COMMITs (new window rows land). Under F5 LIST mode pan is CLAMPED
+// to the current window's slot extent (ForestApp contentBounds =
+// [windowOriginY, windowOriginY+(count-1)*pitch]); the extension refetch
+// (onPanEnd -> maybeRefetchWindow) commits ASYNCHRONOUSLY, so a gesture that
+// saturates at the current extent cannot advance further until that refetch
+// commits. This helper waits (bounded; polls the REAL generation/anchor probes
+// — never an arbitrary sleep) for the generation to advance past
+// `before.generation` OR the anchor to change. Returns whether a commit was
+// observed. Fail-closed: a timeout returns false and the caller's convergence
+// check still throws.
+export async function awaitWindowCommit(page, before, { timeoutMs = 5000, pollMs = 100 } = {}) {
+  if (before === null || before === undefined) return false;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const p = await cameraProbes(page);
+    if (p !== null) {
+      const genAdvanced = p.generation !== null && before.generation !== null
+        && Number(p.generation) > Number(before.generation);
+      const anchorChanged = p.anchor !== null && before.anchor !== null
+        && p.anchor !== before.anchor;
+      if (genAdvanced || anchorChanged) return true;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  return false;
+}
+
 // Chunked REAL drags to an exact worldTop target (converges by measuring
 // worldTop after each gesture). Target must be within [0, contentHeight]
 // (pan is content-clamped). Scale-aware: Camera.panBy moves the world by
@@ -1279,25 +1517,57 @@ export async function settleCamera(page, { timeoutMs = 10000, pollMs = 120 } = {
 // observed 3.18px stall) — finish with the exact wheel pan instead
 // (worldTop += deltaY/scale; wheel position is irrelevant to panBy and the
 // camera scale is preserved). No sleeps: every step settles on live probes.
+// F5 LIST-mode reliability: pan is clamped to the current window slot extent,
+// so a gesture that does NOT move worldTop toward the target has saturated at
+// that extent. The extension refetch commits asynchronously (onPanEnd), so on a
+// stalled gesture we WAIT (bounded; REAL generation/anchor probes via
+// awaitWindowCommit) for that commit before the next gesture — the window then
+// grows and the next chunk advances. A consecutive-stall cap fails closed
+// instead of burning the gesture budget against a saturated window.
 export async function panToExactWorldTop(page, target, { maxGestures = 40 } = {}) {
+  let prev = null; // { probe, delta } recorded after the previous gesture
+  let stalled = 0;
+  const samples = []; // sampled progress (worldTop, chunk delta) for stall diagnostics
   for (let g = 0; g < maxGestures; g++) {
     const p = await settleCamera(page);
-    const w = p.worldTop;
-    const delta = target - w;
+    const delta = target - p.worldTop;
     if (Math.abs(delta) < 0.5) return p;
-    const scale = p.cameraScale ?? 1;
-    if (Math.abs(delta) * scale < 8) {
-      // Sub-threshold for a reliable drag: exact wheel pan (scale preserved).
-      await wheelPan(page, delta * scale);
-      continue;
+    // Progress check against the PREVIOUS gesture: if worldTop did not close on
+    // the target, the last gesture saturated at the window extent — wait for
+    // the extension refetch to commit (bounded, REAL probes) before gesturing
+    // again. The commit grows the window so the next chunk has room to advance.
+    if (prev !== null) {
+      const closed = Math.abs(prev.delta) - Math.abs(delta);
+      if (closed < 0.5) {
+        stalled += 1;
+        if (stalled > 10) {
+          throw new Error(`panToExactWorldTop: stalled at worldTop=${p.worldTop} ` +
+            `(target=${target}) — window extent saturated and no refetch committed. ` +
+            (await gestureDiag(page, samples)));
+        }
+        await awaitWindowCommit(page, prev.probe, { timeoutMs: 5000 });
+      } else {
+        stalled = 0;
+      }
     }
-    const chunk = Math.min(300, Math.abs(delta));
-    const dy = (delta > 0 ? -chunk : chunk) * scale; // scale-aware pointer travel
-    await dragPan(page, dy, { steps: 4 });
+    const scale = p.cameraScale ?? 1;
+    // REAL wheel-pan chunks (reliable: onWheel preventDefault + camera pan, and
+    // the camera publish fires onViewportChanged -> maybeRefetchWindow for the
+    // extension). NO far-offscreen pointer motion / threshold-gated capture to
+    // depend on. wheel deltaY = worldDelta * scale (worldTop += deltaY/scale).
+    // Chunk to <=1600px of wheel travel but NEVER overshoot the exact target
+    // (the final chunk is the exact remainder), settling each chunk.
+    const wheelNeeded = delta * scale;
+    const wheelChunk = Math.sign(wheelNeeded) * Math.min(Math.abs(wheelNeeded), 1600);
+    await wheelPan(page, wheelChunk);
+    await settleCamera(page);
+    samples.push({ worldTop: (await cameraProbes(page)).worldTop ?? 0, delta: wheelChunk / scale });
+    prev = { probe: p, delta };
   }
   const p = await settleCamera(page);
   if (Math.abs(p.worldTop - target) >= 0.5) {
-    throw new Error(`panToExactWorldTop: could not reach ${target} (at ${p.worldTop})`);
+    throw new Error(`panToExactWorldTop: could not reach ${target} (at ${p.worldTop}). ` +
+      (await gestureDiag(page, samples)));
   }
   return p;
 }
@@ -1306,7 +1576,13 @@ export async function panToExactWorldTop(page, target, { maxGestures = 40 } = {}
 // GL / pixel helpers.
 // ---------------------------------------------------------------------------
 
-export const GL_CLEAR_BG = [10, 18, 13]; // ProgressiveScene clearColor * 255
+// ProgressiveScene clear color * 255. VERIFIED against the active palette: the
+// default is Forest (ForestApp m4PaletteVar = Var(Palette.Forest)), whose
+// M4Palette.glColors(Forest).clear = (0.04,0.07,0.05) -> (10,18,13); themeColors
+// stays None (ForestApp calls setPalette, NEVER setTheme), so palette.clear is
+// the live clearColor. The sample threshold of 12 absorbs GL float->8bit
+// round/truncate drift (<=1 per channel).
+export const GL_CLEAR_BG = [10, 18, 13];
 
 export async function canvasShot(page) {
   const el = page.locator("canvas.progressive-canvas");
@@ -1450,7 +1726,152 @@ export async function clippedEdgeEvidence(page, {
   });
   const scaleX = geom.cssW / (geom.bufW / geom.dpr);
   const scaleY = geom.cssH / (geom.bufH / geom.dpr);
-  const shot = await canvasShot(page);
+  // --- REAL LIST-mode GL FRAMEBUFFER capture (bounded temporary observer) ---
+  // The compact-slot edge proof needs the canvas's OWN rendered pixels. Under
+  // F5 LIST mode the progressive canvas is `visibility:hidden` (the List
+  // REPLACES the graph), the WebGL2 context has NO preserveDrawingBuffer and
+  // drawing is ON DEMAND — a settled buffer is cleared after compositing and
+  // el.screenshot() would capture the OVERLAPPING DOM band list (contaminated).
+  // Instead we observe the ACTUAL rendered GL framebuffer in the SAME frame as
+  // the draw (the only valid read window; e2e/m7/fold-paint.mjs precedent): a
+  // bounded observer wraps the canvas INSTANCE's gl.drawArraysInstanced (counts
+  // every draw, calls the native EXACTLY once) and window.requestAnimationFrame;
+  // after the app's draw callback in that SAME rAF turn — before compositing
+  // discards the buffer — it snapshots canvas.toDataURL() IFF the frame is at
+  // the snapped target. A real tiny wheel pan AWAY then BACK to the exact
+  // snapped target forces fresh on-demand draws (requestProgressiveDraw has NO
+  // visibility gate — LIST mode draws the compact 80px slots via m6DrawSlots
+  // even while hidden; onWheel preventDefault means the wheel pans the camera,
+  // never the band list). The observer restores the EXACT original
+  // own/prototype state. NO product hooks, NO DOM/CSS manipulation, NO fake
+  // events. A missing read FAILS CLOSED; the evidence source is recorded.
+  const camScale = (await cameraProbes(page))?.cameraScale ?? 1;
+  await page.evaluate(({ target, tol }) => {
+    const canvas = document.querySelector("canvas.progressive-canvas");
+    const gl = canvas ? canvas.getContext("webgl2") : null;
+    if (!gl) {
+      window.__dfEdgeProbe = { error: "no webgl2 context on progressive canvas", getCaptured: () => null, restore: () => {} };
+      return;
+    }
+    const hadOwnDraw = Object.prototype.hasOwnProperty.call(gl, "drawArraysInstanced");
+    const origDraw = gl.drawArraysInstanced;
+    const origRaf = window.requestAnimationFrame;
+    let draws = 0;
+    let lastDraws = draws;
+    let captured = null;
+    const readWorldTop = () => {
+      const r = document.querySelector("[data-region='progressive']");
+      if (!r) return null;
+      const v = r.getAttribute("data-world-top");
+      return v === null || v === "" ? null : Number(v);
+    };
+    // Wrap the INSTANCE method: count every draw, call the native EXACTLY once.
+    gl.drawArraysInstanced = function (...args) {
+      draws += 1;
+      return origDraw.apply(this, args);
+    };
+    // Same-frame capture: after the app's rAF callback (the scene draw) runs,
+    // if draws advanced AND the frame sits at the snapped target, snapshot the
+    // framebuffer via toDataURL BEFORE compositing discards it.
+    window.requestAnimationFrame = function (cb) {
+      return origRaf.call(window, function (t) {
+        const r = cb(t);
+        try {
+          if (draws !== lastDraws) {
+            lastDraws = draws;
+            if (captured === null) {
+              const wt = readWorldTop();
+              if (wt !== null && Math.abs(wt - target) < tol) {
+                captured = { dataUrl: canvas.toDataURL("image/png"), worldTop: wt };
+              }
+            }
+          }
+        } catch (e) { /* capture fault: fail closed (captured stays null) */ }
+        return r;
+      });
+    };
+    window.__dfEdgeProbe = {
+      getCaptured: () => captured,
+      error: null,
+      restore: () => {
+        window.requestAnimationFrame = origRaf;
+        if (hadOwnDraw) gl.drawArraysInstanced = origDraw;
+        else delete gl.drawArraysInstanced; // drop the own prop -> prototype again
+      },
+    };
+  }, { target: snapped, tol: 0.5 });
+  // Real tiny wheel pan AWAY then BACK to the exact snapped target. The
+  // settleCamera between the two guarantees the away camera state is processed
+  // (no coalescing to a no-op), so the BACK pan is a genuine camera change that
+  // redraws AT the target — the frame the observer captures. Real input only;
+  // bounded waits. The observer is torn down in a finally so a fault ANYWHERE
+  // in the gesture/wait window can never LEAK the wrapped rAF / GL method into
+  // later checks.
+  const awayWorld = 6; // world px away from target (> tol) so the away frame is never captured
+  let capturedInfo = null;
+  let observerError = null;
+  let awayWorldTop = null;
+  try {
+    await wheelPan(page, -awayWorld * camScale);
+    await settleCamera(page);
+    // OBSERVE the AWAY state: the wheel pan must GENUINELY move worldTop off
+    // the target, so the away frame is off-target and the BACK pan is a real
+    // camera change that redraws AT the target (the captured frame).
+    awayWorldTop = (await cameraProbes(page))?.worldTop ?? null;
+    await wheelPan(page, awayWorld * camScale);
+    // Bounded wait for the at-target framebuffer capture + Live phase + valid
+    // hit geometry (the scene must be live and publishing real hit rects).
+    const edgeDeadline = Date.now() + 8000;
+    while (Date.now() < edgeDeadline) {
+      const p = await cameraProbes(page);
+      const probe = await page.evaluate(() =>
+        window.__dfEdgeProbe
+          ? { captured: window.__dfEdgeProbe.getCaptured(), error: window.__dfEdgeProbe.error ?? null }
+          : null);
+      const hits = await hitRects(page);
+      if (probe !== null && probe.error !== null) { observerError = probe.error; break; }
+      if (probe !== null && probe.captured !== null && p !== null
+          && p.phase === "live" && hits.length > 0) {
+        capturedInfo = probe.captured;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  } finally {
+    // Restore the EXACT original own/prototype state (always, even on fault).
+    await page.evaluate(() => {
+      if (window.__dfEdgeProbe) {
+        try { window.__dfEdgeProbe.restore(); } catch (e) { /* best effort */ }
+        delete window.__dfEdgeProbe;
+      }
+    });
+  }
+  const evidenceSource =
+    "list-mode GL framebuffer via bounded same-frame draw observer " +
+    "(instance gl.drawArraysInstanced wrapped, native called once; " +
+    "canvas.toDataURL snapshotted in the draw's own rAF turn; restored)";
+  // FAIL CLOSED if the away/back were not genuinely observed: the AWAY pan
+  // must have moved worldTop off the target, AND the at-target capture (BACK)
+  // must have been obtained. Without both, the framebuffer read did not
+  // witness a real away-and-back redraw at the target.
+  const awayExpected = snapped - awayWorld;
+  const awayObserved = awayWorldTop !== null && Math.abs(awayWorldTop - awayExpected) < 2;
+  const backObserved = capturedInfo !== null && typeof capturedInfo.dataUrl === "string";
+  if (!awayObserved || !backObserved) {
+    return {
+      ok: false,
+      error: "list-mode GL framebuffer away/back not observed " +
+        `(away worldTop=${awayWorldTop ?? "null"} expected≈${awayExpected}±2, ` +
+        `back at-target captured=${backObserved}` +
+        (observerError !== null ? `; observer error=${observerError}` : "") +
+        `) — compact-slot edge pixels cannot be proven non-invasively`,
+      evidenceSource,
+      clipped: false, edgeFill: 0, edgeNonBg: 0, edgeTotal: 0,
+      gap: { nonBg: 0, total: 0, clean: false },
+      parentOutside: null,
+    };
+  }
+  const shot = Buffer.from(capturedInfo.dataUrl.split(",")[1] ?? "", "base64");
   const { decodePng, sampleRegion } = await import("./png.mjs");
   const pix = decodePng(shot);
   const sx = pix.width / geom.cssW;
@@ -1467,6 +1888,7 @@ export async function clippedEdgeEvidence(page, {
     GL_CLEAR_BG, { threshold: 12 });
   const out = {
     ok: true,
+    evidenceSource,
     clipped: edge.nonBg >= minEdgeFill,
     edgeFill: edge.nonBg / Math.max(1, edge.total),
     edgeNonBg: edge.nonBg,
