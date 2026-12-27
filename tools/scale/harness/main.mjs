@@ -892,6 +892,16 @@ async function measurePageViewState(page, expectedMode, { timeoutMs = 10000 } = 
     const list = document.querySelector(".band-list");
     const actuallyVisible = (el) => {
       if (el === null) return false;
+      // F5: a REPLACED canvas keeps a REAL laid-out rect (position:absolute;
+      // inset:0) while `visibility:hidden`, so geometry ALONE is NOT proof of
+      // visibility — a rect-only read would false-positive the hidden canvas
+      // as the genuine gesture surface. Check COMPUTED visibility/display
+      // FIRST (visibility is inherited, so an ancestor-hidden surface is
+      // caught too), then normal geometry. Pure style/layout read — no
+      // forcing, no synthetic state, no hidden clicks.
+      const cs = getComputedStyle(el);
+      if (cs.display === "none") return false;
+      if (cs.visibility === "hidden" || cs.visibility === "collapse") return false;
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     };

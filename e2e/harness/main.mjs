@@ -677,9 +677,63 @@ async function caseClaimRace(contexts) {
   await waitUntil(async () => /someone else claimed/i.test(await noticeText(benPage)),
     "ben sees the visible conflict notice", { timeoutMs: jitter(15000) });
   const benConflictNotice = await noticeText(benPage);
+  // M7 F13 (additive, same frozen id): the conflict notice must ALSO carry
+  // the actionable "Refresh selection" re-pin hint (Model.outcomeNotice),
+  // the notice element must be REAL visible, in-viewport and UNCLIPPED, and
+  // after the response settles the existing Refresh selection control must
+  // be visible/enabled with its exact label. One real case screenshot under
+  // runDir (page pixels only — no tokens/cookies; sanitized measurements
+  // recorded in the detail). No new real actions: read-only probes + one
+  // screenshot; every prior assertion and the race/barrier/SQL checks below
+  // are untouched.
+  const benRefreshHint = /refresh selection/i.test(benConflictNotice);
+  await benPage.waitForTimeout(300); // bounded settle after the result frame
+  const noticeGeom = await benPage.evaluate(() => {
+    const el = document.querySelector(".notice:not(.m2-notice)");
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return {
+      visible: r.width > 0 && r.height > 0
+        && !el.hasAttribute("hidden")
+        && style.display !== "none" && style.visibility !== "hidden",
+      inViewport: r.top >= 0 && r.bottom <= window.innerHeight
+        && r.left >= 0 && r.right <= window.innerWidth,
+      unclipped: el.scrollWidth <= el.clientWidth + 1
+        && el.scrollHeight <= el.clientHeight + 1,
+      rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+      viewport: { w: window.innerWidth, h: window.innerHeight },
+    };
+  });
+  const noticeGeomOk = !!noticeGeom && noticeGeom.visible && noticeGeom.inViewport
+    && noticeGeom.unclipped;
+  const refreshCtl = await benPage.evaluate(() => {
+    const el = document.querySelector('[data-action="refresh-selection"]');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {
+      visible: r.width > 0 && r.height > 0 && !el.hasAttribute("hidden")
+        && getComputedStyle(el).display !== "none" && getComputedStyle(el).visibility !== "hidden",
+      enabled: !el.disabled,
+      label: (el.textContent ?? "").trim(),
+    };
+  });
+  const refreshCtlOk = !!refreshCtl && refreshCtl.visible && refreshCtl.enabled
+    && refreshCtl.label === "Refresh selection";
+  let f13Shot = "screenshot unavailable";
+  try {
+    const shotPath = path.join(runDir, "m7-conflict-ben.png");
+    fs.writeFileSync(shotPath, await benPage.screenshot({ fullPage: false }));
+    f13Shot = `screenshot=${shotPath}`;
+  } catch (err) {
+    f13Shot = `screenshot unavailable: ${String(err?.message ?? err).slice(0, 80)}`;
+  }
   recorder.record("race-commit-ben-conflict-visible",
-    /someone else claimed/i.test(benConflictNotice),
-    `ben notice='${benConflictNotice}'`);
+    /someone else claimed/i.test(benConflictNotice)
+      && benRefreshHint && noticeGeomOk && refreshCtlOk,
+    `ben notice='${benConflictNotice}' refreshHint=${benRefreshHint} ` +
+    `noticeGeom=${JSON.stringify(noticeGeom)} noticeGeomOk=${noticeGeomOk} ` +
+    `refreshCtl=${JSON.stringify(refreshCtl)} refreshCtlOk=${refreshCtlOk} ${f13Shot}`);
   await waitUntil(async () => (await historyRowCount(benPage)) === 3,
     "ben sees the 3 authorized history rows after the conflict",
     { timeoutMs: jitter(15000) });

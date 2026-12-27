@@ -364,6 +364,11 @@ final class M6Window:
         snapMatched == matchedIds && snapStage == stage &&
         snapPalette == palette && snapWidth == width && snapMobile == mobile &&
         topInset == lastTopInset &&
+        // M7 combined-r1: an ACTUAL representation change (the REAL rows'
+        // aggregateRuns flips) is NEVER held — changed rows must not hide
+        // under the frozen pose.
+        rows.exists(_.aggregateRuns.isDefined) ==
+          lastRows.exists(_.aggregateRuns.isDefined) &&
         (rows == lastRows || lastShapeKey.contains(
           M6Window.shapeKeyOf(rows, topInset, mobile, width, matchedIds)))
       if holdOk then
@@ -530,6 +535,15 @@ final class M6Window:
     // ---- REAL CHANGE (first draw, data/window reflow, or visual state) ----
     forcePush = false
     val rowsChanged = hasSnapshot && lastResult.isDefined && rows != lastRows
+    // M7 combined-r1: an ACTUAL aggregate <-> individual REPRESENTATION
+    // change, read from the REAL rows' `aggregateRuns` — NEVER the
+    // requested stage (rows arrive late). A representation transition is a
+    // WHOLESALE target change: the frame must lay out the DETERMINISTIC
+    // CANONICAL target (previousY = Map.empty, no retained-geometry reuse,
+    // no stale anchor/pin compensation) — akin an explicit applied fold.
+    val reprChanged = rowsChanged && rows.nonEmpty && lastRows.nonEmpty &&
+      rows.exists(_.aggregateRuns.isDefined) !=
+        lastRows.exists(_.aggregateRuns.isDefined)
     val atTop = -camera.offsetY <= 1.0
     // DELIBERATE INDIVIDUAL FOLD TOGGLE (H6/H8): the original keeps the
     // folded node STATIONARY on screen, even at the top. H8: the fold-set
@@ -631,10 +645,14 @@ final class M6Window:
     val animateFold =
       intentApplied && intentExplicit && flippedIds.nonEmpty &&
         !reducedMotion && !unrelatedChange
-    val deferMotionRefresh = settling && shapeSame && !unrelatedChange &&
-      !intentApplied && !animateFold
+    val deferMotionRefresh = settling && shapeSame && !reprChanged &&
+      !unrelatedChange && !intentApplied && !animateFold
     // MAC-R1: an aggregate/geometry-mode change drops the clicked pin.
-    if stage != snapStage || mobile != snapMobile then pinnedFoldAnchor = None
+    // M7 combined-r1: an ACTUAL representation change (real rows'
+    // aggregateRuns flips) drops it too — a pin carried over from the
+    // other representation would fight the canonical target.
+    if stage != snapStage || mobile != snapMobile || reprChanged then
+      pinnedFoldAnchor = None
     // M7: an in-flight motion is interrupted by ANY structural change
     // that is not a new safe explicit fold (a reversal restarts from the
     // latest painted pose instead); settle to the exact target at once.
@@ -661,6 +679,12 @@ final class M6Window:
     val anchorId: Option[String] =
       foldAnchor match
         case Some(t) => Some(t)
+        case None if reprChanged =>
+          // M7 combined-r1: a representation change gets NO generic reflow
+          // compensation — the painted and result geometries are DIFFERENT
+          // representations; a delta across them is meaningless (the stale
+          // anchor/pin fight). The pin is dropped above as well.
+          None
         case None =>
           // MAC-R1: the durable clicked pin (anchor ID, not camera coords)
           // survives later non-user structural updates while still placed;
@@ -695,8 +719,11 @@ final class M6Window:
     // for motion.start, exact target after) are untouched below.
     val explicitFoldApplied =
       intentApplied || appliedToggle.isDefined || pendingApplied.isDefined
+    // M7 combined-r1: an ACTUAL representation change lays out the
+    // DETERMINISTIC CANONICAL target too (previousY = Map.empty,
+    // independent of lastPreviousYLocal) — akin an explicit applied fold.
     val previousY =
-      if explicitFoldApplied then Map.empty[String, Double]
+      if explicitFoldApplied || reprChanged then Map.empty[String, Double]
       else lastPreviousYLocal
     val result = M6GraphScene.build(
       records = rows,
@@ -709,8 +736,11 @@ final class M6Window:
       matchedIds = matchedIds, // NEVER derived from selection/multi
       // MAC-R1: same shape => reuse the prior geometry VERBATIM (layout
       // not rerun, no relaxation); cards/curves/folds still rebuild from
-      // the fresh records (new styles/metadata).
-      retainedLayout = if shapeSame then lastResult.map(_.geometry) else None,
+      // the fresh records (new styles/metadata). M7 combined-r1: a
+      // representation change NEVER reuses the retained geometry — the
+      // canonical target layout must be laid out FRESH.
+      retainedLayout =
+        if shapeSame && !reprChanged then lastResult.map(_.geometry) else None,
       // [M7-NEW-TREE-WEBGL]: the optional planner card (renderer-built at
       // the existing topInset). Shape-gated layout reuse is UNAFFECTED —
       // the planner is a separate card, never geometry/bounds/counts/ids.

@@ -413,12 +413,21 @@ export class RafMotionSampler {
       const rows = [...document.querySelectorAll("[data-m2-id]")];
       // M7/F5 GENUINE-SURFACE fact: the progressive canvas must be ACTUALLY
       // VISIBLE for graph-mode gestures (the full-height List REPLACES the
-      // graph while open). REAL layout read only — no forcing.
+      // graph while open). VISIBILITY-AWARE: under F5 a replaced canvas keeps
+      // a REAL laid-out rect (position:absolute; inset:0) while
+      // `visibility:hidden`, so a rect-only read would FALSE-POSITIVE it as
+      // the gesture surface. Check COMPUTED visibility/display FIRST
+      // (visibility is inherited, so an ancestor-hidden canvas is caught too),
+      // then normal geometry. Pure style/layout read — no forcing, no
+      // synthetic state, no dispatched events.
       const canvas = document.querySelector("canvas.progressive-canvas");
       let canvasVisible = false;
       if (canvas !== null) {
+        const cs = getComputedStyle(canvas);
         const cr = canvas.getBoundingClientRect();
-        canvasVisible = cr.width > 0 && cr.height > 0;
+        canvasVisible = cs.display !== "none"
+          && cs.visibility !== "hidden" && cs.visibility !== "collapse"
+          && cr.width > 0 && cr.height > 0;
       }
       return {
         phase: d.phase ?? null, // ACTUAL readiness: the app's projection phase

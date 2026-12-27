@@ -130,6 +130,7 @@ const FULL_LIST_ROWS = 70;
 const FINISHED_HIDDEN_ROWS = 32;
 const FAILED_SCOPED_ROWS = 2; // 1 fixture failed root (r4) + 1 stock (n-oak-a)
 const SELECTED_HISTORY_MIN_ROWS = 3; // r1 carries 10 distinct rows; bounded floor
+const HISTORY_DETAILS_ROWS = 8; // r1: exactly 8 of 10 rows carry safe scalar pairs (metadata/create carry none)
 const MIN_FULLY_VISIBLE_ROWS = 5; // F5/F16: 5+ fully visible rows @1280x720
 const ROWS_BELOW_TOOLBAR_GAP_MAX = 160; // toolbar bottom -> first row top (px)
 const MOBILE_TOP_LIMIT = 350; // F17/18: graph + List top before y=350
@@ -150,11 +151,12 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const CANONICAL_CONVERSATION_RE = /^canvas:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // aria-expanded is legitimate ONLY on real disclosure branches (sources
-// statically verified in browser/src): treeitem rows (fold state), <summary>
-// elements, the per-row fold button, and these data-action buttons.
+// statically verified in browser/src): treeitem rows + the per-row fold
+// button (visibility+agreement rules), <summary> elements, and these
+// data-action buttons.
 const BRANCH_DATA_ACTIONS = Object.freeze([
   "filters", "history-guide", "toggle-details", "toggle-details-narrow",
-  "toggle-branches", "fold",
+  "toggle-branches", "open-planner",
 ]);
 
 const m7Err = (msg) => new Error(`usability: ${msg}`);
@@ -210,7 +212,9 @@ async function focusedRowId(page) {
 
 async function selectedIdOf(page) {
   return page.evaluate(() => {
-    const el = document.querySelector("[data-selected='true']");
+    // Scoped like F3: ONLY real rows carry BOTH attributes — the bare
+    // [data-selected='true'] also matches Plant/M1 surfaces.
+    const el = document.querySelector("[data-m2-id][data-selected='true']");
     return el ? el.getAttribute("data-m2-id") : null;
   });
 }
@@ -342,20 +346,53 @@ async function listGeometry(page) {
 }
 
 /** aria-expanded discipline (F11): every element carrying aria-expanded must
- *  be a real disclosure branch — treeitem, <summary>, or an allowlisted
- *  data-action button. Unexpected carriers are recorded (fail-closed). */
+ *  be a REAL disclosure branch — a treeitem with a genuinely foldable, visible
+ *  fold toggle (leaves must NOT carry it, even "false"), a <summary>, or an
+ *  allowlisted data-action button (open-planner additionally iff its
+ *  aria-controls target is a real mounted panel). Unexpected carriers are
+ *  recorded (fail-closed). */
 async function ariaExpandedCarriers(page) {
   return page.evaluate((allowed) => {
+    const visible = (el) =>
+      !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
     return [...document.querySelectorAll("[aria-expanded]")].map((el) => {
       const action = el.getAttribute("data-action") ?? "";
       const role = el.getAttribute("role") ?? "";
       const tag = el.tagName;
-      const legitimate = role === "treeitem" || tag === "SUMMARY" || allowed.includes(action);
-      return {
-        tag, role, action,
-        text: (el.textContent ?? "").trim().slice(0, 40),
-        legitimate,
-      };
+      const expanded = el.getAttribute("aria-expanded");
+      const rowId = el.hasAttribute("data-m2-id") ? el.getAttribute("data-m2-id") : null;
+      // treeitem: the visible fold button must exist AND its aria-expanded
+      // must AGREE with the row's (real agreement, never a hidden pair).
+      let foldVisible = null;
+      let foldMatch = null;
+      if (role === "treeitem") {
+        const fold = el.querySelector("button.fold");
+        foldVisible = visible(fold);
+        foldMatch = foldVisible && (fold.getAttribute("aria-expanded") === expanded);
+      }
+      // action=fold: legitimate ONLY as an actual visible fold button that
+      // AGREES with its treeitem row — never hidden, never mismatched.
+      let foldCarrierOk = null;
+      if (action === "fold") {
+        const row = el.closest("[data-m2-id]");
+        const wrap = el.closest(".fold-control");
+        foldCarrierOk = tag === "BUTTON" && visible(el) && visible(wrap)
+          && !!row && row.getAttribute("role") === "treeitem"
+          && row.getAttribute("aria-expanded") === expanded;
+      }
+      const ctl = el.getAttribute("aria-controls");
+      const ctlMounted = typeof ctl === "string" && ctl.length > 0
+        && document.getElementById(ctl) !== null;
+      // open-planner: NEVER null-accepted — a nonempty, really mounted
+      // aria-controls target AND a real button element.
+      const ctlOk = action === "open-planner" ? ctlMounted : (ctl === null || ctlMounted);
+      const legitimate = tag === "SUMMARY"
+        || (role === "treeitem" && foldVisible === true && foldMatch === true)
+        || (action === "fold"
+            ? foldCarrierOk === true
+            : allowed.includes(action) && (action !== "open-planner" || (tag === "BUTTON" && ctlOk)));
+      return { tag, role, action, expanded, rowId, foldVisible, foldMatch, foldCarrierOk, ctlOk,
+        text: (el.textContent ?? "").trim().slice(0, 40), legitimate };
     });
   }, BRANCH_DATA_ACTIONS);
 }
@@ -440,10 +477,10 @@ export async function runUsability({
   // LITERAL recorder.record calls below run ONCE at finalize (first verdict
   // wins in report.mjs Recorder).
   const facts = new Map(M7_USABILITY_EVIDENCE_IDS.map((id) => [id, { ok: true, details: [] }]));
-  const note = (id, ok, detail) => {
+  const note = (id, ok, detail, detailLimit = 300) => {
     const entry = facts.get(id);
     entry.ok = entry.ok && !!ok;
-    entry.details.push(`${ok ? "OK" : "FAIL"} ${clip(detail)}`);
+    entry.details.push(`${ok ? "OK" : "FAIL"} ${clip(detail, detailLimit)}`);
   };
   const noteAll = (ok, detail) => {
     for (const id of M7_USABILITY_EVIDENCE_IDS) note(id, ok, detail);
@@ -709,11 +746,201 @@ export async function runUsability({
       const ownerOk = claimOk && rf?.owner === "ana";
       const carriers = await ariaExpandedCarriers(anaPage);
       const unexpected = carriers.filter((c) => !c.legitimate);
+      // F11: the initial root row AND its fold control must both report
+      // aria-expanded="true" BEFORE any fold interaction.
+      const rootInit = await anaPage.evaluate((id) => {
+        const r = document.querySelector(`[data-m2-id="${id}"]`);
+        const f = r ? r.querySelector("button.fold") : null;
+        return {
+          rowExp: r ? r.getAttribute("aria-expanded") : null,
+          foldExp: f ? f.getAttribute("aria-expanded") : null,
+        };
+      }, fixture.selectedId);
+      const rootInitOk = rootInit.rowExp === "true" && rootInit.foldExp === "true";
+      // F11: EVERY mounted true branch verified with the REAL visible fold
+      // toggle (flip closed + restore open) — r2 mounted root + session:r1-s3.
+      const foldChecks = [];
+      const trueBranches = carriers.filter((c) => c.role === "treeitem"
+        && c.expanded === "true" && c.foldVisible === true && c.rowId !== null);
+      for (const c of trueBranches) {
+        const row = anaPage.locator(`[data-m2-id="${c.rowId}"]`);
+        const fold = row.locator("button.fold");
+        try {
+          // Positive checks: treeitem + visible fold button must AGREE at
+          // click time (never a hidden or mismatched carrier).
+          const agree = await anaPage.evaluate((id) => {
+            const r = document.querySelector(`[data-m2-id="${id}"]`);
+            const f = r ? r.querySelector("button.fold") : null;
+            return !!r && r.getAttribute("role") === "treeitem" && !!f
+              && !!(f.offsetWidth || f.offsetHeight || f.getClientRects().length)
+              && f.getAttribute("aria-expanded") === r.getAttribute("aria-expanded");
+          }, c.rowId);
+          if (!agree) {
+            foldChecks.push({ rowId: c.rowId, flipped: false, restored: false,
+              fault: "treeitem+fold disagree" });
+            continue;
+          }
+          await fold.click();
+          const flipped = await boundedWait(async () => {
+            const v = await row.getAttribute("aria-expanded");
+            return v === "false" ? v : false;
+          }, `fold toggle closes branch ${c.rowId}`, { timeoutMs: 6000 });
+          await fold.click();
+          const restored = await boundedWait(async () => {
+            const v = await row.getAttribute("aria-expanded");
+            return v === "true" ? v : false;
+          }, `fold toggle restores branch ${c.rowId}`, { timeoutMs: 6000 });
+          foldChecks.push({ rowId: c.rowId, flipped: flipped.ok, restored: restored.ok });
+        } catch (err) {
+          foldChecks.push({ rowId: c.rowId, flipped: false, restored: false,
+            fault: clip(errDetail(err), 80) });
+        }
+      }
+      // BOTH mounted true branches tested (>= 2, every one covered).
+      const foldOk = trueBranches.length >= 2
+        && foldChecks.length === trueBranches.length
+        && foldChecks.every((f) => f.flipped && f.restored);
+      // F11 root confirmation: the ORIGINAL fixture root closes/reopens with
+      // a live WS generation advance AND known direct children
+      // disappearing/reappearing — never an optimistic toggle alone.
+      // The root triple runs at a TALL viewport (1280x1000): at the 1280x720
+      // F5 floor the ~7-row virtual window can NEVER mount r1's last direct
+      // child simultaneously (first subtree = 8 rows incl. the nested pair).
+      // The EXACT desktop viewport is restored in finally with the list
+      // re-mounted before any later phase runs.
+      // Automatic reflow baseline: geom was sampled at the EXACT desktop
+      // 1280x720 before any interaction. Common scope: the finally gate
+      // compares the restored mounted count against it.
+      const initialMounted = geom.rows.length;
+      const rootFold = { rowId: fixture.selectedId, diag: { initial720: rootInit } };
+      try {
+        // The product-side List viewport invalidation re-slices
+        // automatically on resize — no nudges.
+        rootFold.initialMounted = initialMounted;
+        await anaPage.setViewportSize({ width: 1280, height: 1000 });
+        const row = anaPage.locator(`[data-m2-id="${fixture.selectedId}"]`);
+        const fold = row.locator("button.fold");
+        // generation + phase live ONLY on [data-region="progressive"]
+        // (ForestApp progressiveRegion) — never on .band-list.
+        const stateOf = () => anaPage.evaluate((id) => {
+          const r = document.querySelector(`[data-m2-id="${id}"]`);
+          const f = r ? r.querySelector("button.fold") : null;
+          const region = document.querySelector('[data-region="progressive"]');
+          return {
+            rowExpanded: r ? r.getAttribute("aria-expanded") : null,
+            foldExpanded: f ? f.getAttribute("aria-expanded") : null,
+            gen: region ? (region.getAttribute("data-generation") ?? "") : null,
+            phase: region ? (region.getAttribute("data-phase") ?? "") : null,
+            ids: [...document.querySelectorAll("[data-m2-id]")].map((e) => e.getAttribute("data-m2-id")),
+          };
+        }, fixture.selectedId);
+        // The quick branch flip-pairs above can leave a PENDING generation:
+        // settle on live phase + nonempty gen + the original fixture root
+        // fully restored (known direct children mounted, row expanded "true")
+        // — never accept a previous in-flight read.
+        const knownChildren = (fixture.nodes ?? [])
+          .filter((n) => n.parent === fixture.selectedId)
+          .map((n) => n.id);
+        rootFold.knownChildren = knownChildren.length;
+        // Brief sanitized diagnostics: viewport, gen/phase, branch states,
+        // mounted count + known-5 presence — recorded at every stage
+        // INCLUDING failure.
+        const snapshot = (known) => anaPage.evaluate(([id, k]) => {
+          const r = document.querySelector(`[data-m2-id="${id}"]`);
+          const f = r ? r.querySelector("button.fold") : null;
+          const region = document.querySelector('[data-region="progressive"]');
+          const ids = [...document.querySelectorAll("[data-m2-id]")].map((e) => e.getAttribute("data-m2-id"));
+          return {
+            vw: window.innerWidth, vh: window.innerHeight,
+            gen: region ? (region.getAttribute("data-generation") ?? "") : null,
+            phase: region ? (region.getAttribute("data-phase") ?? "") : null,
+            rowExp: r ? r.getAttribute("aria-expanded") : null,
+            foldExp: f ? f.getAttribute("aria-expanded") : null,
+            mounted: ids.length,
+            known: k.filter((cid) => ids.includes(cid)).length,
+          };
+        }, [fixture.selectedId, known]);
+        // The quick branch flip-pairs above can leave a PENDING generation:
+        // settle on live phase + nonempty gen + root row AND fold control
+        // expanded + all known direct children mounted — never accept a
+        // previous in-flight read.
+        const settled0 = await boundedWait(async () => {
+          const s = await stateOf();
+          return s.phase === "live" && s.gen !== null && s.gen.length > 0
+            && s.rowExpanded === "true" && s.foldExpanded === "true"
+            && s.ids.length > initialMounted
+            && knownChildren.length > 0
+            && knownChildren.every((cid) => s.ids.includes(cid)) ? s.gen : false;
+        }, "automatic 1280x1000 reflow: live gen + root restored + more mounted + five children", { timeoutMs: 10000 });
+        rootFold.diag.settle = await snapshot(knownChildren);
+        const gen0 = settled0.ok ? settled0.value : null;
+        rootFold.gen0 = gen0;
+        if (gen0 === null) {
+          rootFold.fault = "root not restored / region not live before root fold";
+        } else {
+          await fold.click();
+          const closed = await boundedWait(async () => {
+            const s = await stateOf();
+            return s.rowExpanded === "false" && s.foldExpanded === "false"
+              && s.phase === "live" && s.gen !== null && s.gen.length > 0 && s.gen !== gen0
+              && knownChildren.length > 0
+              && knownChildren.every((cid) => !s.ids.includes(cid)) ? s.gen : false;
+          }, "root fold closed: row+fold false, children gone, live gen advanced", { timeoutMs: 8000 });
+          rootFold.diag.closed = await snapshot(knownChildren);
+          rootFold.closedShot = closed.ok === true ? await shot(anaPage, "root-fold-closed") : null;
+          const gen1 = closed.ok ? closed.value : null;
+          await fold.click();
+          const reopened = await boundedWait(async () => {
+            const s = await stateOf();
+            return s.rowExpanded === "true" && s.foldExpanded === "true"
+              && s.phase === "live" && s.gen !== null && s.gen.length > 0 && s.gen !== gen1
+              && knownChildren.length > 0
+              && knownChildren.every((cid) => s.ids.includes(cid)) ? s.gen : false;
+          }, "root fold reopened: row+fold true, children back, live gen advanced", { timeoutMs: 8000 });
+          rootFold.diag.reopened = await snapshot(knownChildren);
+          rootFold.reopenedShot = reopened.ok === true ? await shot(anaPage, "root-fold-reopened") : null;
+          rootFold.closed = closed.ok === true;
+          rootFold.reopened = reopened.ok === true;
+          rootFold.gen = `${gen0}->${closed.ok ? closed.value : "?"}->${reopened.ok ? reopened.value : "?"}`;
+        }
+        rootFold.diag.last = await snapshot(knownChildren);
+      } catch (err) {
+        rootFold.fault = clip(errDetail(err), 80);
+      } finally {
+        // Restore the EXACT desktop viewport; the product-side invalidation
+        // must re-slice automatically back to the initial mounted count.
+        // DEMAND the bounded wait's real .ok — a false verdict is a fault.
+        try {
+          await anaPage.setViewportSize({
+            width: DESKTOP_VIEWPORT.width, height: DESKTOP_VIEWPORT.height });
+          const restoredWait = await boundedWait(async () => {
+            const r = await anaPage.evaluate(([w, h]) => ({
+              ok: window.innerWidth === w && window.innerHeight === h,
+              ids: [...document.querySelectorAll("[data-m2-id]")].map((e) => e.getAttribute("data-m2-id")),
+            }), [DESKTOP_VIEWPORT.width, DESKTOP_VIEWPORT.height]);
+            return r.ok && r.ids.length === initialMounted ? r.ids.length : false;
+          }, "exact 1280x720 restored + automatic re-slice to initial mounted count", { timeoutMs: 10000 });
+          rootFold.restoredCount = restoredWait.ok === true ? restoredWait.value : null;
+          if (restoredWait.ok !== true) {
+            rootFold.restoreFault = clip(JSON.stringify(restoredWait.error ?? "restore wait not ok"), 80);
+          }
+        } catch (err) {
+          rootFold.restoreFault = clip(errDetail(err), 80);
+        }
+      }
+      // Fixture structural plan: R1 carries EXACTLY 5 direct children.
+      const rootFoldOk = rootInitOk && foldOk && rootFold.closed === true
+        && rootFold.reopened === true && rootFold.knownChildren === 5
+        && rootFold.diag.settle?.vw === 1280 && rootFold.diag.settle?.vh === 1000
+        && rootFold.restoreFault === undefined;
       note("m7-list-content",
-        namedTree && headingOk && statusOk && ariaOk && roleOk && ownerOk && unexpected.length === 0,
+        namedTree && headingOk && statusOk && ariaOk && roleOk && ownerOk
+        && unexpected.length === 0 && foldOk && rootFoldOk,
+        `rootFold=${JSON.stringify(rootFold)} ` +
         `namedTree=${namedTree} trees=${JSON.stringify(geom.trees)} row=${JSON.stringify(rf)} ` +
         `carriers=${carriers.length} unexpected=${JSON.stringify(unexpected)} ` +
-        `shot=${await shot(anaPage, "list-content-after")}`);
+        `foldChecks=${JSON.stringify(foldChecks)} ` +
+        `shot=${await shot(anaPage, "list-content-after")}`, 2300);
     }
   } catch (err) {
     note("m7-list-content", false, `phase fault: ${clip(errDetail(err))}`);
@@ -782,21 +1009,35 @@ export async function runUsability({
           title: (r.querySelector(".history-row-title")?.textContent ?? "").trim(),
           time: (r.querySelector(".history-row-time")?.textContent ?? "").trim(),
           summary: (r.querySelector(".history-details-summary")?.getAttribute("aria-label") ?? "").trim(),
+          hasDetails: !!r.querySelector(".history-details-summary"),
         }));
+        const withDetails = rows.filter((r) => r.hasDetails);
+        const actions = withDetails.map((r) => {
+          const m = /Recorded details for (.+) at \d{1,2}:\d{2}/.exec(r.summary);
+          return m ? m[1] : null;
+        });
         return {
           count: rows.length,
           bad: rows.filter((r) => !r.title || !/\d{1,2}:\d{2}/.test(r.time) || !r.kindText).slice(0, 5),
-          // F14: event/time-specific accessible name on every details summary.
-          badSummary: rows.filter((r) => !/Recorded details for .+ at \d{1,2}:\d{2}/.test(r.summary)
-            || !r.summary.includes(r.time)).slice(0, 5),
+          // F14: the 8 genuine disclosures (safe scalar pairs exist) must each
+          // carry a distinct accessible action + own-row clock; rows without
+          // pairs legitimately render NO details control (never invented).
+          detailsCount: withDetails.length,
+          badSummary: withDetails.filter((r, i) => !/Recorded details for .+ at \d{1,2}:\d{2}/.test(r.summary)
+            || !r.summary.includes(r.title) || !r.summary.includes(r.time) || actions[i] === null).slice(0, 5),
+          distinctActions: new Set(actions).size === withDetails.length,
+          noDetailsKinds: rows.filter((r) => !r.hasDetails).map((r) => r.kind).slice(0, 5),
           hasRunFinished: rows.some((r) => r.title === "Run finished"),
         };
       });
       note("m7-history-names",
         rowsWait.ok === true && names.count >= SELECTED_HISTORY_MIN_ROWS
-        && names.bad.length === 0 && names.badSummary.length === 0 && names.hasRunFinished,
-        `rows=${names.count} bad=${JSON.stringify(names.bad)} badSummary=${JSON.stringify(names.badSummary)} ` +
-        `runFinished=${names.hasRunFinished} ` +
+        && names.bad.length === 0 && names.detailsCount === HISTORY_DETAILS_ROWS
+        && names.badSummary.length === 0 && names.distinctActions && names.hasRunFinished
+        && JSON.stringify([...names.noDetailsKinds].sort()) === JSON.stringify(["create", "metadata"]),
+        `rows=${names.count} bad=${JSON.stringify(names.bad)} details=${names.detailsCount}/${HISTORY_DETAILS_ROWS} ` +
+        `badSummary=${JSON.stringify(names.badSummary)} distinctActions=${names.distinctActions} ` +
+        `noDetailsKinds=${JSON.stringify(names.noDetailsKinds)} runFinished=${names.hasRunFinished} ` +
         `shot=${await shot(anaPage, "history-names-after")}`);
     }
   } catch (err) {
@@ -855,6 +1096,8 @@ export async function runUsability({
         const st = getComputedStyle(el);
         return { fv: el.matches(":focus-visible"), outlined: st.outlineStyle !== "none" };
       }) : null;
+      // Actual keyboard-focus evidence when Tab reaches the row.
+      const tabShot = tabReach !== null ? await shot(anaPage, "list-focus-tab") : null;
       const focusTransferOk = tabReach !== null && tabFv !== null
         && tabFv.fv === true && tabFv.outlined === true;
       const first = anaPage.locator("[data-m2-id]").first();
@@ -919,7 +1162,7 @@ export async function runUsability({
       note("m7-list-focus",
         pressed0 === "true" && focusTransferOk && focusSeeded && moved.ok === true && home.ok === true
         && enterSel.ok === true && persistOk,
-        `pressed=${pressed0} tabReach=${tabReach} focusVisible=${JSON.stringify(tabFv)} focus=${f0} arrowDown=${JSON.stringify(moved.ok ? moved.value : moved.error)} ` +
+        `pressed=${pressed0} tabReach=${tabReach} tabShot=${tabShot} focusVisible=${JSON.stringify(tabFv)} focus=${f0} arrowDown=${JSON.stringify(moved.ok ? moved.value : moved.error)} ` +
         `home=${JSON.stringify(home.ok ? home.value : home.error)} enter=${JSON.stringify(enterSel.ok ? enterSel.value : enterSel.error)} ` +
         `persist=${persistOk} keptInGraph=${JSON.stringify(keptInGraph)} headingKept=${headingKept} ` +
         `keptAfterReopen=${JSON.stringify(keptAfterReopen)} shot=${await shot(anaPage, "list-focus-after")}`);
@@ -983,51 +1226,122 @@ export async function runUsability({
           scrollTop: Math.round(col.scrollTop),
         };
       });
-      const historyStickyOk = sticky !== null
-        && (!sticky.scrolled || sticky.visibleInCol); // no-overflow = trivially visible
-      // F6 same-target preservation: refresh-selection is NOT a target change
-      // (M6Inspector selectionKey semantics) — the scroll must REMAIN.
+      // This fixture's inspector OVERFLOWS: require an ACTUAL nonzero
+      // scrolled sample AND the sticky identity visible in the column.
+      const historyStickyOk = sticky !== null && sticky.scrollTop > 0
+        && sticky.visibleInCol;
+      // Deep sticky evidence BEFORE leaving the scrolled state.
+      const stickyDeepShot = await shot(anaPage, "inspector-sticky-deep");
+      // F6 same-target preservation: REAL refresh with the button already in
+      // view (never Playwright autoscroll) — wheel back up to a NONZERO scroll
+      // where it stays visible; capture-phase sampling records the column
+      // scroll AT the click; exact comparison after the response settles.
       const refreshSel = anaPage.locator('button[data-action="refresh-selection"]');
-      const refreshReady = await boundedWait(async () =>
-        (await refreshSel.isVisible()) && !(await refreshSel.isDisabled()) ? true : false,
-        "refresh-selection enabled for the selected target", { timeoutMs: 8000 });
-      let sameTargetOk = true;
-      let sameTargetDetail = "no-overflow (trivially satisfied)";
-      if (refreshReady.ok !== true) {
-        sameTargetOk = false;
-        sameTargetDetail = JSON.stringify(refreshReady.error);
-      } else if ((await anaPage.evaluate(
-          () => Math.round(document.querySelector(".m6-inspector-col")?.scrollTop ?? 0))) > 0) {
-        const before = await anaPage.evaluate(
-          () => Math.round(document.querySelector(".m6-inspector-col")?.scrollTop ?? -1));
-        await refreshSel.click();
-        const kept = await boundedWait(async () => {
-          await anaPage.waitForTimeout(300);
-          const st = await anaPage.evaluate(
-            () => Math.round(document.querySelector(".m6-inspector-col")?.scrollTop ?? -1));
-          return st === before ? st : false;
-        }, "scroll preserved across same-target refresh", { timeoutMs: 6000 });
-        sameTargetOk = kept.ok === true;
-        sameTargetDetail = kept.ok
-          ? `scrollTop=${kept.value} preserved` : JSON.stringify(kept.error);
+      const refreshState = () => anaPage.evaluate(() => {
+        const b = document.querySelector('button[data-action="refresh-selection"]');
+        const col = document.querySelector(".m6-inspector-col");
+        if (!b || !col) return null;
+        const br = b.getBoundingClientRect(), cr = col.getBoundingClientRect();
+        return {
+          enabled: !b.disabled,
+          inView: br.top >= cr.top - 1 && br.bottom <= cr.bottom + 1 && br.height > 0,
+          scrollTop: Math.round(col.scrollTop),
+        };
+      });
+      let rs = await refreshState();
+      for (let i = 0; i < 12 && rs !== null && (!rs.inView || rs.scrollTop <= 0); i += 1) {
+        await wheelScroll(anaPage, ".m6-inspector-col",
+          rs.inView && rs.scrollTop <= 0 ? 200 : -300);
+        rs = await refreshState();
       }
-      // Summary scroll resets on a different selection (only meaningful when
-      // the column actually overflowed).
+      let sameTargetOk = true;
+      let sameTargetDetail = "not exercised";
+      if (rs === null || !rs.enabled || !rs.inView || rs.scrollTop <= 0) {
+        sameTargetOk = false;
+        sameTargetDetail = `refresh unusable: ${JSON.stringify(rs)}`;
+      } else {
+        const clickSamples = [];
+        const onConsole = (msg) => {
+          const t = msg.text();
+          if (t.startsWith("M7SCROLL@CLICK:")) {
+            clickSamples.push(Number(t.slice("M7SCROLL@CLICK:".length)));
+          }
+        };
+        anaPage.on("console", onConsole);
+        // Observation-only capture listener: reads the column scroll at the
+        // click instant; never writes state.
+        await anaPage.evaluate(() => {
+          const col = document.querySelector(".m6-inspector-col");
+          document.addEventListener("click", () => {
+            console.log(`M7SCROLL@CLICK:${Math.round(col ? col.scrollTop : -1)}`);
+          }, { capture: true, once: true });
+        });
+        await refreshSel.click();
+        const settled = await boundedWait(async () => {
+          await anaPage.waitForTimeout(400);
+          const a = await anaPage.evaluate(
+            () => Math.round(document.querySelector(".m6-inspector-col")?.scrollTop ?? -1));
+          await anaPage.waitForTimeout(250);
+          const b = await anaPage.evaluate(
+            () => Math.round(document.querySelector(".m6-inspector-col")?.scrollTop ?? -1));
+          return a === b && a >= 0 ? a : false;
+        }, "scroll stable after same-target refresh response", { timeoutMs: 6000 });
+        anaPage.off("console", onConsole);
+        const atClick = clickSamples.length > 0 ? clickSamples[clickSamples.length - 1] : null;
+        // atClick must equal the wheel scroll AND be > 0; afterResponse identical.
+        sameTargetOk = settled.ok === true && atClick !== null && atClick > 0
+          && atClick === rs.scrollTop && settled.value === atClick;
+        sameTargetDetail = `wheelScroll=${rs.scrollTop} atClick=${atClick} ` +
+          `afterResponse=${settled.ok ? settled.value : JSON.stringify(settled.error)} match=${sameTargetOk}`;
+      }
+      // Summary scroll resets on a DIFFERENT selection: a real row whose id
+      // differs from the current selection, reset near top (>= 0 and <= 2px).
+      // Never accepted: missing column (-1) or nothing exercised.
       const preReset = await wheelScroll(anaPage, ".m6-inspector-col", 1500);
       let resetOk = true;
-      let resetDetail = "no-overflow (trivially satisfied)";
-      if (preReset && preReset.scrollTop > 0) {
-        await anaPage.locator("[data-m2-id]").nth(1).click();
-        await anaPage.waitForFunction(
-          () => document.querySelectorAll("[data-selected='true']").length > 0,
-          undefined, { timeout: 8000 });
-        const postReset = await boundedWait(async () => {
-          const st = await anaPage.evaluate(
-            () => document.querySelector(".m6-inspector-col")?.scrollTop ?? -1);
-          return st <= 2 ? st : false;
-        }, "inspector scroll resets on a different selection", { timeoutMs: 5000 });
-        resetOk = postReset.ok === true;
-        resetDetail = JSON.stringify(postReset.ok ? postReset.value : postReset.error);
+      let resetDetail = "not exercised";
+      if (!preReset || preReset.scrollTop <= 0) {
+        resetOk = false;
+        resetDetail = "column never scrolled — nothing exercised";
+      } else {
+        // The scoped helper must see the REAL selected row, and it must BE
+        // the fixture selection; the switch target must be a DIFFERENT row
+        // that actually becomes the selected row — before any reset proof.
+        const currentSel = await selectedIdOf(anaPage);
+        if (currentSel === null || currentSel !== fixture.selectedId) {
+          resetOk = false;
+          resetDetail = `current selection is not the fixture root (scoped read: ${currentSel})`;
+        } else {
+          const rows = anaPage.locator("[data-m2-id]");
+          const n = await rows.count();
+          let otherId = null;
+          for (let i = 0; i < n && otherId === null; i += 1) {
+            const id = await rows.nth(i).getAttribute("data-m2-id");
+            if (id !== null && id !== fixture.selectedId) otherId = id;
+          }
+          if (otherId === null) {
+            resetOk = false;
+            resetDetail = "no mounted row with a different id";
+          } else {
+            await anaPage.locator(`[data-m2-id="${otherId}"]`).click();
+            const selWait = await boundedWait(async () => {
+              const sel = await selectedIdOf(anaPage);
+              return sel === otherId ? sel : false;
+            }, "the different row is the selected row", { timeoutMs: 8000 });
+            if (selWait.ok !== true) {
+              resetOk = false;
+              resetDetail = `selection never moved to ${otherId}: ${JSON.stringify(selWait.error)}`;
+            } else {
+              const postReset = await boundedWait(async () => {
+                const st = await anaPage.evaluate(
+                  () => document.querySelector(".m6-inspector-col")?.scrollTop ?? -1);
+                return st >= 0 && st <= 2 ? st : false;
+              }, "inspector scroll resets near top on a different selection", { timeoutMs: 5000 });
+              resetOk = postReset.ok === true;
+              resetDetail = `other=${otherId} ${JSON.stringify(postReset.ok ? postReset.value : postReset.error)}`;
+            }
+          }
+        }
       }
       // Sensible date at a 280-307px inspector width (REAL issue 3 year fix:
       // no 58953-class years; local day/clock present).
@@ -1060,7 +1374,7 @@ export async function runUsability({
         `title=${titleOk}('${clip(hf ? hf.heading : null, 60)}') chip=${chipOk} owner=${ownerOk}('${clip(hf ? hf.identity : null, 80)}') ` +
         `sticky=${JSON.stringify(sticky)} sameTarget=${sameTargetDetail} reset=${resetDetail} width=${width} presses=${presses} ` +
         `years=${JSON.stringify(years)} firstReported='${clip(firstReported ? firstReported.value : null, 60)}' ` +
-        `shots=${stickyBaselineShot}/${await shot(anaPage, "inspector-sticky-after")}`);
+        `shots=${stickyBaselineShot}/${stickyDeepShot}/${await shot(anaPage, "inspector-sticky-after")}`, 1600);
     }
   } catch (err) {
     note("m7-inspector-sticky", false, `phase fault: ${clip(errDetail(err))}`);
@@ -1123,8 +1437,20 @@ export async function runUsability({
           [...document.querySelectorAll("[data-m2-id] .m6-list-status")].map((el) => (el.textContent ?? "").trim()));
         return statuses.length > 0 && statuses.every((s) => s === "Failed") ? statuses.length : false;
       }, "every mounted row shows the human Failed outcome", { timeoutMs: 8000 });
+      // Badge verified while the filter is active (loaded window = the 2 failed).
+      const badgeScoped = await boundedWait(async () => {
+        const t = (await anaPage
+          .locator('button[data-action="failed-only"] .m4-failed-count').textContent()).trim();
+        return t === String(FAILED_SCOPED_ROWS) ? t : false;
+      }, "failed badge verified with the filter active", { timeoutMs: 5000 });
       await failedToggle.click(); // restore
       const restored = await waitForSummary(anaPage, FULL_LIST_ROWS, 12000);
+      // Badge verified after restore (loaded window back to the full 70).
+      const badgeRestored = await boundedWait(async () => {
+        const t = (await anaPage
+          .locator('button[data-action="failed-only"] .m4-failed-count').textContent()).trim();
+        return t === String(FAILED_SCOPED_ROWS) ? t : false;
+      }, "failed badge verified after restore", { timeoutMs: 5000 });
       // Search label unclipped at 1280 + Clear empties the search.
       const search = await anaPage.evaluate(() => {
         const label = document.querySelector(".m4-search-label");
@@ -1160,6 +1486,11 @@ export async function runUsability({
         const stillVisible = await clearBtn.isVisible().catch(() => false);
         return v === "" && !stillVisible ? true : false;
       }, "Clear empties the search and hides itself", { timeoutMs: 5000 });
+      // F15: Clear must return REAL keyboard focus to the search field.
+      const clearFocus = await boundedWait(async () => {
+        const id = await anaPage.evaluate(() => document.activeElement?.id ?? null);
+        return id === "run-search" ? id : false;
+      }, "Clear returns real focus to #run-search", { timeoutMs: 3000 });
       // Grouping + Show all clear (filter dialog; REAL controls).
       const filtersToggle = anaPage.locator('button[data-action="filters"]');
       if ((await filtersToggle.getAttribute("aria-expanded")) !== "true") await filtersToggle.click();
@@ -1207,25 +1538,27 @@ export async function runUsability({
         return !r.open && r.expanded === "false" ? true : false;
       }, "Done closes the dialog (aria-expanded false)", { timeoutMs: 8000 });
       const afterShot = await shot(anaPage, "toolbar-after");
-      const ok = helpOpen.ok === true && helpClosed === true && helpMissing.length === 0
-        && failedBadgePre.ok === true
+      const ok = helpOpen.ok === true && helpClosed.ok === true && helpMissing.length === 0
+        && failedBadgePre.ok === true && badgeScoped.ok === true
         && failedPressed.ok === true && scoped.ok === true && mountedAllFailed.ok === true
-        && restored.ok === true
+        && restored.ok === true && badgeRestored.ok === true
         && search !== null && search.labelText.length > 0 && search.labelClipped === false
         && search.withinViewport === true && search.inputVisible === true && search.inputWidth > 100
         && slashFocus.ok === true
-        && clearVisible.ok === true && cleared === true
+        && clearVisible.ok === true && cleared.ok === true && clearFocus.ok === true
         && dialogOpen.ok === true && groupedOk
-        && hiddenCount.ok === true && afterShowAll.ok === true && chipRestored === true
-        && dialogClosed === true;
+        && hiddenCount.ok === true && afterShowAll.ok === true && chipRestored.ok === true
+        && dialogClosed.ok === true;
       note("m7-toolbar", ok,
-        `help=${helpOpen.ok}/${helpClosed} helpMissing=${JSON.stringify(helpMissing)} ` +
-        `badge=${failedBadgePre.ok ? failedBadgePre.value : JSON.stringify(failedBadgePre.error ?? null)} ` +
+        `help=${helpOpen.ok}/${helpClosed.ok} helpMissing=${JSON.stringify(helpMissing)} ` +
+        `badge=${failedBadgePre.ok ? failedBadgePre.value : JSON.stringify(failedBadgePre.error ?? null)}` +
+        `/${badgeScoped.ok ? badgeScoped.value : JSON.stringify(badgeScoped.error ?? null)}` +
+        `/${badgeRestored.ok ? badgeRestored.value : JSON.stringify(badgeRestored.error ?? null)} ` +
         `failedScoped=${scoped.ok ? scoped.value : scoped.error} ` +
         `mountedFailed=${mountedAllFailed.ok ? mountedAllFailed.value : mountedAllFailed.error} ` +
-        `restored=${restored.ok} search=${JSON.stringify(search)} slash=${slashFocus.ok} clear=${clearVisible.ok}/${cleared} ` +
+        `restored=${restored.ok} search=${JSON.stringify(search)} slash=${slashFocus.ok} clear=${clearVisible.ok}/${cleared.ok}/${clearFocus.ok} ` +
         `groups=${JSON.stringify(groups)} hidden32=${hiddenCount.ok} showAll=${afterShowAll.ok} ` +
-        `chip=${chipRestored} dialog=${dialogOpen.ok}/${dialogClosed} shots=${baseShot}/${afterShot}`);
+        `chip=${chipRestored.ok} dialog=${dialogOpen.ok}/${dialogClosed.ok} shots=${baseShot}/${afterShot}`, 1600);
     }
   } catch (err) {
     note("m7-toolbar", false, `phase fault: ${clip(errDetail(err))}`);

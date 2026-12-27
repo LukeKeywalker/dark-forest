@@ -109,6 +109,7 @@ function utcStamp(date = new Date()) {
   return date.toISOString().replace(/\.\d{3}Z$/, "Z").replace(/[-:]/g, "");
 }
 function gitCommit() {
+  if (process.env.DF_NO_GIT === "1") return null;
   try {
     return execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
   } catch { return null; }

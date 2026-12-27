@@ -140,22 +140,75 @@ final class AdaptiveDetailSpec extends munit.FunSuite:
   }
 
   test("xmark: centered minus meter at w<=74, tile/2 at w>=95, monotone blend between") {
-    // At w = 74 the tile term cancels: xmark = (w - mW - pad) / 2 = (74-6-4)/2 = 32.
+    // EXACT full formula (independent mirror of the landed contract):
+    //   xmark = tile/2 + (w - mW - pad - tile)/2 * (1 - smooth(w, 74, 95))
+    //   tile = 0.28w ; mW = max(6, 14w/300) ; pad = max(4, 8w/300)
+    // The NORMALIZED blend (1 - smooth) moves monotonically 1 -> 0 across
+    // [74, 95]; the ABSOLUTE xmark need NOT be monotone there (varying w
+    // also moves tile/mW/pad), and ABOVE 95 the tile center GROWS linearly
+    // as 0.14*w — no absolute-monotonicity claim is made past the band.
+    def sm(v: Double, a: Double, b: Double): Double =
+      val t = math.max(0.0, math.min(1.0, (v - a) / (b - a)))
+      t * t * (3.0 - 2.0 * t)
+    def expectedX(w: Double): Double =
+      val tile = 0.28 * w
+      val mW = math.max(6.0, 14.0 * w / 300.0)
+      val pad = math.max(4.0, 8.0 * w / 300.0)
+      tile / 2.0 + (w - mW - pad - tile) / 2.0 * (1.0 - sm(w, 74.0, 95.0))
+    // Dense width samples: plateau below, band interior, plateau above.
+    val dense = List(20.0, 40.0, 55.0, 70.0, 73.9, 74.0, 75.5, 77.0, 78.5,
+      80.0, 82.0, 84.5, 86.0, 88.0, 90.0, 92.0, 93.5, 95.0, 96.0, 100.0,
+      110.0, 120.0, 150.0, 200.0, 300.0, 600.0)
+    for (w <- dense)
+      assertEqualsDouble(AdaptiveDetail.at(w, 105).xmark, expectedX(w), 1e-9,
+        s"xmark formula mismatch at w=$w")
+    // Both endpoints, exact:
+    // At w = 74 the tile term cancels: xmark = (w - mW - pad) / 2 = 32.
     assertEqualsDouble(AdaptiveDetail.at(74.0, 105).xmark, (74.0 - 6.0 - 4.0) / 2.0, Eps)
     // At w = 95 the centered term vanishes: xmark = tile / 2 = 0.28*95/2 = 13.3.
     assertEqualsDouble(AdaptiveDetail.at(95.0, 105).xmark, 0.28 * 95.0 / 2.0, Eps)
+    // LOWER plateau (w <= 74): blend factor exactly 1, tile cancels —
+    // xmark = (w - 6 - 4)/2 linear in w (mW/pad floors bind below 128.57/150).
+    for (w <- List(20.0, 40.0, 55.0, 70.0, 73.9, 74.0))
+      assertEqualsDouble(AdaptiveDetail.at(w, 105).xmark, (w - 6.0 - 4.0) / 2.0, Eps,
+        s"lower-plateau xmark mismatch at w=$w")
+    // UPPER plateau (w >= 95): blend factor exactly 0 — xmark = tile/2 =
+    // 0.14*w LINEAR (the tile center grows; NOT a constant, NOT monotone
+    // with the blend direction).
+    for (w <- List(95.0, 96.0, 100.0, 120.0, 150.0, 300.0, 600.0))
+      assertEqualsDouble(AdaptiveDetail.at(w, 105).xmark, 0.14 * w, Eps,
+        s"upper-plateau xmark mismatch at w=$w")
     // Intermediate w = 84.5: smooth = 0.5 (halfway between centered and tile/2).
     val mid = AdaptiveDetail.at(84.5, 105)
     val tileMid = 0.28 * 84.5
     assertEqualsDouble(mid.xmark,
       tileMid / 2.0 + (84.5 - mid.mW - mid.pad - tileMid) / 2.0 * 0.5, Eps)
-    // Blend is monotone non-increasing across [74, 95] and never below tile/2.
-    var prev = Double.PositiveInfinity
-    for (w <- List(74.0, 78.0, 84.5, 90.0, 95.0, 120.0, 300.0))
-      val d = AdaptiveDetail.at(w, 105.0)
-      assert(d.xmark <= prev + Eps, s"xmark increased at w=$w")
-      assert(d.xmark >= 0.28 * w / 2.0 - Eps, s"xmark below tile/2 at w=$w")
-      prev = d.xmark
+    // NORMALIZED blend direction: B(w) = xmark - tile/2 ALONE is NOT
+    // normalized — the half-span term grows with w, so B initially
+    // INCREASES (B(74)=21.64 < B(75.5)≈21.86). The normalized quantity is
+    // the INVERSE BLEND FRACTION:
+    //   frac(w) = (xmark - tile/2) / ((w - mW - pad - tile) / 2)
+    // which must equal 1 - sm(w, 74, 95) EXACTLY and be monotone
+    // NON-INCREASING 1 -> 0 across [74, 95]; the denominator is strictly
+    // positive throughout the band (0.6467*w - floors > 0 at w = 74).
+    var prevF = Double.PositiveInfinity
+    for (w <- List(74.0, 75.5, 77.0, 78.5, 80.0, 82.0, 84.5, 86.0, 88.0, 90.0,
+      92.0, 93.5, 95.0))
+      val d = AdaptiveDetail.at(w, 105)
+      val halfSpan = (w - d.mW - d.pad - d.tile) / 2.0
+      assert(halfSpan > 0.0, s"non-positive blend denominator at w=$w")
+      val frac = (d.xmark - d.tile / 2.0) / halfSpan
+      assertEqualsDouble(frac, 1.0 - sm(w, 74.0, 95.0), 1e-9,
+        s"blend fraction mismatch at w=$w")
+      assert(frac <= prevF + 1e-9, s"blend fraction increased at w=$w")
+      prevF = frac
+    // Endpoints of the fraction: exactly 1 at 74, exactly 0 at 95.
+    val d74 = AdaptiveDetail.at(74.0, 105)
+    assertEqualsDouble((d74.xmark - d74.tile / 2.0)
+      / ((74.0 - d74.mW - d74.pad - d74.tile) / 2.0), 1.0, Eps)
+    val d95 = AdaptiveDetail.at(95.0, 105)
+    assertEqualsDouble((d95.xmark - d95.tile / 2.0)
+      / ((95.0 - d95.mW - d95.pad - d95.tile) / 2.0), 0.0, Eps)
   }
 
   test("dy is width-gated: 0 below 194, half at 209.5, full above 225, height-capped") {
@@ -305,24 +358,39 @@ final class AdaptiveDetailSpec extends munit.FunSuite:
 
   test("zoom ladder 25/35/50/65/70/85/100/115%: settled stages both directions") {
     val ladder = List(0.25, 0.35, 0.50, 0.65, 0.70, 0.85, 1.00, 1.15)
-    // Descending from Full: 0.25..0.50 settle Compact, 0.65+ stay Full.
-    val fromFull = ladder.map(s => ZoomStage.stageFor(s, ZoomStage.Full))
+    // The renderer's SETTLED evaluation applies stageFor TWICE per scale
+    // (adaptive-pixels foldStage: stageFor(c, stageFor(c, s))) — one settled
+    // level per evaluation, then the stable second pass.
+    def settled(scale: Double, current: ZoomStage): ZoomStage =
+      ZoomStage.stageFor(scale, ZoomStage.stageFor(scale, current))
+    // SINGLE-step threshold behavior asserted SEPARATELY: ONE evaluation
+    // moves AT MOST one level, so from Aggregate 0.70/0.85/1.00/1.15 are
+    // COMPACT (only the 0.28 leave threshold fires), NOT Full; 0.25 stays.
+    val singleAgg = ladder.map(s => ZoomStage.stageFor(s, ZoomStage.Aggregate))
+    assertEquals(singleAgg, List(ZoomStage.Aggregate,
+      ZoomStage.Compact, ZoomStage.Compact, ZoomStage.Compact,
+      ZoomStage.Compact, ZoomStage.Compact, ZoomStage.Compact, ZoomStage.Compact))
+    // SETTLED ladder (exact double application) DESCENDING from Full:
+    // 0.25..0.50 settle Compact, 0.65+ stay Full.
+    val fromFull = ladder.map(s => settled(s, ZoomStage.Full))
     assertEquals(fromFull, List(ZoomStage.Compact, ZoomStage.Compact,
       ZoomStage.Compact, ZoomStage.Full, ZoomStage.Full, ZoomStage.Full,
       ZoomStage.Full, ZoomStage.Full))
-    // Ascending from Aggregate: 0.25 stays Aggregate (< 0.28), 0.35..0.65
-    // Compact (0.65 equality keeps Compact), 0.70+ Full.
-    val fromAgg = ladder.map(s => ZoomStage.stageFor(s, ZoomStage.Aggregate))
+    // SETTLED ladder (exact double application) ASCENDING from Aggregate:
+    // 0.25 stays Aggregate (< 0.28); 0.35..0.65 settle Compact (0.65
+    // equality keeps Compact); 0.70+ settle FULL via the second pass.
+    val fromAgg = ladder.map(s => settled(s, ZoomStage.Aggregate))
     assertEquals(fromAgg, List(ZoomStage.Aggregate, ZoomStage.Compact,
       ZoomStage.Compact, ZoomStage.Compact, ZoomStage.Full, ZoomStage.Full,
       ZoomStage.Full, ZoomStage.Full))
-    // Reversal walk: Full -> Compact -> Aggregate -> Compact -> Full via the
-    // ladder extremes; every step settles exactly one level.
+    // Reversal walk with the EXACT double application (as the renderer
+    // does): Full -> Compact -> Aggregate -> Compact -> Full; every step
+    // settles exactly one level.
     var s = ZoomStage.Full
-    s = ZoomStage.stageFor(0.25, s); assertEquals(s, ZoomStage.Compact)
-    s = ZoomStage.stageFor(0.21, s); assertEquals(s, ZoomStage.Aggregate)
-    s = ZoomStage.stageFor(0.29, s); assertEquals(s, ZoomStage.Compact)
-    s = ZoomStage.stageFor(0.70, s); assertEquals(s, ZoomStage.Full)
+    s = settled(0.25, s); assertEquals(s, ZoomStage.Compact)
+    s = settled(0.21, s); assertEquals(s, ZoomStage.Aggregate)
+    s = settled(0.29, s); assertEquals(s, ZoomStage.Compact)
+    s = settled(0.70, s); assertEquals(s, ZoomStage.Full)
   }
 
 end AdaptiveDetailSpec

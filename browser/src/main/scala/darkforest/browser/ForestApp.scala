@@ -978,6 +978,18 @@ final class ForestApp(
    *  draw); focus/blur request an ACTUAL graph redraw. */
   private val m7PlannerFocused = Var(false)
 
+  /** M7-REBUILD-22: the ACTUAL List viewport height — an INVALIDATION
+   *  trigger for the accessible band list's reactive row slice. The slice
+   *  binds camera/rows/filters, but the height deciding how many rows fit
+   *  changes on resize and on List/Graph switch WITHOUT any of those; the
+   *  canvas ResizeObserver / window resize only requestProgressiveDraw (GL),
+   *  so the slice stayed stale (seven rows stuck when more fit; stale rows
+   *  linger when shrinking). drawProgressive republishes the measured height
+   *  ONLY on a real change (never per-frame). Declared BEFORE `view` — the
+   *  bandList children binding reads it during tree construction (declaration
+   *  order is load-bearing). */
+  private val m7ListHeight = Var(0.0)
+
   /** The M6 graph bridge (H-owned): typed graph geometry for the default
    *  forest rendering. B owns the DOM/canvas/camera/refetch calls; the
    *  bridge owns layout/build (see M6Window's header for the split). */
@@ -1942,10 +1954,19 @@ final class ForestApp(
       .map { case (open, missing) =>
         if open || missing then "overflow-y:auto;flex:0 0 auto;"
         else "" },
-    children <-- cameraVar.signal.combineWith(m2ProjectionVar.signal).combineWith(m4Filters.signal)
+    children <-- cameraVar.signal
+      .combineWith(m2ProjectionVar.signal)
+      .combineWith(m4Filters.signal)
+      .combineWith(m7ListHeight.signal)
+      .combineWith(m6GraphModeSignal)
       // Airstream 17 combineWith uses tuplez Composition: the chain yields a
-      // FLAT (Camera, M2Projection.State, M4Filters.State) tuple.
-      .map { case (cam, projection, filterState) =>
+      // FLAT (Camera, M2Projection.State, M4Filters.State, Double, Boolean)
+      // tuple. m7ListHeight + m6GraphModeSignal are INVALIDATION triggers:
+      // the slice ALSO depends on the ACTUAL viewport height, which changes
+      // on resize and on List/Graph switch WITHOUT camera/rows/filters — so
+      // it can never stay stale. drawProgressive republishes the height only
+      // on a real change; the renderer-mode flip re-runs the slice here.
+      .map { case (cam, projection, filterState, _, _) =>
         // The ACCESSIBLE tree reads orderedRowsCache (Live-gated window truth):
         // the initial interactive band list publishes atomically at Live, while
         // the GL geometry (renderRowsCache) paints progressively from the first
@@ -2000,17 +2021,24 @@ final class ForestApp(
       val depth = state.node(node.id).map(_.depth).getOrElse(node.depth)
       (math.min(depth, 64) + 1).toString
     },
-    // Expanded state: folded → false; foldable (children in view or folded)
-    // → live; leaf rows report "false" (Laminar 17 cannot drop an attribute
-    // reactively — simplification documented in browser/m4-controls.md).
-    ariaText("expanded") <-- m2ProjectionVar.signal.combineWith(folds.signal).map {
-      case (state, folded) =>
-        val depth = state.node(node.id).map(_.depth).getOrElse(node.depth)
-        val canFold = stageVar.now() != ZoomStage.Aggregate &&
+    // M7 F11: aria-expanded ONLY on actual parent branches (foldable). Leaf
+    // rows and aggregate ("unavailable") rows carry NO aria-expanded at all:
+    // Laminar's documented codec contract drops the attribute when the
+    // encoded value is null (DomApi.setAriaAttributeRaw). Reactive to
+    // projection + folds + STAGE (an aggregate flip re-evaluates live); the
+    // element is never rebuilt — the reactive cache, roving traversal and
+    // the selection/pressed bindings are untouched. Foldability is the SAME
+    // condition as the fold control's `hidden` binding (children in view OR
+    // folded; never aggregate).
+    ariaText("expanded") <-- m2ProjectionVar.signal
+      .combineWith(folds.signal)
+      .combineWith(stageVar.signal)
+      .map { case (state, folded, stage) =>
+        val foldable = stage != ZoomStage.Aggregate &&
           (state.rows.exists(_.parent.contains(node.id)) || folded.contains(node.id))
-        if canFold then (if folded.contains(node.id) then "false" else "true")
-        else "false"
-    },
+        if !foldable then null
+        else if folded.contains(node.id) then "false" else "true"
+      },
     ariaText("selected") <-- m2Selection.signal.combineWith(m4Sel.signal).map {
       case (sel, multi) =>
         if multi.isSelected(node.id) || sel.exists(_._1 == node.id) then "true" else "false"
@@ -2154,8 +2182,20 @@ final class ForestApp(
       ariaText("label") <-- folds.signal.map(f =>
         if f.contains(node.id) then s"Expand children of ${node.id}"
         else s"Collapse children of ${node.id}"),
-      ariaText("expanded") <-- folds.signal.map(f =>
-        if f.contains(node.id) then "false" else "true"),
+      // M7 F11: the fold CONTROL exposes aria-expanded ONLY on actual
+      // foldable branches (the SAME condition as its `hidden` binding);
+      // leaves + aggregate rows carry none — null drops the attribute via
+      // Laminar's documented codec contract. The Enter/Space consumption and
+      // the click toggle below are unchanged (branch semantics preserved).
+      ariaText("expanded") <-- stageVar.signal
+        .combineWith(m2ProjectionVar.signal)
+        .combineWith(folds.signal)
+        .map { case (stage, state, folded) =>
+          val foldable = stage != ZoomStage.Aggregate &&
+            (state.rows.exists(_.parent.contains(node.id)) || folded.contains(node.id))
+          if !foldable then null
+          else if folded.contains(node.id) then "false" else "true"
+        },
       title <-- folds.signal.map(f =>
         if f.contains(node.id) then "Expand subtree" else "Fold subtree"),
       child.text <-- folds.signal.map(f => if f.contains(node.id) then "▸" else "▾"),
@@ -2961,7 +3001,7 @@ final class ForestApp(
         // roots are not "newly arrived" (no initial-baseline/re-watch false
         // positives). Only same-generation live Upserts accumulate hints.
         pendingInWindowNewRoots = Set.empty
-      rebaseOrigin(renderRowsCache)
+      rebaseOrigin(renderRowsCache, state.hasMoreBefore)
       prevRows = renderRowsCache
       // Roots that NEWLY ARRIVED via an in-window Upsert and sit ABOVE the
       // visible range: the server's NewRoots counts only roots OUTSIDE the
@@ -3174,12 +3214,33 @@ final class ForestApp(
    *    stable-ID slot delta (old vs new world slot, patches included), so the
    *    anchor — and every overlapping row — stays at its screen position;
    *  - an anchor LOST from the window keeps the origin (the nearest-fallback
-   *    recovery watch re-anchors and continues from there). */
-  private def rebaseOrigin(newRows: List[NodeRecordAlias]): Unit =
+   *    recovery watch re-anchors and continues from there);
+   *  - a genuine NONEMPTY aggregate (roots-only) <-> individual representation
+   *    crossing NEVER applies the cross-family slot delta: the two slot
+   *    families are incomparable. A fully-loaded window including the TRUE top
+   *    returns to the canonical origin 0; a scrolled window preserves its
+   *    position (no blind jump to top). */
+  private def rebaseOrigin(newRows: List[NodeRecordAlias],
+      hasMoreBefore: Option[Boolean]): Unit =
     val pitch = ForestLayout.RowHeight + ForestLayout.RowGap
+    // M7 combined-r1: representation-crossing detection — the REAL rows'
+    // `aggregateRuns` flag (the SAME signal the M6Window bridge uses for its
+    // complementary generic-compensation fix), NEVER the requested stage.
+    // Aggregate (roots-only) and individual rows carry INCOMPARABLE slot
+    // indices, so a cross-family (oldSlot-newSlot)*pitch is NOT a continuity
+    // offset (it displaced the origin: r4 at the top instead of r1 after a
+    // returned Home/End/Reset).
+    val crossing = prevRows.nonEmpty && newRows.nonEmpty &&
+      prevRows.exists(_.aggregateRuns.isDefined) !=
+        newRows.exists(_.aggregateRuns.isDefined)
     if topPending then
       topPending = false
       setWindowOrigin(0.0) // top window: slot 0 at app 0 (top stays top)
+    else if crossing then
+      // Never apply the cross-family delta: canonical origin 0 for a
+      // fully-loaded window including the TRUE top (hasMoreBefore == false);
+      // a scrolled window PRESERVES windowOriginY (no blind jump to top).
+      if hasMoreBefore == Some(false) then setWindowOrigin(0.0)
     else
       anchorVar.now().foreach { id =>
         if prevRows.isEmpty then
@@ -4094,6 +4155,11 @@ final class ForestApp(
         else (container.clientWidth.toDouble, math.max(1, container.clientHeight).toDouble)
       case None =>
         (container.clientWidth.toDouble, math.max(1, container.clientHeight).toDouble)
+    // M7-REBUILD-22: republish the ACTUAL List height to the band list's
+    // row-slice invalidation trigger — OUTSIDE the scene foreach so the
+    // WebGL-missing / list FALLBACK is covered too — and ONLY on a real
+    // change (a draw at an unchanged size is a no-op; no per-frame feedback).
+    if height != m7ListHeight.now() then m7ListHeight.set(height)
     progressiveScene.foreach { scene =>
       scene.resize(width, height)
       val cam = cameraVar.now()

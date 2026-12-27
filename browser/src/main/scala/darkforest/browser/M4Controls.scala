@@ -67,6 +67,7 @@ final class M4Controls(
   import scala.scalajs.js
 
   private var searchInput: Option[dom.html.Input] = None
+  private var clearFiltersEl: Option[dom.html.Button] = None
   private var customFromInput: Option[dom.html.Input] = None
   private var customToInput: Option[dom.html.Input] = None
 
@@ -188,7 +189,13 @@ final class M4Controls(
       title := "Clear the search query",
       hidden <-- filters.signal.map(_.search.isEmpty),
       "Clear",
-      onClick --> ((_: dom.MouseEvent) => onSearch("")),
+      // F15: activating Clear HIDES this button (the search is now empty)
+      // and would strand focus on body — return it to the always-visible
+      // input via the existing focusSearch(). Escape, the "/" shortcut and
+      // the debounced refilter path are unchanged.
+      onClick --> ((_: dom.MouseEvent) =>
+        onSearch("")
+        focusSearch()),
     ),
   )
 
@@ -482,6 +489,16 @@ final class M4Controls(
       dataAttr("data-action") := "clear-filters",
       "Clear filters",
       hidden <-- filters.signal.map(_.isDefault),
-      onClick --> ((_: dom.MouseEvent) => onClearFilters()),
+      onMountCallback(ctx => clearFiltersEl = Some(ctx.thisNode.ref)),
+      // F15: clearing returns the filters to default, which HIDES this
+      // button and would strand focus on body. Capture focus ownership
+      // BEFORE clearing (the hide can blur the button synchronously), then
+      // return focus to the always-visible search field — ONLY when this
+      // button held focus. Other paths that clear filters (the dialog's
+      // "Show all", toolbar resets) never steal focus.
+      onClick --> ((_: dom.MouseEvent) =>
+        val heldFocus = clearFiltersEl.exists(_ == dom.document.activeElement)
+        onClearFilters()
+        if heldFocus then focusSearch()),
     ),
   )

@@ -186,9 +186,15 @@ async function controlProbe(page, selector) {
   }, selector);
 }
 
-// The r7 F3 warning contract: visible [data-testid="hidden-selection"] with
-// role status|alert, a REAL accessible name (aria-label or aria-labelledby
-// target text — never bare inner text alone), and buttons Reveal/Clear.
+// The F3 warning contract (guarded-run corrected): visible
+// [data-testid="hidden-selection"] with role status|alert, a REAL accessible
+// name that NAMES THE TARGET (n-oak-old), a finite in-viewport rect, and the
+// two REAL buttons: visible text "Reveal"/"Clear" with the truthful
+// accessible names "Reveal the hidden selection" / "Clear the hidden
+// selection". The warning is PERSISTENTLY MOUNTED and dismissed via the
+// `hidden` attribute — hidden/absent both count as dismissed; only a visible
+// rect counts as up. Buttons are captured as {accName, text} (accessible name
+// = aria-label > aria-labelledby text > visible text).
 async function warningProbe(page) {
   return page.evaluate((sel) => {
     const el = document.querySelector(sel);
@@ -204,33 +210,145 @@ async function warningProbe(page) {
       : "";
     const buttons = [];
     for (const b of el.querySelectorAll("button")) {
-      buttons.push((b.getAttribute("aria-label") ?? b.textContent ?? "").trim());
+      const lb = b.getAttribute("aria-labelledby");
+      const lbText = lb
+        ? lb.split(/\s+/).map((i) => document.getElementById(i)?.textContent ?? "").join(" ").trim()
+        : "";
+      const text = (b.textContent ?? "").trim();
+      buttons.push({
+        accName: (b.getAttribute("aria-label") ?? "").trim() || lbText || text,
+        text,
+      });
     }
     return {
       present: true, visible,
       role: el.getAttribute("role"),
       ariaLabel: (el.getAttribute("aria-label") ?? "").trim(),
       labelledByText,
+      text: (el.textContent ?? "").trim(),
       rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+      viewport: { w: window.innerWidth, h: window.innerHeight },
       buttons,
     };
   }, WARN_SELECTOR);
 }
 
 function warningOk(w) {
+  // Fail-closed on absence/malformed shape BEFORE any field access.
+  if (!w?.present || !Array.isArray(w.buttons)) return false;
   const named = (w.ariaLabel || "").length > 0 || (w.labelledByText || "").length > 0;
+  // The alert NAMES the hidden target conversation row.
+  const namesTarget = `${w.ariaLabel ?? ""} ${w.labelledByText ?? ""} ${w.text ?? ""}`
+    .includes(OLD_NODE);
+  // Each button must carry BOTH the truthful accessible name AND the exact
+  // visible label (AND, never OR — a nameless "Reveal" or an unlabeled
+  // "Reveal the hidden selection" does not satisfy the contract).
+  const revealOk = w.buttons.some((b) =>
+    /^reveal the hidden selection$/i.test(b.accName ?? "") && /^Reveal$/.test(b.text ?? ""));
+  const clearOk = w.buttons.some((b) =>
+    /^clear the hidden selection$/i.test(b.accName ?? "") && /^Clear$/.test(b.text ?? ""));
+  const rect = w.rect ?? {};
+  const vp = w.viewport ?? {};
+  const inViewport = Number.isFinite(rect.x) && Number.isFinite(rect.y)
+    && Number.isFinite(rect.w) && Number.isFinite(rect.h)
+    && rect.w > 0 && rect.h > 0
+    && rect.x >= 0 && rect.y >= 0
+    && rect.x + rect.w <= (vp.w ?? 0) && rect.y + rect.h <= (vp.h ?? 0);
   return !!w.present && w.visible === true
     && (w.role === "status" || w.role === "alert")
-    && named
-    && w.buttons.some((b) => /^reveal$/i.test(b))
-    && w.buttons.some((b) => /^clear$/i.test(b));
+    && named && namesTarget && inViewport && revealOk && clearOk;
 }
 
+// Failed-only APPLIED barrier (live DOM + generation), exact per review:
+//   * #filter-summary text is TRIMMED then matched /^\d+\s+runs?/ — the real
+//     format is "$shown runs · Outcome: Failed · …" (ForestApp
+//     filterSummaryNow: first part is always "N runs"), count must be 1;
+//   * the mounted ids must be EXACTLY [TARGET_NODE] (one, the actual failed
+//     id n-oak-a — not merely nonempty, OLD absent by construction);
+//   * [data-region="progressive"] data-phase must be "live" (Phase.Live ->
+//     lowercase wire) and data-generation a NON-EMPTY string;
+//   * after a 250ms bounded settle the SAME live phase, SAME generation,
+//     SAME count and SAME ids must hold (no pending projection, no
+//     transitional mount). Never trusts the transitional state (stock rows
+//     may STILL be mounted immediately after the toggle — captured separately
+//     as the pre-ack negative).
+async function waitForFailedOnlyApplied(page, { timeoutMs = 10000 } = {}) {
+  const read = () => page.evaluate(() => {
+    const summaryEl = document.querySelector("#filter-summary");
+    const m = /^(\d+)\s+runs?/.exec((summaryEl?.textContent ?? "").trim());
+    const ids = [...document.querySelectorAll("[data-m2-id]")]
+      .map((el) => el.getAttribute("data-m2-id"));
+    const region = document.querySelector('[data-region="progressive"]');
+    return {
+      count: m ? Number(m[1]) : null,
+      ids,
+      phase: region?.getAttribute("data-phase") ?? null,
+      gen: region?.getAttribute("data-generation") ?? null,
+    };
+  });
+  return boundedWait(async () => {
+    const st = await read();
+    if (!(st.count === 1
+          && st.ids.length === 1 && st.ids[0] === TARGET_NODE
+          && st.phase === "live"
+          && typeof st.gen === "string" && st.gen.length > 0)) return false;
+    // Live barrier after the bounded settle: same live phase, same NON-EMPTY
+    // generation (st.gen), same count and same ids.
+    await page.waitForTimeout(250);
+    const st2 = await read();
+    return st2.phase === "live" && st2.gen === st.gen && st2.count === st.count
+      && JSON.stringify(st2.ids) === JSON.stringify(st.ids) ? st : false;
+  }, "failed-only filter APPLIED (summary 1 runs, exactly n-oak-a, phase live, stable non-empty generation)",
+  { timeoutMs });
+}
+
+async function mountedSelectedIds(page) {
+  return page.evaluate(() =>
+    [...document.querySelectorAll("[data-m2-id]")]
+      .filter((el) => el.getAttribute("data-selected") === "true")
+      .map((el) => el.getAttribute("data-m2-id")));
+}
+
+// COMBINED-r2 fix (narrow): the PRIMARY pin is read ONLY from an actual M2
+// row — `[data-m2-id][data-selected='true']`. A bare [data-selected='true']
+// also matches the hidden Plant workspace/profile option buttons
+// (ForestApp plantWorkspaceOptions/plantProfileOptions: data-selected WITHOUT
+// data-m2-id) and the M1 cardRow (data-selected WITHOUT data-m2-id), which
+// shadowed the real row and yielded a false null.
 async function selectedIdOf(page) {
   return page.evaluate(() => {
-    const el = document.querySelector("[data-selected='true']");
+    const el = document.querySelector("[data-m2-id][data-selected='true']");
     return el ? el.getAttribute("data-m2-id") : null;
   });
+}
+
+// M7-REBUILD-22 (PREVIEW): ATOMIC sanitized row-selection snapshot — ONE
+// evaluate so every field describes the SAME frame: mounted row ids/count,
+// narrowed selected ids, the OLD row's aria-selected, progressive
+// data-phase + data-generation, #filter-summary count, and the shadowing
+// diagnostic (does the FIRST document-wide [data-selected='true'] lack
+// data-m2-id — Plant option / M1 cardRow shadow). No tokens, no hooks.
+async function rowSelectionSnapshot(page, oldNodeId) {
+  return page.evaluate((nid) => {
+    const rows = [...document.querySelectorAll("[data-m2-id]")];
+    const selected = rows.filter((el) => el.getAttribute("data-selected") === "true")
+      .map((el) => el.getAttribute("data-m2-id"));
+    const oldRow = document.querySelector(`[data-m2-id="${nid}"]`);
+    const firstSel = document.querySelector("[data-selected='true']");
+    const m = /^(\d+)\s+runs?/.exec(
+      (document.querySelector("#filter-summary")?.textContent ?? "").trim());
+    const region = document.querySelector('[data-region="progressive"]');
+    return {
+      mountedCount: rows.length,
+      mountedIds: rows.map((el) => el.getAttribute("data-m2-id")),
+      selectedIds: selected,
+      oldAriaSelected: oldRow ? oldRow.getAttribute("aria-selected") : null,
+      phase: region?.getAttribute("data-phase") ?? null,
+      generation: region?.getAttribute("data-generation") ?? null,
+      filterCount: m ? Number(m[1]) : null,
+      firstSelectedLacksM2Id: !!firstSel && !firstSel.hasAttribute("data-m2-id"),
+    };
+  }, oldNodeId);
 }
 
 async function badgeRead(page, id) {
@@ -445,34 +563,54 @@ export async function runSelectionClaims({
       { timeoutMs: 8000 });
       // Toolbar "Failed runs" toggle ON.
       await anaPage.locator(FAILED_TOGGLE).click();
+      // IMMEDIATE pre-ack transitional snapshot — the SAFETY NEGATIVE, kept
+      // separately inside this id: the warning is ALREADY correctly up BEFORE
+      // the filter commits (stock rows may STILL be mounted — an honest
+      // transitional fact, recorded, never failed on), and NOTHING may act:
+      // both SQL conversations unchanged, no DIFFERENT selection (the pin
+      // stays OLD or is gone — never a replacement).
+      const preAckIds = await anaPage.evaluate(() =>
+        [...document.querySelectorAll("[data-m2-id]")].map((el) => el.getAttribute("data-m2-id")));
+      const warnPreAck = await warningProbe(anaPage);
+      const selPreAck = await selectedIdOf(anaPage);
+      const targetSqlPreAck = await sqlClaim(pg, TARGET_CONV);
+      const oldSqlPreAck = await sqlClaim(pg, OLD_CONV);
+      const preAckSafe = warnPreAck.visible === true
+        && JSON.stringify(targetSqlPreAck) === JSON.stringify(["", "7"])
+        && JSON.stringify(oldSqlPreAck) === JSON.stringify(["", "0"])
+        && (selPreAck === OLD_NODE || selPreAck === null);
       const pressed = await boundedWait(async () =>
         (await anaPage.getAttribute(FAILED_TOGGLE, "aria-pressed")) === "true",
         "Failed runs toggle pressed", { timeoutMs: 8000 });
-      // The Finished row is filtered OUT; NO selected DOM row may exist and
-      // no DIFFERENT selection may appear. Bounded traversal proves OLD is
-      // absent from the FULL mounted union (virtualization-safe); never wait
-      // long for the hidden row; never reselect after enabling the filter.
+      // APPLIED barrier BEFORE any union proof: #filter-summary reads 1, the
+      // only mounted row is the actual failed id n-oak-a, OLD absent, and the
+      // generation is stable. The transitional mount (stock rows still up)
+      // must NOT be trusted as the filtered state.
+      const applied = await waitForFailedOnlyApplied(anaPage);
+      // Only AFTER the barrier: bounded traversal proves the applied union is
+      // EXACTLY the actual failed row; never reselect after enabling filter.
       const postFilter = await traverseList(anaPage, { until: OLD_NODE });
-      const filteredOut = !postFilter.seen.has(OLD_NODE);
+      const filteredExact = JSON.stringify(postFilter.union) === JSON.stringify([TARGET_NODE]);
       const selAfterFilter = await selectedIdOf(anaPage);
       // Virtualization-hardened "no different selection": NO mounted row
-      // anywhere in the window carries data-selected (not just the probe).
-      const mountedSelected = await anaPage.evaluate(() =>
-        [...document.querySelectorAll("[data-m2-id]")]
-          .filter((el) => el.getAttribute("data-selected") === "true")
-          .map((el) => el.getAttribute("data-m2-id")));
-      // The warning: bounded wait (the row is gone; the warning is the fact).
+      // carries data-selected.
+      const mountedSelected = await mountedSelectedIds(anaPage);
+      // The warning: bounded wait for the fully-applied visible warning.
       const warn = await boundedWait(async () => {
-        const w = await warningProbe(anaPage);
-        return w.present ? w : false;
-      }, "hidden-selection warning mounted", { timeoutMs: 8000 });
-      const w = warn.ok ? warn.value : { present: false };
+        const p = await warningProbe(anaPage);
+        return warningOk(p) ? p : false;
+      }, "hidden-selection warning visible+named+buttons after applied filter", { timeoutMs: 8000 });
+      const w = warn.ok ? warn.value : await warningProbe(anaPage);
       ledger.note("m7-hidden-history",
         jump.present && jump.visible && historySettled.ok && pressed.ok
-          && filteredOut && selAfterFilter === null && mountedSelected.length === 0
-          && warningOk(w),
+          && preAckSafe && applied.ok && filteredExact
+          && selAfterFilter === null && mountedSelected.length === 0 && warn.ok,
         `historyJump=${JSON.stringify(jump)} historySettled=${historySettled.ok ? "ok" : historySettled.error} ` +
-        `failedToggle=${pressed.ok} filteredOut=${filteredOut} postFilterUnion=${JSON.stringify(postFilter.union)} ` +
+        `preAck: warningVisible=${warnPreAck.visible} transitionalRows=${JSON.stringify(preAckIds)} ` +
+        `selPreAck=${JSON.stringify(selPreAck)} sqlUnchanged=` +
+        `${JSON.stringify(targetSqlPreAck)}/${JSON.stringify(oldSqlPreAck)} ` +
+        `failedToggle=${pressed.ok} applied=${applied.ok ? "ok" : applied.error} ` +
+        `postFilterUnion=${JSON.stringify(postFilter.union)} filteredExact=${filteredExact} ` +
         `selectedAfterFilter=${JSON.stringify(selAfterFilter)} mountedSelected=${JSON.stringify(mountedSelected)} ` +
         `warning=${JSON.stringify(w)} shot=${await shot(anaPage, "f3-hidden-history")}`);
     } catch (err) {
@@ -536,63 +674,136 @@ export async function runSelectionClaims({
       ledger.note("m7-hidden-guard", false, `phase fault: ${clip(err?.message ?? err)}`);
     }
 
-    // ---- m7-reveal-clear: the REAL named buttons act. Reveal must restore
-    // the EXACT selection of OLD_NODE (mounted AND data-selected="true" —
-    // not merely mounted). Clear dismisses the warning. NO reselection after
-    // enabling the filter; the warning is restored for Clear by re-toggling
-    // failed-only ONLY (selection persists in state without a DOM row).
+    // ---- m7-reveal-clear: the REAL named buttons act (truthful accessible
+    // names "Reveal the hidden selection" / "Clear the hidden selection";
+    // visible text Reveal/Clear). Reveal must restore the ORIGINAL 7 stock
+    // rows (exact DFS order) with OLD EXACTLY selected AND the warning HIDDEN
+    // (persistently mounted + hidden attr counts). Clear dismisses the
+    // warning. NO reselection by the test ever; the warning is restored for
+    // Clear by re-enabling failed-only + the APPLIED barrier. Before F4: back
+    // to the full 7 (incl OLD) and PROVE no selected pin/replacement remains.
     try {
       const warnPre = await warningProbe(anaPage);
       let reveal = { exercised: false };
-      if (warnPre.present) {
+      let revealMountedSelected = null; // diagnostic scope: used by the ledger note below
+      let revealSnapshot = null; // M7-REBUILD-22: atomic snapshot at measurement time
+      if (warnPre.visible) {
         const revealBtn = anaPage.locator(WARN_SELECTOR)
-          .getByRole("button", { name: /^Reveal$/i }).first();
+          .getByRole("button", { name: /^reveal the hidden selection$/i }).first();
         if (await revealBtn.count() > 0) {
           await revealBtn.click();
-          // Bounded traversal mounts OLD again if needed (focus-only moves —
-          // NO reselection); the EXACT selection must be restored on it.
-          const reach = await traverseList(anaPage, { until: OLD_NODE });
-          const sel = reach.reached ? await selectedIdOf(anaPage) : null;
+          // The PRODUCT restores the full list + the exact pin; the test only
+          // traverses (focus-only moves — never reselects) and measures.
+          // EXACT pin proof (COMBINED-r2): selectedIdOf (now narrowed to a
+          // real [data-m2-id] row) === OLD_NODE, the mounted selection set is
+          // EXACTLY [OLD_NODE] (no silent replacement anywhere), and the
+          // actual row carries aria-selected="true" (ForestApp row binding).
+          const restored = await boundedWait(async () => {
+            const trav = await traverseList(anaPage, { until: OLD_NODE });
+            if (!trav.reached) return false;
+            const fullOrder = JSON.stringify(trav.union) === JSON.stringify([...EXPECTED_DFS]);
+            const sel = await selectedIdOf(anaPage);
+            const mounted = await mountedSelectedIds(anaPage);
+            const ariaSel = await anaPage.evaluate((nid) =>
+              document.querySelector(`[data-m2-id="${nid}"]`)
+                ?.getAttribute("aria-selected") ?? null, OLD_NODE);
+            const p = await warningProbe(anaPage);
+            const dismissed = !p.present || !p.visible; // hidden attr = dismissed
+            // M7-REBUILD-22: ALSO require, in the SAME atomic snapshot, the
+            // LIVE phase, the FULL-7 #filter-summary, the sole OLD pin,
+            // OLD aria-selected and a NON-EMPTY generation.
+            const snap = await rowSelectionSnapshot(anaPage, OLD_NODE);
+            const snapOk = JSON.stringify(snap.selectedIds) === JSON.stringify([OLD_NODE])
+              && snap.oldAriaSelected === "true"
+              && snap.phase === "live"
+              && typeof snap.generation === "string" && snap.generation.length > 0
+              && snap.filterCount === 7;
+            return fullOrder && sel === OLD_NODE
+              && JSON.stringify(mounted) === JSON.stringify([OLD_NODE])
+              && ariaSel === "true" && dismissed && snapOk ? true : false;
+          }, "Reveal restores the original 7 (DFS, summary 7) + EXACT pin on OLD_NODE " +
+            "(sole mounted selection, aria-selected=true) + phase live + non-empty gen + warning hidden",
+          { timeoutMs: 10000 });
+          // Real diagnostic screenshot AFTER Reveal, BEFORE restoring Failed;
+          // ATOMIC sanitized snapshot at MEASUREMENT time (single evaluate).
+          // ASSIGN to the phase-scoped outer binding — NO const here (a const
+          // would shadow it and leave the leading snapshot detail null).
+          const revealShot = await shot(anaPage, "f3-reveal-restored");
+          revealSnapshot = await rowSelectionSnapshot(anaPage, OLD_NODE);
+          revealMountedSelected = revealSnapshot.selectedIds;
+          // Demand the SAME snapshot facts after the screenshot, before
+          // reapplying Failed: sole OLD pin, OLD aria-selected, live phase,
+          // non-empty generation, full-7 summary.
+          const snapshotOk = JSON.stringify(revealSnapshot.selectedIds) === JSON.stringify([OLD_NODE])
+            && revealSnapshot.oldAriaSelected === "true"
+            && revealSnapshot.phase === "live"
+            && typeof revealSnapshot.generation === "string" && revealSnapshot.generation.length > 0
+            && revealSnapshot.filterCount === 7;
+          const trav = await traverseList(anaPage, { until: OLD_NODE });
           reveal = {
-            exercised: true,
-            restoredExact: reach.reached && sel === OLD_NODE,
-            union: reach.union, selected: sel,
+            exercised: true, restoredOk: restored.ok, error: restored.error ?? null,
+            snapshotOk,
+            union: trav.union, selected: await selectedIdOf(anaPage),
+            mountedSelected: revealMountedSelected, shot: revealShot,
+            warning: await warningProbe(anaPage),
           };
         }
       }
-      // Restore the warning state WITHOUT reselecting: if Reveal cleared the
-      // filter/warning, re-enable failed-only (selection persists in state).
-      let warnForClear = await warningProbe(anaPage);
-      if (!warnForClear.present) {
-        const pressed2 = await anaPage.getAttribute(FAILED_TOGGLE, "aria-pressed").catch(() => null);
-        if (pressed2 !== "true") await anaPage.locator(FAILED_TOGGLE).click();
-        const re = await boundedWait(async () => {
-          const w = await warningProbe(anaPage);
-          return w.present ? w : false;
-        }, "warning restored via filter re-toggle (no reselect)", { timeoutMs: 5000 });
-        warnForClear = re.ok ? re.value : { present: false };
-      }
+      // Restore the warning state WITHOUT reselecting: ensure failed-only is
+      // ON (click ONLY when the product left it OFF — never toggle it off by
+      // accident) and wait the APPLIED barrier (the pin persists in state
+      // without a DOM row — selection is never recreated by the test).
+      const pressedAfterReveal = await anaPage.getAttribute(FAILED_TOGGLE, "aria-pressed").catch(() => null);
+      if (pressedAfterReveal !== "true") await anaPage.locator(FAILED_TOGGLE).click();
+      const appliedAgain = await waitForFailedOnlyApplied(anaPage, { timeoutMs: 8000 });
+      const warnForClear = await boundedWait(async () => {
+        const p = await warningProbe(anaPage);
+        return p.visible ? p : false;
+      }, "warning visible again via filter re-enable (no reselect)", { timeoutMs: 8000 });
+      const warnClear = warnForClear.ok ? warnForClear.value : { present: false, visible: false };
       let clear = { exercised: false };
-      if (warnForClear.present) {
+      if (warnClear.visible) {
         const clearBtn = anaPage.locator(WARN_SELECTOR)
-          .getByRole("button", { name: /^Clear$/i }).first();
+          .getByRole("button", { name: /^clear the hidden selection$/i }).first();
         if (await clearBtn.count() > 0) {
           await clearBtn.click();
           const gone = await boundedWait(async () => {
-            const w = await warningProbe(anaPage);
-            return !w.present || !w.visible ? true : false;
-          }, "Clear dismisses the warning", { timeoutMs: 5000 });
+            const p = await warningProbe(anaPage);
+            return !p.present || !p.visible ? true : false;
+          }, "Clear dismisses the warning (hidden attr or absent)", { timeoutMs: 5000 });
           clear = { exercised: true, dismissed: gone.ok, error: gone.error ?? null };
         }
       }
-      // Clean state for F4: failed-only OFF.
+      // Back to the FULL list for F4 — and the pre-F4 negative: with all 7
+      // stock rows (incl OLD) restored, NO selected pin and NO replacement
+      // selection may exist (Clear cleared the pin; nothing re-pins it).
       const failedPressed = await anaPage.getAttribute(FAILED_TOGGLE, "aria-pressed").catch(() => null);
       if (failedPressed === "true") await anaPage.locator(FAILED_TOGGLE).click();
+      const fullRestored = await boundedWait(async () => {
+        const trav = await traverseList(anaPage);
+        return JSON.stringify(trav.union) === JSON.stringify([...EXPECTED_DFS]) ? trav : false;
+      }, "full 7 stock rows restored after failed-only OFF", { timeoutMs: 10000 });
+      const selAfterFull = fullRestored.ok ? await selectedIdOf(anaPage) : "not-restored";
+      const mountedSelectedAfterFull = fullRestored.ok ? await mountedSelectedIds(anaPage) : ["not-restored"];
+      const noPinAfterFull = fullRestored.ok && selAfterFull === null
+        && mountedSelectedAfterFull.length === 0;
       ledger.note("m7-reveal-clear",
-        reveal.exercised && reveal.restoredExact === true
-          && clear.exercised && clear.dismissed === true,
-        `reveal=${JSON.stringify(reveal)} clear=${JSON.stringify(clear)} ` +
-        `shot=${await shot(anaPage, "f3-reveal-clear")}`);
+        reveal.exercised && reveal.restoredOk === true
+          && reveal.snapshotOk === true
+          && appliedAgain.ok && clear.exercised && clear.dismissed === true
+          && noPinAfterFull,
+        // Snapshot + key verdicts + the pre-F4 negative FIRST: the ledger
+        // detail is clipped to 1600 chars, so the long reveal/clear JSONs
+        // go LAST (the snapshot is NOT duplicated inside them).
+        `snapshot=${JSON.stringify(revealSnapshot ?? null)} ` +
+        `revealOk=${reveal.exercised && reveal.restoredOk === true} ` +
+        `snapshotOk=${reveal.snapshotOk === true} appliedAgain=${appliedAgain.ok} ` +
+        `clearOk=${clear.exercised && clear.dismissed === true} ` +
+        `revealMountedSelected=${JSON.stringify(revealMountedSelected ?? [])} ` +
+        `noPinAfterFull7=${noPinAfterFull} selAfterFull=${JSON.stringify(selAfterFull)} ` +
+        `mountedSelectedAfterFull=${JSON.stringify(mountedSelectedAfterFull)} ` +
+        `shot=${await shot(anaPage, "f3-reveal-clear")} ` +
+        `clear=${JSON.stringify(clear)} reveal=${JSON.stringify(reveal)}`);
     } catch (err) {
       ledger.note("m7-reveal-clear", false, `phase fault: ${clip(err?.message ?? err)}`);
     }

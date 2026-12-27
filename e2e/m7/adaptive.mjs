@@ -531,6 +531,67 @@ async function pickVisibleCard(page) {
 }
 
 // ---------------------------------------------------------------------------
+// [M7 combined-r1] Transition evidence + WS-APPLIED waits.
+// Significant transitions (stage crossings Home/End, Reset/0) record the
+// PUBLISHED window facts — generation, phase, data-window-origin-y, camera,
+// selected ids and diagnostic hit ids/positions — with before/after
+// screenshots. After a switch we await the ACTUAL ws-applied live state
+// (data-phase "live" per M2Projection.Phase + expected published stage +
+// stable window origin/worldTop/generation across two consecutive polls),
+// NOT just the camera settle: a settled camera can precede the window
+// replacement, and measuring then reads a half-applied viewport.
+// ---------------------------------------------------------------------------
+async function windowFacts(page) {
+  return page.evaluate(() => {
+    const el = document.querySelector("[data-region='progressive']");
+    if (!el) return null;
+    const d = el.dataset;
+    const num = (v) => (v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null);
+    return {
+      generation: d.generation ?? "",
+      phase: d.phase ?? "",
+      stage: d.stage ?? "",
+      worldTop: num(d.worldTop),
+      windowOriginY: num(d.windowOriginY),
+    };
+  });
+}
+
+async function transitionEvidence(page, camRes, label) {
+  const wf = await windowFacts(page);
+  const sel = await selectionIds(page);
+  const hits = parseHits(await page.evaluate(() => window.__dfHits));
+  const sample = hits.slice(0, 8)
+    .map((h) => `${h.id}@(${Math.round(h.x ?? 0)},${Math.round(h.y ?? 0)},${Math.round(h.w ?? 0)}x${Math.round(h.h ?? 0)})`)
+    .join(" ");
+  const cam = camRes?.ok && camRes.cam
+    ? `${(camRes.cam.scale ?? NaN).toFixed(4)},${camRes.cam.offsetX},${camRes.cam.offsetY},stage=${camRes.cam.stage}`
+    : "?";
+  return `${label}: gen="${wf?.generation ?? "?"}" phase=${wf?.phase ?? "?"} stage=${wf?.stage ?? "?"} ` +
+    `winOriginY=${wf?.windowOriginY ?? "?"} worldTop=${wf?.worldTop ?? "?"} cam=[${cam}] ` +
+    `selected=${clip(JSON.stringify(sel), 120)} hits=${hits.length}${hits.length > 8 ? "+…" : ""}[${sample}]`;
+}
+
+// The ACTUAL ws-applied live stage+viewport after a switch: data-phase
+// "live" + expected published stage + window origin/worldTop/generation
+// STABLE across two consecutive polls (no in-flight window swap) + camera
+// settled. Bounded; never throws (boundedWait shape).
+async function waitAppliedLive(page, { expectStage = null, timeoutMs = 10000 } = {}) {
+  let prevKey = null;
+  return boundedWait(async () => {
+    const wf = await windowFacts(page);
+    if (!wf || wf.phase !== "live") return false;
+    if (expectStage !== null && wf.stage !== expectStage) return false;
+    const cam = await settle(page, { timeoutMs: 2000 });
+    if (!cam.ok) return false;
+    const key = `${wf.generation}|${wf.windowOriginY}|${wf.worldTop}`;
+    if (prevKey === null) { prevKey = key; return false; } // first poll: baseline
+    if (key !== prevKey) { prevKey = key; return false; }  // mid window swap
+    return { wf, cam };
+  }, `ws-applied live stage=${expectStage ?? "*"}`, { timeoutMs, pollMs: 150 });
+}
+
+// ---------------------------------------------------------------------------
 // Main entry. Signature is the frozen registration contract:
 //   runAdaptive({server, pg, browser, contexts, recorder, runDir, stub,
 //                producerToken, seed, repoRoot, assetRoot})
@@ -556,6 +617,13 @@ export async function runAdaptive({
   const pages = [];
   let anaPage = null;
   let mobilePage = null;
+  // [combined-r1] Known card WORLD rects captured at exact identity (phase 2
+  // start) — the reference for the phase-5 empty-area proof and the 800%
+  // real-wheel pan target — plus the anchor's ORIGINAL screen placement
+  // (post-aggregate and post-bounds restoration checks). Both start empty;
+  // every consumer bounds.
+  let knownCards = [];
+  let anchorHit0 = null;
 
   // Fixture facts (dynamic import — a pending module NEVER gates this case).
   let fixture = null;
@@ -845,6 +913,32 @@ export async function runAdaptive({
         `zoom-reset returns to EXACT identity: scale=${idCam.ok ? idCam.cam.scale : "?"} ` +
         `x=${idCam.ok ? idCam.cam.offsetX : "?"} y=${idCam.ok ? idCam.cam.offsetY : "?"} exact=${identityExact}`);
 
+      // [combined-r1] Fresh-top-fixture reference at EXACT identity: known
+      // card world rects (phase-5 empty-area proof + wheel-pan target), the
+      // anchor's ORIGINAL screen placement (post-aggregate Reset/0 <=2px
+      // requirement), and transition evidence BEFORE every significant
+      // switch below. Pure measurement — no reselect, no masking.
+      const idEvidence = await transitionEvidence(anaPage, idCam, "sync/identity(before Home)");
+      ledger.note("m7-zoom-sync", true, idEvidence);
+      await shot(anaPage, "sync-identity-before-home");
+      const identityHits = parseHits(await anaPage.evaluate(() => window.__dfHits));
+      anchorHit0 = idCam.ok && pickedId
+        ? (identityHits.find((h) => h.id === pickedId) ?? null) : null;
+      knownCards = idCam.ok ? identityHits.map((h) => {
+        const a = cameraWorldAt(idCam.cam, h.x ?? 0, h.y ?? 0);
+        const b = cameraWorldAt(idCam.cam, (h.x ?? 0) + (h.w ?? 0), (h.y ?? 0) + (h.h ?? 0));
+        if (!a || !b) return null;
+        return {
+          id: h.id ?? "",
+          x0: Math.min(a.x, b.x), y0: Math.min(a.y, b.y),
+          x1: Math.max(a.x, b.x), y1: Math.max(a.y, b.y),
+        };
+      }).filter(Boolean) : [];
+      ledger.note("m7-zoom-sync", knownCards.length > 0,
+        `identity reference: knownCards=${knownCards.length} ` +
+        `anchorHit0=${anchorHit0 ? `${anchorHit0.id}@(${anchorHit0.x},${anchorHit0.y})` : "ABSENT"} ` +
+        `(first visible hits: ${identityHits.slice(0, 4).map((h) => h.id).join(",") || "none"})`);
+
       const slider = await sliderProbe(anaPage);
       const sliderPresent = slider.present && slider.visible;
 
@@ -876,6 +970,9 @@ export async function runAdaptive({
 
         // Home -> raw 0 (5%), End -> raw 1000 (800%): EXACT + camera/readout
         // follow + aria-valuetext one-decimal percent.
+        // [combined-r1 fix] Generation baseline: the live window switch MUST
+        // change the published generation (fresh data read before the press).
+        const genBeforeHome = (await windowFacts(anaPage))?.generation ?? "";
         await anaPage.keyboard.press("Home");
         await anaPage.waitForTimeout(200);
         const home = await sliderProbe(anaPage);
@@ -888,7 +985,27 @@ export async function runAdaptive({
           && home.ariaValueText === formatPercentOneDecimal(5) + "%";
         ledger.note("m7-zoom-sync", homeOk,
           `Home: raw=${home.value} cameraPct=${homePct === null ? "?" : homePct.toFixed(4)} readout=${homeReadout} valuetext="${home.ariaValueText}" exact=${homeOk}`);
+        // [combined-r1] SIGNIFICANT TRANSITION: Home crosses into AGGREGATE.
+        // Await the ACTUAL ws-applied live stage+viewport (not just camera),
+        // then evidence + after-shot.
+        const homeApplied = await waitAppliedLive(anaPage, { expectStage: "aggregate" });
+        ledger.note("m7-zoom-sync", homeApplied.ok,
+          `Home applied: ${homeApplied.ok ? `live aggregate (winOriginY=${homeApplied.value.wf.windowOriginY} gen="${homeApplied.value.wf.generation}")` : homeApplied.error}`);
+        // [combined-r1 fix] REQUIRE the live generation change with FRESH
+        // data (read after the applied wait, never the pre-press baseline):
+        const homeWf = await windowFacts(anaPage);
+        const homeGenChanged = homeApplied.ok
+          && (homeWf?.generation ?? "") !== genBeforeHome
+          && homeWf?.phase === "live";
+        ledger.note("m7-zoom-sync", homeGenChanged,
+          `Home live generation change: "${genBeforeHome}" -> "${homeWf?.generation ?? "?"}" phase=${homeWf?.phase ?? "?"} changed=${homeGenChanged}`);
+        ledger.note("m7-zoom-sync", true,
+          await transitionEvidence(anaPage, homeApplied.ok ? homeApplied.value.cam : homeCam, "sync/after-Home"));
+        await shot(anaPage, "sync-after-home");
 
+        // [combined-r1 fix] Generation baseline for the End transition (the
+        // generation AS OF the applied Home window — fresh, not stale).
+        const genBeforeEnd = (await windowFacts(anaPage))?.generation ?? "";
         await anaPage.keyboard.press("End");
         await anaPage.waitForTimeout(200);
         const end = await sliderProbe(anaPage);
@@ -901,6 +1018,21 @@ export async function runAdaptive({
           && end.ariaValueText === formatPercentOneDecimal(800) + "%";
         ledger.note("m7-zoom-sync", endOk,
           `End: raw=${end.value} cameraPct=${endPct === null ? "?" : endPct.toFixed(4)} readout=${endReadout} valuetext="${end.ariaValueText}" exact=${endOk}`);
+        // [combined-r1] SIGNIFICANT TRANSITION: End -> 800% (full stage).
+        const endApplied = await waitAppliedLive(anaPage, { expectStage: "full" });
+        ledger.note("m7-zoom-sync", endApplied.ok,
+          `End applied: ${endApplied.ok ? `live full (winOriginY=${endApplied.value.wf.windowOriginY} gen="${endApplied.value.wf.generation}")` : endApplied.error}`);
+        // [combined-r1 fix] REQUIRE the live generation change with FRESH
+        // data (read after the applied wait).
+        const endWf = await windowFacts(anaPage);
+        const endGenChanged = endApplied.ok
+          && (endWf?.generation ?? "") !== genBeforeEnd
+          && endWf?.phase === "live";
+        ledger.note("m7-zoom-sync", endGenChanged,
+          `End live generation change: "${genBeforeEnd}" -> "${endWf?.generation ?? "?"}" phase=${endWf?.phase ?? "?"} changed=${endGenChanged}`);
+        ledger.note("m7-zoom-sync", true,
+          await transitionEvidence(anaPage, endApplied.ok ? endApplied.value.cam : endCam, "sync/after-End"));
+        await shot(anaPage, "sync-after-end");
 
         // Keyboard precision inside the 20..130 band: EXACT targets via the
         // adaptive ctrl-wheel (the SAME path as the baseline), then a
@@ -1077,6 +1209,31 @@ export async function runAdaptive({
       const kZeroSlider = await sliderProbe(anaPage);
       ledger.note("m7-zoom-sync", kZeroExact && sliderSyncedWith(kZeroSlider, kZero.ok ? kZero.cam : null),
         `keyboard 0: identity exact=${kZeroExact} sliderRaw=${kZeroSlider.value ?? "absent"} (659 = 100% raw)`);
+      // [combined-r1] SIGNIFICANT TRANSITION: 0/Reset AFTER the aggregate
+      // crossing (Home). Await the ws-applied live full stage+viewport, then
+      // REQUIRE the EXACT same selected id and the ORIGINAL card placement
+      // (<= 2 CSS px) at this fresh top fixture. NO reselect, NO masking —
+      // pure measurement; a lost anchor or drifted placement stays RED.
+      const zeroApplied = await waitAppliedLive(anaPage, { expectStage: "full" });
+      ledger.note("m7-zoom-sync", zeroApplied.ok,
+        `0 applied: ${zeroApplied.ok ? `live full (winOriginY=${zeroApplied.value.wf.windowOriginY} gen="${zeroApplied.value.wf.generation}")` : zeroApplied.error}`);
+      ledger.note("m7-zoom-sync", true,
+        await transitionEvidence(anaPage, zeroApplied.ok ? zeroApplied.value.cam : kZero, "sync/after-0(reset)"));
+      await shot(anaPage, "sync-after-zero");
+      const selZero = await selectionIds(anaPage);
+      const zeroHits = parseHits(await anaPage.evaluate(() => window.__dfHits));
+      const zeroHit = pickedId ? (zeroHits.find((h) => h.id === pickedId) ?? null) : null;
+      const placementDelta = anchorHit0 && zeroHit
+        ? Math.max(Math.abs((zeroHit.x ?? 0) - (anchorHit0.x ?? 0)),
+          Math.abs((zeroHit.y ?? 0) - (anchorHit0.y ?? 0)))
+        : null;
+      const sameIdOk = pickedId !== null && selZero.includes(pickedId);
+      const placementOk = placementDelta !== null && placementDelta <= 2;
+      ledger.note("m7-zoom-sync", sameIdOk && placementOk,
+        `post-aggregate 0/Reset: selected=${clip(JSON.stringify(selZero), 120)} sameId=${sameIdOk} ` +
+        `anchor=${pickedId ?? "none"} placementDeltaPx=${placementDelta === null ? "?" : placementDelta.toFixed(2)} ` +
+        `(<=2 required; NO reselect, NO masking; hits=${zeroHits.length} ` +
+        `first=[${zeroHits.slice(0, 4).map((h) => h.id).join(",")}]`);
 
       // Selection anchor survived phase 2 (zoom paths never touch selection;
       // a LOST selection is a fail-closed finding).
@@ -1084,6 +1241,8 @@ export async function runAdaptive({
       const anchorAlive = pickedId ? selNow.includes(pickedId) : selNow.length > 0;
       ledger.note("m7-zoom-sync", selNow.length > 0 && anchorAlive,
         `selection after sync paths: ${clip(JSON.stringify(selNow))} anchorAlive=${anchorAlive}`);
+      ledger.note("m7-zoom-sync", true,
+        await transitionEvidence(anaPage, await settle(anaPage, { timeoutMs: 3000 }), "sync/phase2-end"));
     } catch (err) {
       ledger.note("m7-zoom-sync", false, `phase fault: ${clip(err?.message ?? err)}`);
       await shot(anaPage, "sync-fault").catch(() => {});
@@ -1568,6 +1727,23 @@ export async function runAdaptive({
         const seek = await seekPctWheel(anaPage, 800, { budgetSteps: 12 });
         ceilScales = seek.scales;
       }
+      // [combined-r1 fix] The ceiling read must NOT be a premature PRE-LIVE
+      // snapshot: await the ws-applied live full stage+viewport with a
+      // NONEMPTY generation and FINITE window origin/worldTop BEFORE the
+      // measurement. The immediate ceiling gate itself (exact scale,
+      // published stage, ceilGeo.ok over the 300x105 design) is PRESERVED
+      // on the fresh post-applied read.
+      const ceilApplied = await waitAppliedLive(anaPage, { expectStage: "full" });
+      const ceilWf = await windowFacts(anaPage);
+      const ceilAppliedOk = ceilApplied.ok
+        && (ceilWf?.generation ?? "").length > 0
+        && Number.isFinite(ceilWf?.windowOriginY) && Number.isFinite(ceilWf?.worldTop);
+      ledger.note("m7-zoom-bounds", ceilAppliedOk,
+        `End applied before ceiling read: ${ceilAppliedOk
+          ? `live gen="${ceilWf?.generation}" winOriginY=${ceilWf?.windowOriginY} worldTop=${ceilWf?.worldTop}`
+          : (ceilApplied.ok
+            ? `unapplied facts: gen="${ceilWf?.generation ?? "?"}" winOriginY=${ceilWf?.windowOriginY} worldTop=${ceilWf?.worldTop}`
+            : ceilApplied.error)}`);
       const ceilCam = await settle(anaPage, { timeoutMs: 8000 });
       const ceilScale = ceilCam.ok ? ceilCam.cam.scale : null;
       const ceilExact = ceilScale !== null && Math.abs(ceilScale - CAMERA_MAX_SCALE) < 1e-6;
@@ -1582,6 +1758,80 @@ export async function runAdaptive({
         `stage=${ceilStage} expected=${ceilExpectedStage} via ${ceilScales.length} events ok=${ceilStageOk} ` +
         `cards@800%=${ceilGeo.count} geoOk=${ceilGeo.ok} (fixed 300x105 world design holds at the clamp)`);
 
+      // [combined-r1] cards@800% == 0: the CENTRED End zoom can project an
+      // EMPTY world area. Prove that honestly (visible world rect from the
+      // settled camera vs the identity-captured known card world rects).
+      // Product issues are REPORTED in the facts, never masked: if cards
+      // INTERSECT the visible area but publish no hits, that is a fail.
+      const boxC = await canvasBox(anaPage);
+      if ((ceilGeo.count ?? 0) === 0) {
+        const v0 = ceilCam.ok && boxC ? cameraWorldAt(ceilCam.cam, 0, 0) : null;
+        const v1 = ceilCam.ok && boxC ? cameraWorldAt(ceilCam.cam, boxC.width, boxC.height) : null;
+        const hitKnown = v0 && v1 ? knownCards.filter((k) =>
+          k.x0 < v1.x && k.x1 > v0.x && k.y0 < v1.y && k.y1 > v0.y) : [];
+        const emptyProven = !!v0 && !!v1 && knownCards.length > 0 && hitKnown.length === 0;
+        ledger.note("m7-zoom-bounds", emptyProven,
+          `empty-area proof@800%: visible world rect ` +
+          `[${v0 ? `${v0.x.toFixed(0)},${v0.y.toFixed(0)}` : "?"}..${v1 ? `${v1.x.toFixed(0)},${v1.y.toFixed(0)}` : "?"}] ` +
+          `vs ${knownCards.length} known card world rects — intersecting=${hitKnown.length} emptyProven=${emptyProven}` +
+          (hitKnown.length > 0
+            ? " PRODUCT ISSUE (report to coordinator): cards EXIST in the visible world area but publish no hits"
+            : ""));
+        await shot(anaPage, "bounds-800-centered");
+      }
+
+      // [combined-r1 fix] At 800% the pan requirement is UNCONDITIONAL —
+      // whether initially empty or not: a REAL wheel pan (no ctrl = PAN;
+      // ForestCameraInput panBy(target, -deltaX, -deltaY), so to move
+      // content by S screen px the wheel delta is -S; axes x<->deltaX,
+      // y<->deltaY) to the SELECTED known card, then require real card
+      // hits, accurate 300x105 geometry, panApplied.ok, ACTUAL scale 8
+      // (Camera.MaxScale exact) and the CORRECT target id. The loop
+      // re-derives the delta from the LIVE camera each bounded step (no
+      // blind accumulation, no random clicks, no re-measure-away).
+      const target = pickedId
+        ? (knownCards.find((k) => k.id === pickedId) ?? null)
+        : (knownCards[0] ?? null);
+      if (!target || !ceilCam.ok || !boxC) {
+        ledger.note("m7-zoom-bounds", false,
+          `wheel-pan@800%: selected known card target unavailable (pickedId=${pickedId ?? "none"} ` +
+          `knownCards=${knownCards.length} cam=${ceilCam.ok} box=${!!boxC}) — REQUIRED at 800%`);
+      } else {
+        const tcx = (target.x0 + target.x1) / 2;
+        const tcy = (target.y0 + target.y1) / 2;
+        let cur = cameraScreenOf(ceilCam.cam, tcx, tcy);
+        const wx = boxC.left + boxC.width / 2;
+        const wy = boxC.top + boxC.height / 2;
+        for (let step = 0; step < 3 && cur; step += 1) {
+          const dx = boxC.width / 2 - cur.x;
+          const dy = boxC.height / 2 - cur.y;
+          if (Math.hypot(dx, dy) <= 2) break;
+          await wheelAt(anaPage, -dx, -dy, { x: wx, y: wy });
+          const c2 = await settle(anaPage, { timeoutMs: 5000 });
+          if (!c2.ok) break;
+          cur = cameraScreenOf(c2.cam, tcx, tcy);
+        }
+        const panCam = await settle(anaPage, { timeoutMs: 8000 });
+        const panApplied = await waitAppliedLive(anaPage, { expectStage: "full" });
+        const panHits = parseHits(await anaPage.evaluate(() => window.__dfHits));
+        const panGeo = cardGeometryReport(panHits, panCam.ok ? (panCam.cam.scale ?? 1) : 1);
+        const targetVisible = panHits.some((h) => h.id === target.id);
+        const panScaleExact = panCam.ok
+          && Math.abs((panCam.cam.scale ?? 0) - CAMERA_MAX_SCALE) < 1e-6;
+        const panScreen = panCam.ok && cur ? cameraScreenOf(panCam.cam, tcx, tcy) : null;
+        const centeredDelta = panScreen
+          ? Math.hypot(panScreen.x - boxC.width / 2, panScreen.y - boxC.height / 2) : null;
+        ledger.note("m7-zoom-bounds",
+          panHits.length > 0 && panGeo.ok && targetVisible && panApplied.ok && panScaleExact,
+          `wheel-pan@800% to ${target.id}: realCardHits=${panHits.length} targetVisible=${targetVisible} ` +
+          `centeredDeltaPx=${centeredDelta === null ? "?" : centeredDelta.toFixed(1)} geoOk=${panGeo.ok} ` +
+          `scale=${panCam.ok ? panCam.cam.scale : "?"} actualScale8=${panScaleExact} applied=${panApplied.ok} ` +
+          `(REAL wheel pan panBy semantics; no clicks, no random probes)`);
+        ledger.note("m7-zoom-bounds", true,
+          await transitionEvidence(anaPage, panCam, "bounds/after-wheel-pan"));
+        await shot(anaPage, "bounds-800-panned");
+      }
+
       // Overshoot at the ceiling: extra real zoom-in attempts stay clamped.
       for (let i = 0; i < 3; i += 1) {
         await anaPage.locator('[data-action="zoom-in"]').click();
@@ -1593,12 +1843,35 @@ export async function runAdaptive({
         `overshoot at ceiling: scale stays ${overCeil.ok ? overCeil.cam.scale : "?"} == ${CAMERA_MAX_SCALE} held=${ceilHeld}`);
 
       // Reset back to identity; health after the bounds phase.
+      // [combined-r1 fix] After bounds TOO: await the ws-applied live full
+      // stage+viewport, then verify the NORMAL camera is restored (EXACT
+      // identity: scale AND offsets), the EXACT selected id and the ORIGINAL
+      // card placement (<=2 CSS px vs the identity reference). No reselect,
+      // no masking.
       await anaPage.locator('[data-action="zoom-reset"]').click();
+      const resetApplied = await waitAppliedLive(anaPage, { expectStage: "full" });
       const resetCam = await settle(anaPage, { timeoutMs: 8000 });
-      const backExact = resetCam.ok && Math.abs((resetCam.cam.scale ?? 0) - 1) < 1e-6;
+      const backExact = resetCam.ok
+        && Math.abs((resetCam.cam.scale ?? 0) - 1) < 1e-6
+        && Math.abs(resetCam.cam.offsetX ?? 99) < 1e-6
+        && Math.abs(resetCam.cam.offsetY ?? 99) < 1e-6;
+      const selBack = await selectionIds(anaPage);
+      const backHits = parseHits(await anaPage.evaluate(() => window.__dfHits));
+      const backHit = pickedId ? (backHits.find((h) => h.id === pickedId) ?? null) : null;
+      const backPlacement = anchorHit0 && backHit
+        ? Math.max(Math.abs((backHit.x ?? 0) - (anchorHit0.x ?? 0)),
+          Math.abs((backHit.y ?? 0) - (anchorHit0.y ?? 0)))
+        : null;
+      const backSelOk = pickedId !== null && selBack.includes(pickedId);
+      const backPlaceOk = backPlacement !== null && backPlacement <= 2;
       const conn = await connectionFacts(anaPage);
-      ledger.note("m7-zoom-bounds", backExact && connectionHealthy(conn),
-        `post-bounds: identity=${backExact} connection=${clip(JSON.stringify(conn))} healthy=${connectionHealthy(conn)}`);
+      ledger.note("m7-zoom-bounds", resetApplied.ok && backExact && backSelOk && backPlaceOk && connectionHealthy(conn),
+        `post-bounds: identity(scale+offsets)=${backExact} applied=${resetApplied.ok} ` +
+        `selected=${clip(JSON.stringify(selBack), 120)} sameId=${backSelOk} anchor=${pickedId ?? "none"} ` +
+        `placementDeltaPx=${backPlacement === null ? "?" : backPlacement.toFixed(2)} (<=2 required; NO reselect/masking) ` +
+        `connection=${clip(JSON.stringify(conn))} healthy=${connectionHealthy(conn)}`);
+      ledger.note("m7-zoom-bounds", true,
+        await transitionEvidence(anaPage, resetCam, "bounds/after-reset"));
     } catch (err) {
       ledger.note("m7-zoom-bounds", false, `phase fault: ${clip(err?.message ?? err)}`);
       await shot(anaPage, "bounds-fault").catch(() => {});
