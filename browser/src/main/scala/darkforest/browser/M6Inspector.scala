@@ -109,6 +109,15 @@ import scala.util.{Success, Try}
  * each history row's details disclosure carries a DISTINCT accessible name
  * (event action + exact local clock). All new styling lives in
  * [[M6Inspector]].css — no external stylesheet hook required.
+ *
+ * M7: constructor gains `openConversation: Signal[Option[(String,
+ * Boolean)]]` (URL, different-demo-example; supplied by ForestApp). A
+ * native "Open conversation ↗" anchor (`.m7-open-conversation`,
+ * `data-action="open-conversation"`, wrapper `.m7-conversation-action`,
+ * status `.m7-conversation-note`; CSS owned separately) renders
+ * immediately after the run-title header; linkless states remove the
+ * link and href entirely (never a phantom link) and show "Conversation
+ * link unavailable."; no selection renders nothing.
  */
 final class M6Inspector(
     /** Select a direct child run (rides the app's existing resolve/pin path). */
@@ -125,6 +134,11 @@ final class M6Inspector(
      *  the wire carries no claim observation at all for unauthorized/hidden
      *  rows (wire/Protocol.scala). */
     isHidden: String => Boolean = _ => false,
+    /** Conversation-link seam — (URL, different-demo-example) for the
+     *  inspected selection, supplied explicitly by the sole ForestApp
+     *  construction site. The inspector never fabricates URLs or
+     *  navigation. */
+    openConversation: Signal[Option[(String, Boolean)]],
 ):
 
   import M6Inspector.*
@@ -133,6 +147,9 @@ final class M6Inspector(
   // bindings; same pattern as the shell's ForestApp helpers).
   private def dataAttr(name: String) = htmlAttr(name, StringAsIsCodec)
   private def ariaText(name: String) = aria.ariaAttr(name, StringAsIsCodec)
+  // Laminar 17.1.0 HtmlAttrs ships `href` but NO prebuilt `target`/`rel`
+  // (verified in the 17.1.0 sources) — same htmlAttr pattern as above.
+  private def plainAttr(name: String) = htmlAttr(name, StringAsIsCodec)
 
   // ------------------------------------------------------------------ mount-scoped caches
 
@@ -221,6 +238,8 @@ final class M6Inspector(
           onClick --> ((_: dom.MouseEvent) => jumpToHistory()),
         ),
       ),
+      // Conversation link action — immediately after the run-title header.
+      conversationAction(view),
       div(cls := "m6-status-line",
         children <-- view.map { case (state, multi, rowsList) =>
           statusNodes(state, multi, rowsList)
@@ -532,6 +551,54 @@ final class M6Inspector(
     if copyStatusTimer != null then
       clearTimeout(copyStatusTimer)
       copyStatusTimer = null
+
+  // ------------------------------------------------- conversation anchor
+
+  /** "Open conversation ↗" — native anchor (exact label, target/rel,
+   *  data-focus="conversation"); the fallback sentence and demo note are
+   *  exact reference strings. Hidden / stale-SELECTION / aggregate gating
+   *  belongs to the integrator (ForestApp supplies `None` upstream) — the
+   *  inspector never fabricates URLs or navigation, and an old activity
+   *  badge is NOT a selection problem. The combined signal is `.distinct`,
+   *  so unrelated model/WS ticks never rebuild the anchor and cannot
+   *  steal keyboard focus. No selection renders nothing. */
+  private def conversationAction(
+      view: Signal[(Model.State, M4Pure.State, List[M2NodeRecord])],
+  ): Div =
+    val activeId: Signal[Option[String]] =
+      view.map { case (state, multi, _) => activeIdOf(state, multi) }
+    div(cls := "m7-conversation-action",
+      hidden <-- activeId.map(_.isEmpty),
+      children <-- activeId.combineWith(openConversation).distinct.map {
+        case (id, oc) => conversationNodes(id, oc)
+      },
+    )
+
+  private def conversationNodes(
+      activeId: Option[String],
+      oc: Option[(String, Boolean)],
+  ): Seq[ChildNode.Base] =
+    if activeId.isEmpty then Nil
+    else
+      oc match
+        case Some((url, demoExample)) =>
+          val anchor = a(
+            cls := "m7-open-conversation",
+            dataAttr("data-action") := "open-conversation",
+            dataAttr("data-focus") := "conversation",
+            href := url,
+            plainAttr("target") := "_blank",
+            plainAttr("rel") := "noopener noreferrer",
+            "Open conversation ↗",
+          )
+          if demoExample then Seq(anchor, conversationDemoNote) else Seq(anchor)
+        case None => Seq(conversationNote)
+
+  private def conversationNote =
+    p(cls := "m7-conversation-note", "Conversation link unavailable.")
+
+  private def conversationDemoNote =
+    p(cls := "m7-conversation-note", "Linked demo example")
 
   private def identityText(
       state: Model.State,

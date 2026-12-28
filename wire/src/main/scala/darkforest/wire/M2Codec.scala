@@ -449,7 +449,8 @@ object M2Codec:
   private def decodeNode(value: ujson.Value): Either[WireError, M2NodeRecord] =
     WireCodec.fieldsOf(value, "(node)").flatMap { fields =>
       val allowed = Set("id", "born", "state", "parent", "conversation", "assignment", "badge",
-        "topLevelCanvas", "depth", "severity", "slot", "folded", "aggregateRuns", "aggregateActivity", "claim", "info")
+        "topLevelCanvas", "depth", "severity", "slot", "folded", "aggregateRuns", "aggregateActivity", "claim", "info",
+        "linkConversation")
       val unexpected = fields.keySet -- allowed
       if unexpected.nonEmpty then Left(WireError.UnexpectedKey(unexpected.toSeq.sorted.mkString(",")))
       else
@@ -491,8 +492,13 @@ object M2Codec:
             case None => Right(None)
             case Some(ujson.Null) => Right(None)
             case Some(v) => M4ViewCodec.decodeInfo(v).map(Some(_))
+          // M7 REOPEN-OPEN-CONVERSATION additive: the OPTIONAL authorized
+          // read-only child-link override — the SAME strict bounded node-id
+          // codec as `conversation` (absent/null -> None; never identity/claims).
+          linkConversation <- WireCodec.optNodeId(fields, "linkConversation")
         yield M2NodeRecord(id, born, state, parent, conversation, assignment, badge,
-          depth, severity, slot, folded, topLevel, aggRuns, aggActivity, claim, info)
+          depth, severity, slot, folded, topLevel, aggRuns, aggActivity, claim, info,
+          linkConversation)
     }
 
   /** Non-negative int with optional default and optional upper bound. */
@@ -645,6 +651,9 @@ object M2Codec:
     node.claim.foreach(c => fields += "claim" -> encodeBadge(c))
     // Frozen shape when absent/default: the key is OMITTED for None.
     node.info.foreach(i => fields += "info" -> M4ViewCodec.encodeInfo(i))
+    // M7 REOPEN-OPEN-CONVERSATION additive: OMITTED for None (frozen shape);
+    // the same strict node-id codec as `conversation` validates on decode.
+    node.linkConversation.foreach(c => fields += "linkConversation" -> jsonValue(c))
     ujson.Obj.from(fields)
 
   private def encodeBadge(badge: ClaimBadge): ujson.Obj =

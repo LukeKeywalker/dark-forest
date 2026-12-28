@@ -123,13 +123,29 @@ die() { echo "e2e/run: $*" >&2; exit 1; }
 # stays ABSENT — fail-closed disabled); case logic lives in the sibling-owned
 # e2e/m7/new-tree.mjs, DYNAMIC-imported so a pending module never gates
 # startup of any other case; INCLUDED in the DEFAULT all-cases regression).
+# + M7 OPEN-CONVERSATION case (m7-open-conversation: [M7-REOPEN-OPEN-
+# CONVERSATION] coordinator directive) — ISOLATED REAL M2 SCALA STOCK like
+# m7-impeccable: fresh frozen fixture stock on the SAME run-owned disposable
+# PostgreSQL isolation; the SAME isolation vars as m7-impeccable/m6-real
+# (in-memory producer token, run-owned fake Canvas stub, fixture frozen clock)
+# BUT the case STARTS NON-DEMO (DF_DEMO_MODE stays ABSENT at start — fail-
+# closed disabled). Case logic lives in TWO sibling-owned modules, sequenced
+# by main.mjs DYNAMIC import (open-conversation -> open-config, so a pending
+# module never gates startup of any other case): e2e/m7/open-conversation.mjs
+# (owner 6a85247e; the 5 m7-open-root/child-inherit/child-own/keyboard-
+# mobile/stale ids) runs FIRST against the NON-DEMO stock; then
+# e2e/m7/open-config.mjs (owner 11885f23; the 3 m7-open-origin/demo-map/
+# demo-unmapped ids) RESTARTS the server into DF_DEMO_MODE=synthetic AT ITS
+# END via the EXISTING ServerProcess.restartWithExtraEnv interface (same bound
+# port; in-memory allowlisted overlay ONLY — no token leakage); INCLUDED in
+# the DEFAULT all-cases regression).
 # Canonical --case names (used by coverage.json and main.mjs dispatch): the
 # names below. Optional aliases (window/zoom/stream-recovery) resolve onto the
 # m2-* names; the runbook documents the canonical names. The new M4 slugs are
 # short (6/7 chars): the run-id evidence directory and every derived path stay
 # bounded (no overlong filenames; the pg-lifecycle container name is derived
 # independently of the case slugs).
-CASES_ALL=(claim-race claim-lifetime stale-owner access m2-window m2-zoom m2-stream-recovery plant ingest legacy guarded demo m6-real m7-impeccable m7-folds m7-new-tree)
+CASES_ALL=(claim-race claim-lifetime stale-owner access m2-window m2-zoom m2-stream-recovery plant ingest legacy guarded demo m6-real m7-impeccable m7-folds m7-new-tree m7-open-conversation)
 declare -A CASE_ALIAS=(
   [window]=m2-window
   [zoom]=m2-zoom
@@ -208,6 +224,14 @@ const CASE_MODULE = {
   ],
   "m7-folds": "e2e/m7/folds.mjs",
   "m7-new-tree": "e2e/m7/new-tree.mjs",
+  // M7 OPEN-CONVERSATION: TWO sibling-owned modules for ONE case (array) —
+  // open-conversation (5 ids) THEN open-config (3 ids), sequenced by main.mjs;
+  // the 8 m7-open-* ids are recorded as LITERAL recorder.record calls THERE,
+  // never in main.mjs. BOTH modules must exist (hard attestation failure).
+  "m7-open-conversation": [
+    "e2e/m7/open-conversation.mjs",
+    "e2e/m7/open-config.mjs",
+  ],
 };
 const moduleSources = {};
 for (const [caseName, rels] of Object.entries(CASE_MODULE)) {

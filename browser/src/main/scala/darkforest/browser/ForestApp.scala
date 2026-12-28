@@ -2627,12 +2627,102 @@ final class ForestApp(
       ),
     )
 
+  // ------------------------------------------------------------------ M7 open conversation
+  // [M7-REOPEN-OPEN-CONVERSATION] B ancestry — "Open conversation" canvas
+  // links. The trusted resolver (M7CanvasLinks, 13a4d3c9) reads the
+  // #dark-forest-root bootstrap attributes (data-canvas-origin /
+  // data-canvas-links) EXACTLY ONCE, before mount; `container` IS that root
+  // element (Main.mount passes the root div). `demo` is derived TRUTHFULLY
+  // from the app (the demo-shell marker + path gate) — never inferred from
+  // ids or row data. Neither resolver nor flag is ever rebuilt per frame.
+  private val m7CanvasLinks = M7CanvasLinks.fromRoot(container)
+  private val m7Demo: Boolean = DemoContract.isDemoShell()
+
+  /** B ancestry → the trusted conversation URL, or None (the honest
+   *  "Conversation link unavailable." state) for EVERY no-link condition:
+   *  multi-select / non-singleton, non-Live phase (Snapshot/Idle/Resyncing),
+   *  missing Read grant, a DISCONNECTED session, hidden primary, aggregate
+   *  scale (view-level stage guard AND a per-row aggregateRuns guard), a
+   *  stale or entirely absent selected row, an inspector active-id mismatch
+   *  (an m4Sel primary left stale by onSelectChild, or a model selection
+   *  that does not correlate), revoked (an access-revoked purge clears
+   *  m2Selection), or unresolved — the resolved M2 outcome's RAW wire
+   *  conversation id is consumed ONLY on genuine correlation to the current
+   *  selection, NEVER invented from a run/node id and NEVER taken from
+   *  Model.Selection.conversationId (which carries a legacy nodeId
+   *  fallback). Reactive by construction: it recomputes on every selection /
+   *  projection / grant / connection / stage / hidden / mode / m4-selection
+   *  change, so the URL clears the moment any condition flips (an
+   *  access-revoked disconnect purge included; unmount disposes the signal
+   *  with the view). Claim/write are NOT required — a Read-authorized
+   *  selection links. */
+  private lazy val m7OpenConversation: Signal[Option[(String, Boolean)]] =
+    m2Selection.signal
+      .combineWith(m2ProjectionVar.signal)
+      .combineWith(model.signal)
+      .combineWith(multiSelectModeVar.signal)
+      .combineWith(stageVar.signal)
+      .combineWith(m7Hidden.signal)
+      .combineWith(m4Sel.signal)
+      .map { case (sel, proj, modelState, multi, stage, _, m4) =>
+        val selectedId = sel.map(_._1)
+        // The selected row AS LOADED in the current projection: a stale or
+        // entirely absent selection has NO row, and an aggregate row
+        // (aggregateRuns present) is never a link target.
+        val selectedRow = selectedId.flatMap(id => proj.rows.find(_.id == id))
+        // FINAL fail-closed eligibility — EVERY condition must hold, else
+        // None (the honest "Conversation link unavailable." state). No link
+        // for a stale/absent selected row, a snapshot/aggregate view, or a
+        // disconnect.
+        val eligible =
+          selectedId.isDefined && !multi &&
+            proj.phase == M2Projection.Phase.Live &&
+            modelState.canReadHistory &&
+            modelState.connection == Model.ConnectionState.Connected &&
+            stage != ZoomStage.Aggregate && !proj.stage.contains(ZoomStage.Aggregate) &&
+            !m7Hidden.isPrimaryHidden(selectedId) &&
+            selectedRow.exists(_.aggregateRuns.isEmpty) &&
+            // Effective inspector active id matches the selection: m4Sel
+            // tracks the claim-target selection, and EVERY activation path
+            // (plain click, List/Graph row, and the inspector child via
+            // activateRow) keeps its primary in step with m2Selection — so a
+            // present primary must MATCH selectedId and an absent primary
+            // falls back to the model selection. count <= 1 keeps it
+            // single / non-multi.
+            m4.count <= 1 &&
+            m4.primary.forall(p => selectedId.contains(p.nodeId)) &&
+            (m4.primary.isDefined ||
+              modelState.selection.exists(s => selectedId.contains(s.nodeId)))
+        if !eligible then None
+        else
+          val id = selectedId.get
+          // Resolved canonical conversation id — the RAW wire conversationId
+          // of the MATCHING resolved M2 outcome, NEVER
+          // Model.Selection.conversationId (which carries the legacy
+          // getOrElse(nodeId) fallback and is therefore NOT a trusted
+          // conversation id). Consumed ONLY on genuine correlation to the
+          // CURRENT selection with the row still loaded; otherwise None, so
+          // M7ConversationSelection falls back to the row's own / nearest
+          // ancestor linkConversation override — never invented from a
+          // run/node id.
+          val correlated = modelState.selection.exists(_.nodeId == id)
+          val resolved =
+            if correlated then
+              proj.resolves.valuesIterator
+                .find(o => o.nodeId == id && o.status == ResolveStatus.Resolved)
+                .flatMap(_.conversationId)
+            else None
+          M7ConversationSelection
+            .source(id, proj.rows, resolved)
+            .flatMap(source => m7CanvasLinks.target(source, m7Demo))
+      }
+
   /** The M6 inspector component host (E-owned): mount-scoped instance —
    *  fresh per HMR remount, disposed with the view (its header contract).
    *  Callbacks ride the EXISTING app seams: child jumps through the guarded
    *  M2 selection; explanations through the jobs driver. */
   private lazy val m6Inspector = new M6Inspector(
-    onSelectChild = id => selectM2Node(id),
+    onSelectChild = id => activateRow(id, toggle = false),
     onExplain = (conv, node, seq) =>
       // M7 F3: no explanation request while the target is hidden.
       if !m7Hidden.isHidden(node) then
@@ -2640,6 +2730,10 @@ final class ForestApp(
     // M7 F6/F7 (inspect.md §7): the hidden inspected id suppresses
     // identity/notes/copy/pinned-bar — no hidden data, no actions.
     isHidden = id => m7Hidden.isHidden(id),
+    // [M7-REOPEN-OPEN-CONVERSATION] B ancestry — the trusted conversation
+    // URL seam (E-owned anchor renders ONLY when a URL is supplied; the
+    // default truthful-unavailable state is replaced by this wiring).
+    openConversation = m7OpenConversation,
   )
 
   private def layoutInspector: Div = div(

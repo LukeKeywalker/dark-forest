@@ -2,6 +2,7 @@ package darkforest.server
 
 import darkforest.screen.m2.ZoomStage
 import darkforest.wire.{ClaimBadge, Counter, M2NodeRecord, M2PatchOp}
+import darkforest.core.{ConversationId, ConversationStatus, ForestId, NodeId, NodeKind, Ownership, WindowNode, WindowPage}
 import munit.FunSuite
 
 /**
@@ -29,6 +30,60 @@ class M2DiffSpec extends FunSuite:
       slot, folded = false, None, runs, activity, claim)
 
   private val full = ZoomStage.Full
+
+  // --- M7 REOPEN-OPEN-CONVERSATION: pure synthetic authorized-page fixtures (no store) ---
+
+  private def wnode(
+      id: String,
+      conv: String,
+      kind: NodeKind,
+      parent: Option[String] = None,
+      edgeClipped: Boolean = false,
+      depth: Int = 0,
+  ): WindowNode =
+    WindowNode(
+      id = NodeId(id),
+      conversationId = ConversationId(conv),
+      depth = depth,
+      parentId = parent.map(NodeId(_)),
+      kind = kind,
+      status = ConversationStatus.Growing,
+      archived = false,
+      birth = 100L,
+      severity = 0L,
+      owner = Ownership.Unowned,
+      claimRev = 0L,
+      ancestorIds = Nil,
+      edgeClipped = edgeClipped,
+      descendantCount = 0,
+      latestActivity = 0L,
+    )
+
+  private def wpage(nodes: List[WindowNode]): WindowPage =
+    WindowPage(
+      forestId = ForestId("f"),
+      planHash = "h",
+      nodes = nodes,
+      anchorHit = false,
+      anchorNeighbor = None,
+      hasMoreBefore = false,
+      hasMoreAfter = false,
+      head = 1L,
+      topRoot = None,
+    )
+
+  private def wparams(stage: ZoomStage): M2WindowParams =
+    M2WindowParams(
+      subId = "s",
+      generation = Counter.of("0").get,
+      anchor = None,
+      before = 40,
+      after = 40,
+      depth = 3,
+      layout = "indented",
+      stage = stage,
+      folds = Nil,
+    )
 
   test("added and removed rows produce keyed upserts/removals in stable order") {
     val before = List(record("a", 0), record("b", 1))
@@ -162,4 +217,49 @@ class M2DiffSpec extends FunSuite:
     val plan = M2Diff.diff(before, after, anchor = Some("a"), None, full)
     assertEquals(plan.operations, Nil, "offscreen insertion produces no slot ops at all")
     assertEquals(plan.anchorLost, None)
+  }
+
+  test("partition links a distinct authorized child and an off-page-parent child, skips an ordinarily inherited one, and keeps conversation root-only") {
+    val root = wnode("n-root", "conv-root", NodeKind.Root)
+    val inherit = wnode("n-inherit", "conv-root", NodeKind.Run, parent = Some("n-root"), depth = 1)
+    val distinct = wnode("n-distinct", "conv-other", NodeKind.Run, parent = Some("n-root"), depth = 1)
+    val clipped = wnode("n-clipped", "conv-clipped", NodeKind.Run, parent = Some("n-offpage"), edgeClipped = true, depth = 1)
+    val result = M2SnapshotPartition.partition(wpage(List(root, inherit, distinct, clipped)), wparams(ZoomStage.Full))
+    val byId = result.all.map(r => r.id -> r).toMap
+    // distinct OWN conversation vs its in-page parent => the override link rides
+    assertEquals(byId("n-distinct").linkConversation, Some("conv-other"))
+    // ordinarily inherited (same conversation as the parent) => NOT duplicated
+    assertEquals(byId("n-inherit").linkConversation, None)
+    // parent outside the bounded page (edgeClipped) => own authorized binding rides along
+    assertEquals(byId("n-clipped").linkConversation, Some("conv-clipped"))
+    // `conversation` stays ROOT-ONLY (children carry no conversation field)
+    assertEquals(byId("n-root").conversation, Some("conv-root"))
+    val childConvs = List(byId("n-inherit"), byId("n-distinct"), byId("n-clipped")).map(_.conversation)
+    assertEquals(childConvs, List(None, None, None))
+    // the geometry projection strips the link override (NO link fields on geometry)
+    assertEquals(M2Records.toGeometryRecord(byId("n-distinct")).linkConversation, None)
+  }
+
+  test("aggregate stage carries NO child-link override (roots only)") {
+    val root = wnode("n-root", "conv-root", NodeKind.Root)
+    val distinct = wnode("n-distinct", "conv-other", NodeKind.Run, parent = Some("n-root"), depth = 1)
+    val clipped = wnode("n-clipped", "conv-clipped", NodeKind.Run, parent = Some("n-offpage"), edgeClipped = true, depth = 1)
+    val result = M2SnapshotPartition.partition(wpage(List(root, distinct, clipped)), wparams(ZoomStage.Aggregate))
+    // aggregate bands are ROOTS ONLY, and a root never carries a link override
+    assertEquals(result.all.map(_.id), List("n-root"))
+    assertEquals(result.all.map(_.linkConversation), List(None))
+  }
+
+  test("a link-only delta upserts the row and preserves its claim (no spurious claim op)") {
+    val claimed = ClaimBadge(Some("ana"), Counter.of("7").get)
+    val before = record("n-distinct", 0, claim = Some(claimed))
+    val after = before.copy(linkConversation = Some("conv-other"))
+    val plan = M2Diff.diff(List(before), List(after), anchor = None, None, full)
+    // ONLY linkConversation changed => exactly one Upsert carrying the full record
+    assertEquals(plan.operations, List(M2PatchOp.Upsert(after)))
+    // the upserted record still carries its claim AND the new link override
+    val upserted = plan.operations.collect { case M2PatchOp.Upsert(n) => (n.linkConversation, n.claim) }
+    assertEquals(upserted, List((Some("conv-other"), Some(claimed))))
+    assert(!plan.operations.exists { case M2PatchOp.Claim(_, _, _) => true; case _ => false },
+      "a link-only change must NOT emit a dedicated claim op")
   }

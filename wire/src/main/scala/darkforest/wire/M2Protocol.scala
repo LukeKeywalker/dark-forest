@@ -191,6 +191,14 @@ final case class M2NodeRecord(
      *  conversation/born/profile/transcripts/raw producer ids). `None` keeps
      *  the frozen record JSON. */
     info: Option[RunInfo] = None,
+    /** M7 REOPEN-OPEN-CONVERSATION additive: the OPTIONAL AUTHORIZED READ-ONLY
+     *  child-link override — a bounded node-id decoded/encoded with the SAME
+     *  strict id codec as `conversation` ([[WireCodec.optNodeId]] /
+     *  [[Validate.nodeId]]). READ-ONLY transport data ONLY: NEVER identity,
+     *  NEVER a claim, NEVER an owner, NEVER a pin — no consumer may read it as
+     *  authorisation or membership. `None` keeps the frozen record shape (the
+     *  key is OMITTED on the wire; absent/null decodes to `None`). */
+    linkConversation: Option[String] = None,
 ) extends ForestLayout.M2NodeRecordLike
 
 enum M2PatchOp:

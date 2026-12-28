@@ -231,3 +231,32 @@ final class M2WireSpec extends munit.FunSuite:
     assert(WireCodec.decodeServer("""{"v":1,"type":"m2.watch"}""").isLeft)
     assert(WireCodec.decodeClient("""{"v":1,"type":"m2.unwatch"}""").isLeft)
   }
+
+  test("node linkConversation is an additive authorized read-only child-link override") {
+    // POSITIVE round-trip: a bounded node-id link override survives encode/decode
+    // (and stays DISTINCT from the root-only `conversation`).
+    val linked = node.copy(linkConversation = Some("conv-oak-linked"))
+    val opened = M2ServerFrame.Opened(sub, gen, 0, 1, ZoomStage.Full, BandKind.Geometry,
+      Counter.of("1").get, List(linked))
+    val text = M2Codec.encodeServer(opened)
+    assertEquals(M2Codec.decodeServer(text), Right(opened))
+    assert(text.contains("linkConversation"), text)
+    // ABSENT: the frozen `node` fixture (linkConversation = None) OMITS the key
+    // entirely — byte-identical to the old record shape — and decodes to None.
+    val absentText = M2Codec.encodeServer(M2ServerFrame.Opened(sub, gen, 0, 1,
+      ZoomStage.Full, BandKind.Geometry, Counter.of("1").get, List(node)))
+    assert(!absentText.contains("linkConversation"), absentText)
+    assertEquals(
+      M2Codec.decodeServer(absentText).map(_.asInstanceOf[M2ServerFrame.Opened].nodes.head.linkConversation),
+      Right(None))
+    // INVALID control: a non-node-id value is rejected by the SAME strict id codec.
+    val base = """{"v":1,"type":"m2.opened","subId":"s","generation":"1","seq":0,"total":1,"stage":"full","band":"geometry","watermark":"1","nodes":[%s]}"""
+    assert(M2Codec.decodeServer(base.format(
+      """{"id":"n","born":0,"state":"s","depth":0,"severity":0,"linkConversation":"bad id"}""")).isLeft)
+    // null is absent (None), never an error.
+    assertEquals(
+      M2Codec.decodeServer(base.format(
+        """{"id":"n","born":0,"state":"s","depth":0,"severity":0,"linkConversation":null}"""))
+        .map(_.asInstanceOf[M2ServerFrame.Opened].nodes.head.linkConversation),
+      Right(None))
+  }

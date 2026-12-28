@@ -266,6 +266,21 @@ private[server] object M2Records:
       // ONLY when the request carries a view and the detail is non-Aggregate). Aggregate
       // rows NEVER carry info/labels; the geometry projection strips it (toGeometryRecord).
       info = if aggregate then None else node.info,
+      // M7 REOPEN-OPEN-CONVERSATION: OPTIONAL authorized READ-ONLY child-link override
+      // (transport data ONLY — never identity/claim/owner/pin). This record mapping emits
+      // it ONLY for a real (non-Root, non-Aggregate) row whose DIRECT PARENT is OUTSIDE
+      // this bounded page (`edgeClipped`): the client cannot infer the conversation from a
+      // visible parent, so the row's OWN already-authorized binding rides along. Sourced
+      // from the authorized WindowNode.conversationId ONLY: no extra fetch, no store
+      // mutation. A Run's conversationId is its OWN stored conversation and MAY differ from
+      // its parent's; the DISTINCT-ownership in-page case is decided at the PAGE level
+      // (M2Session partition compares the authorized rows of the same bounded page), not
+      // here. In-page rows whose conversation equals their parent's are NOT emitted
+      // (ordinary inheritance — the client already resolves it from the visible parent).
+      linkConversation =
+        if !aggregate && node.kind != NodeKind.Root && node.edgeClipped then
+          Some(node.conversationId.value)
+        else None,
     )
 
   /**
@@ -278,7 +293,9 @@ private[server] object M2Records:
     // M4-J1: the geometry band carries NO labels AND NO run info — the info rides the
     // labels band overlay of the SAME slot (the client places by slot, so no row is
     // duplicated in the projection).
-    record.copy(badge = "", assignment = None, claim = None, info = None)
+    // M7 REOPEN: the geometry band ALSO carries NO child-link override (`linkConversation`
+    // rides the labels band / delta Upserts only — NO link fields on geometry).
+    record.copy(badge = "", assignment = None, claim = None, info = None, linkConversation = None)
 
   def clampToInt(value: Long): Int =
     if value > Int.MaxValue.toLong then Int.MaxValue
@@ -293,6 +310,8 @@ private[server] object M2Records:
   def estimateRecordBytes(record: M2NodeRecord): Int =
     120 + record.id.length +
       record.conversation.fold(0)(_.length) +
+      // M7 REOPEN: the child-link override key+value when present (`"linkConversation":`).
+      record.linkConversation.fold(0)(c => 20 + c.length) +
       record.parent.fold(0)(_.length) +
       record.state.length +
       // B REAL-2/3/5: escaped human-title bytes — JSON field overhead +

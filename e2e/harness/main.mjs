@@ -98,6 +98,7 @@ const CASES = [
   "m7-impeccable",
   "m7-folds",
   "m7-new-tree",
+  "m7-open-conversation",
 ];
 const CASE_ALIASES = {
   "window": "m2-window",
@@ -184,7 +185,7 @@ async function main() {
   const needsToken = caseName === "ingest" || caseName === "plant"
     || caseName === "legacy" || caseName === "guarded" || caseName === "m6-real"
     || caseName === "m7-impeccable" || caseName === "m7-folds"
-    || caseName === "m7-new-tree";
+    || caseName === "m7-new-tree" || caseName === "m7-open-conversation";
   const producerToken = needsToken ? crypto.randomBytes(32).toString("hex") : null;
   const extraEnv = {};
   if (needsToken) extraEnv.DF_INGEST_TOKEN = producerToken;
@@ -320,6 +321,37 @@ async function main() {
     extraEnv.DF_M3_FAKE_CANVAS_NONCE = stub.nonce;
     extraEnv.DF_M3_CANVAS_TIMEOUT_MS = "10000";
   }
+  // M7 OPEN-CONVERSATION (additive; [M7-REOPEN-OPEN-CONVERSATION] coordinator
+  // directive): the canonical case m7-open-conversation — ISOLATED REAL M2
+  // SCALA STOCK like m7-impeccable: fresh frozen fixture stock on the SAME
+  // run-owned disposable PostgreSQL isolation (fresh per case; e2e/run). The
+  // isolation vars are the m7-impeccable set (in-memory producer token above;
+  // the run-owned fake Canvas stub; the fixture's exact frozen clock as the
+  // server clock — strict synthetic decimal; server.mjs validation — for THIS
+  // case only) BUT the case STARTS NON-DEMO: DF_DEMO_MODE stays ABSENT at
+  // start (server/m5-demo.md §1 — absent = DISABLED fail-closed). The
+  // sibling-owned e2e/m7/open-config.mjs phase RESTARTS the server into
+  // DF_DEMO_MODE=synthetic AT ITS END via the EXISTING
+  // ServerProcess.restartWithExtraEnv interface (server.mjs: allowlisted
+  // in-memory overlay key, same bound port, browsers reconnect; NEVER argv,
+  // never a file, never console — no token leakage). NO other case is
+  // affected. DYNAMIC import of P's fixture module (same discipline as
+  // m6-real): a pending e2e/m6/real-fixture.mjs must NEVER gate startup of
+  // any other case.
+  if (caseName === "m7-open-conversation") {
+    const { buildRealFixture } = await import("../m6/real-fixture.mjs");
+    const fixture = buildRealFixture({ seed });
+    if (typeof fixture?.frozenNowSeconds !== "number" || !Number.isFinite(fixture.frozenNowSeconds)) {
+      throw new Error("main.mjs: m7-open-conversation fixture.frozenNowSeconds missing/invalid (P contract)");
+    }
+    extraEnv.DF_M4_NOW_SECONDS = String(fixture.frozenNowSeconds);
+    extraEnv.DF_M4_MANAGE = "synthetic";
+    stub = await startPlantStub();
+    extraEnv.DF_M3_FAKE_CANVAS_PORT = String(stub.port);
+    extraEnv.DF_M3_CANVAS_MODE = "synthetic";
+    extraEnv.DF_M3_FAKE_CANVAS_NONCE = stub.nonce;
+    extraEnv.DF_M3_CANVAS_TIMEOUT_MS = "10000";
+  }
   if (caseName === "plant") {
     // M5-M draft2 (coordinator directive): the plant case additionally runs
     // with the M4 management switch so the NEW real M4 non-owner guarded
@@ -411,6 +443,29 @@ async function main() {
         // mapping). SAME args as runFolds.
         const { runNewTree } = await import("../m7/new-tree.mjs");
         await runNewTree({ server, pg, browser, contexts, recorder, runDir, stub, producerToken, seed, repoRoot, assetRoot });
+        break;
+      }
+      case "m7-open-conversation": {
+        // M7 [M7-REOPEN-OPEN-CONVERSATION]: DYNAMIC import — the sibling-owned
+        // modules must NEVER gate startup of any other case (same discipline
+        // as m6-real's fixture import). The modules own the 8 literal
+        // recorder.record calls attested by e2e/run (CASE_MODULE maps the
+        // case to BOTH files). SEQUENTIAL phases, EXACT same argument object:
+        //   1. open-conversation (owner 6a85247e) — the 5 ids m7-open-root /
+        //      m7-open-child-inherit / m7-open-child-own /
+        //      m7-open-keyboard-mobile / m7-open-stale, against the NON-DEMO
+        //      real M2 Scala stock;
+        //   2. open-config (owner 11885f23) — the 3 ids m7-open-origin /
+        //      m7-open-demo-map / m7-open-demo-unmapped; THAT module restarts
+        //      the server into DF_DEMO_MODE=synthetic AT ITS END via the
+        //      existing ServerProcess.restartWithExtraEnv interface (same
+        //      bound port; in-memory allowlisted overlay ONLY — no token
+        //      leakage).
+        const openArgs = { server, pg, browser, contexts, recorder, runDir, repoRoot, producerToken };
+        const { runOpenConversation } = await import("../m7/open-conversation.mjs");
+        await runOpenConversation(openArgs);
+        const { runOpenConfig } = await import("../m7/open-config.mjs");
+        await runOpenConfig(openArgs);
         break;
       }
     }

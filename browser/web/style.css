@@ -2355,3 +2355,73 @@ body {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+
+/* M7-REOPEN-OPEN-CONVERSATION — prominent token-only "Open conversation ↗"
+   anchor pill (wrapper .m7-conversation-action, anchor .m7-open-conversation)
+   with keyboard ring and 44px targets on coarse pointers and short
+   viewports, the plain .m7-conversation-note being the non-actionable
+   unavailable state. */
+.darkforest-screen.m6 .m7-conversation-action {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin-block: 6px 8px;
+  /* Placement verified: the wrapper is the summary pane's FIRST child,
+     beneath the non-sticky shell head; the z-index keeps it above any
+     adjacent sticky identity chrome. */
+  position: relative;
+  z-index: 1;
+}
+.darkforest-screen.m6 .m7-open-conversation {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 34px;
+  padding: 6px 12px;
+  border: 1px solid var(--forest-edge);
+  border-radius: 7px;
+  background: var(--forest-toolbar);
+  color: var(--forest-accent);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.darkforest-screen.m6 .m7-open-conversation:hover {
+  border-color: var(--forest-accent);
+  background: color-mix(in srgb, var(--forest-toolbar) 60%, var(--forest-card) 40%);
+}
+.darkforest-screen.m6 .m7-open-conversation:focus-visible {
+  outline: 2px solid var(--forest-accent);
+  outline-offset: 2px;
+}
+.darkforest-screen.m6 .m7-open-conversation:active {
+  background: var(--forest-toolbar);
+}
+/* Unavailable state: plain .m7-conversation-note text only (no anchor). */
+.darkforest-screen.m6 .m7-conversation-note {
+  margin: 0;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--forest-muted);
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  .darkforest-screen.m6 .m7-open-conversation {
+    min-block-size: 44px;
+    padding-inline: 14px;
+  }
+}
+@media (max-width: 760px) {
+  /* Compact type, but the 44px target governs here too (desktop
+     small-width keyboard users as well as touch). */
+  .darkforest-screen.m6 .m7-conversation-action { margin-block: 4px 6px; }
+  .darkforest-screen.m6 .m7-open-conversation {
+    min-block-size: 44px;
+    font-size: 12.5px;
+    padding: 5px 10px;
+  }
+  .darkforest-screen.m6 .m7-conversation-note { font-size: 11px; }
+}

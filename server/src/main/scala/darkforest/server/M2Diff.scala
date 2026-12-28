@@ -92,6 +92,7 @@ object M2Diff:
       before.born != after.born ||
       before.parent != after.parent ||
       before.conversation != after.conversation ||
+      before.linkConversation != after.linkConversation ||
       before.assignment != after.assignment ||
       before.badge != after.badge ||
       before.topLevelCanvas != after.topLevelCanvas ||

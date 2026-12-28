@@ -2509,7 +2509,20 @@ private[server] object M2SnapshotPartition:
 
   def partition(page: darkforest.core.WindowPage, params: M2WindowParams): Result =
     val rows = M2Records.coreRows(page, params.stage)
-    val full = rows.zipWithIndex.map { case (node, index) => M2Records.toRecord(node, index, params) }
+    // M7 REOPEN-OPEN-CONVERSATION: a REAL (non-Root, non-Aggregate) child whose OWN
+    // authorized conversation differs from its IN-PAGE parent's is an override the client
+    // cannot infer (ordinary inheritance resolves through the visible parent). Compare the
+    // grant-authorized rows WITHIN this same bounded page — never a non-authorized id.
+    // `edgeClipped` rows (parent off-page) are already linked by toRecord and left untouched
+    // here; in-page rows whose conversation equals their parent's are NOT emitted.
+    val convById = rows.map(n => n.id.value -> n.conversationId.value).toMap
+    val aggregateStage = params.stage == ZoomStage.Aggregate
+    val full = rows.zipWithIndex.map { case (node, index) =>
+      val record = M2Records.toRecord(node, index, params)
+      val parentConv = node.parentId.flatMap(pid => convById.get(pid.value))
+      val distinct = !aggregateStage && node.kind != darkforest.core.NodeKind.Root && !node.edgeClipped && parentConv.exists(_ != node.conversationId.value)
+      if distinct then record.copy(linkConversation = Some(node.conversationId.value)) else record
+    }
     val anchorIndex = params.anchor.flatMap { id =>
       val idx = full.indexWhere(_.id == id)
       if idx < 0 then None else Some(idx)
