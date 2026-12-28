@@ -126,6 +126,13 @@ class PrivateRuntimeSpec extends FunSuite:
   private val BasePrivateEnv: Map[String, String] =
     Map("DF_PRIVATE_ORIGIN" -> "https://forest.invalid")
 
+  /** M8 D2: the COMPLETE readonly env surface — the REQUIRED exact absolute mirror
+   *  workspace path and the DISTINCT trusted canvas origin (synthetic fixed values). */
+  private val ReadonlyPrivateEnv: Map[String, String] = BasePrivateEnv +
+    ("DF_PRIVATE_MODE" -> "readonly") +
+    ("DF_PRIVATE_WORKSPACE" -> "/srv/darkforest-mirror-workspace") +
+    ("DF_PRIVATE_CANVAS_ORIGIN" -> "https://canvas.invalid")
+
   test("private config: absent mode is shadow (fail-closed default)"):
     val config = PrivateConfig.fromEnv(BasePrivateEnv)
     assert(config.isRight, s"base private config must parse: $config")
@@ -487,6 +494,51 @@ class PrivateRuntimeSpec extends FunSuite:
     for keyword <- List("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "GRANT", "TRUNCATE") do
       assert(!sql.toUpperCase.contains(keyword), s"the query must never $keyword: $sql")
 
+  test("M8 D5 gateway SQL invariants: the mirror variant extends the active SELECT atomically"):
+    // BOTH variants share the EXACT active-digest predicates and the SAME two parameters
+    // (token_digest = ?, expires_at > ?) — the mirror variant adds NO extra parameter.
+    val plain = PrivateGatewaySessions.SelectActiveSql
+    val mirror = PrivateGatewaySessions.SelectActiveMirrorSql
+    for sql <- List(plain, mirror) do
+      assert(sql.trim.toUpperCase.startsWith("SELECT"), s"the query must be a SELECT: $sql")
+      assert(sql.contains("token_digest = ?"), s"digest parameter: $sql")
+      assert(sql.contains("expires_at > ?"), s"expiry parameter: $sql")
+      assert(sql.contains("revoked_at IS NULL"), s"revocation filter: $sql")
+      assertEquals(sql.count(_ == '?'), 2, s"EXACTLY two parameters: $sql")
+      // SQL-TOKEN comparison (NOT a naive substring): split the uppercased text on
+      // non-identifier characters — `membership_grants` is ONE token (the underscore is
+      // a word character), so it can never match the GRANT keyword.
+      val tokens = sql.toUpperCase.split("[^A-Z0-9_]+")
+      for keyword <- List("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "GRANT",
+            "TRUNCATE") do
+        assert(!tokens.contains(keyword), s"the query must never $keyword: $sql")
+      assert(!sql.contains(";"), s"a single statement only: $sql")
+    // Positive control for the token helper: a REAL GRANT keyword token is caught, while
+    // the membership_grants identifier is NOT (all prohibitions stay intact).
+    val grantProbe = "GRANT SELECT ON private_auth.sessions TO darkforest_app"
+    assert(grantProbe.toUpperCase.split("[^A-Z0-9_]+").contains("GRANT"),
+      "the token helper must reject a real GRANT token")
+    assert(!"SELECT 1 FROM membership_grants mg".toUpperCase.split("[^A-Z0-9_]+").contains("GRANT"),
+      "membership_grants must NOT match the GRANT keyword token")
+    // The FROZEN variant carries NO membership/workspace predicates (unchanged).
+    assert(!plain.contains("EXISTS") && !plain.contains("membership_grants") &&
+      !plain.contains("workspaces"), s"the frozen SELECT must stay unextended: $plain")
+    // The MIRROR variant: atomic EXISTS against the CURRENT membership_grants Read row
+    // for forest 'main' / workspace 'mirror', keyed on the session row's actor...
+    assert(mirror.contains("EXISTS"), s"atomic membership check: $mirror")
+    assert(mirror.contains("membership_grants"), s"grant table: $mirror")
+    assert(mirror.contains("forest_id = 'main'") && mirror.contains("workspace_id = 'mirror'"),
+      s"fixed private forest/workspace: $mirror")
+    assert(mirror.contains("permission = 'Read'"), s"Read-only grant vocabulary: $mirror")
+    assert(mirror.contains("actor_id = s.actor"), s"keyed on the session actor: $mirror")
+    // ...AND the workspaces registration of the SAME forest/workspace — ONE SELECT sees
+    // ONE consistent snapshot (no second lookup that could race between the two).
+    assert(mirror.contains("workspaces"), s"workspace registration: $mirror")
+    assert(mirror.contains("w.forest_id = 'main'") && mirror.contains("w.workspace_id = 'mirror'"),
+      s"workspace registration scope: $mirror")
+    // The synthetic session table is referenced NOWHERE in the mirror variant either.
+    assert(!mirror.contains("df_server_test_sessions"), s"the synthetic table must never appear: $mirror")
+
   // ------------------------------------------------------------------ 6. Readiness contract
 
   test("readiness contract: EXACT V1–V9 bookkeeping, read-only SQL constants, bounded probe"):
@@ -530,6 +582,8 @@ class PrivateRuntimeSpec extends FunSuite:
       assetRoot: Option[Path] = None,
       sessionLookup: String => IO[Option[(String, Instant)]] = _ => IO.pure(None),
       frozen: Boolean = false,
+      // M8 D2: the trusted canvas origin carried into the runtime (readonly injection).
+      canvasOrigin: Option[PrivateAuthority] = None,
   )(use: PrivateStarted => A): A =
     // Pre-selected free port: the strict gate needs the authority to match the bound port.
     // M5-D4: the ephemeral probe binds LOOPBACK ONLY (never the wildcard), even momentarily.
@@ -560,7 +614,7 @@ class PrivateRuntimeSpec extends FunSuite:
       if frozen then new InMemorySessionStore()
       else new PrivateGatewaySessionResolver(sessionLookup)
     val runtimeOption: Option[PrivateRuntime] =
-      if frozen then None else Some(PrivateRuntime(mode, authority, readiness))
+      if frozen then None else Some(PrivateRuntime(mode, authority, readiness, canvasOrigin))
     (for
       hub <- Hub.resource
       dbPermits <- Resource.eval(Semaphore[IO](config.dbConcurrency))
@@ -575,7 +629,8 @@ class PrivateRuntimeSpec extends FunSuite:
       .use(started => IO.blocking(use(started)))
       .unsafeRunSync()
 
-  private final case class TestResponse(status: Int, body: String, setCookies: List[String])
+  private final case class TestResponse(status: Int, body: String, setCookies: List[String],
+      cacheControl: Option[String] = None)
 
   private def httpSend(started: PrivateStarted, method: String, path: String,
       body: Option[String] = None, headers: Map[String, String] = Map.empty): TestResponse =
@@ -592,6 +647,8 @@ class PrivateRuntimeSpec extends FunSuite:
       response.statusCode(),
       response.body(),
       response.headers().allValues("set-cookie").asScala.toList,
+      // java.util.Optional -> Option (the JDK HttpHeaders.firstValue returns Optional).
+      Option(response.headers().firstValue("cache-control").orElse(null)),
     )
 
   private def httpGet(started: PrivateStarted, path: String, headers: Map[String, String] = Map.empty)
@@ -1081,6 +1138,486 @@ class PrivateRuntimeSpec extends FunSuite:
         PrivateSecrets.readRequired(dir.resolve("empty").toString).unsafeRunSync())
       assert(!err.getMessage.contains("synthetic-value"), s"no content may leak: ${err.getMessage}")
     finally deleteTree(dir)
+
+  // ============================================================ M8 lane D — readonly live mode
+  //
+  // M8 [M8-LIVE-READ-ONLY-FOREST]: the explicit `readonly` mode is the TRUE read-only LIVE
+  // mode. Contract: the EXACT shadow WRITE semantics are PRESERVED (every user mutation —
+  // claims, releases, control — is refused at the store boundary with ZERO durable effect;
+  // topology hooks refused; Plant/Manage/Explain algebras absent); reads delegate; mirror
+  // ingest is permitted ONLY through the separately authenticated producer gate (bounded
+  // constant-time Bearer; cookies never consulted) and ONLY with the privately mounted
+  // ingest token. Synthetic-only; NO PostgreSQL, NO environment read/mutation.
+
+  test("M8 readonly config: the explicit readonly mode parses; case/grammar variants refuse"):
+    assertEquals(PrivateConfig.fromEnv(ReadonlyPrivateEnv).map(_.mode), Right(PrivateMode.Readonly))
+    // The fail-closed default and the frozen modes are UNCHANGED.
+    assertEquals(PrivateConfig.fromEnv(BasePrivateEnv).map(_.mode), Right(PrivateMode.Shadow))
+    assertEquals(PrivateConfig.fromEnv(BasePrivateEnv + ("DF_PRIVATE_MODE" -> "shadow"))
+      .map(_.mode), Right(PrivateMode.Shadow))
+    assertEquals(PrivateConfig.fromEnv(BasePrivateEnv + ("DF_PRIVATE_MODE" -> "serve"))
+      .map(_.mode), Right(PrivateMode.Serve))
+    for bad <- List("Readonly", "READONLY", "read-only", "readonly-live", "live", "ro") do
+      assert(PrivateConfig.fromEnv(BasePrivateEnv + ("DF_PRIVATE_MODE" -> bad)).isLeft,
+        s"DF_PRIVATE_MODE=$bad must be refused")
+
+  test("M8 D2 readonly config: workspace + canvas origin are REQUIRED (closed, no echo)"):
+    assert(PrivateConfig.fromEnv(BasePrivateEnv + ("DF_PRIVATE_MODE" -> "readonly")).isLeft,
+      "both readonly-only keys are required in readonly mode")
+    assert(PrivateConfig.fromEnv(ReadonlyPrivateEnv - "DF_PRIVATE_WORKSPACE").isLeft)
+    assert(PrivateConfig.fromEnv(ReadonlyPrivateEnv - "DF_PRIVATE_CANVAS_ORIGIN").isLeft)
+    val parsed = PrivateConfig.fromEnv(ReadonlyPrivateEnv)
+    assertEquals(parsed.map(_.mode), Right(PrivateMode.Readonly))
+    assertEquals(parsed.toOption.flatMap(_.mirrorWorkspace), Some("/srv/darkforest-mirror-workspace"))
+    assertEquals(parsed.toOption.flatMap(_.canvasOrigin.map(_.origin)), Some("https://canvas.invalid"))
+    // shadow/serve parse WITHOUT the readonly-only keys; the fields stay None.
+    val shadowParsed = PrivateConfig.fromEnv(BasePrivateEnv)
+    // VALID shadowParsed FIRST — otherwise `.toOption.flatMap` would be vacuously None
+    // (a parse failure must never hide behind the None assertions).
+    assertEquals(shadowParsed.map(_.mode), Right(PrivateMode.Shadow))
+    assertEquals(shadowParsed.toOption.flatMap(_.mirrorWorkspace), None)
+    assertEquals(shadowParsed.toOption.flatMap(_.canvasOrigin), None)
+
+  test("M8 D2 readonly config: DF_PRIVATE_WORKSPACE is an EXACT nonempty absolute path"):
+    val sentinel = "zz-never-echoed-path"
+    val invalid = List(
+      "web", "/web ", " /web", s"/$sentinel ", s"/$sentinel/x ", "/web\n", "/web\t",
+      "//web", "/./web", "/../web", "/", "", s"/$sentinel//x",
+    )
+    for bad <- invalid do
+      val parsed = PrivateConfig.fromEnv(ReadonlyPrivateEnv + ("DF_PRIVATE_WORKSPACE" -> bad))
+      assert(parsed.isLeft, s"workspace '$bad' must be refused")
+      parsed.left.foreach(message =>
+        assert(!message.contains(sentinel), s"the refusal must never echo the value: $message"))
+    // A valid absolute path parses EXACTLY (no trimming of interior characters).
+    assertEquals(
+      PrivateConfig.fromEnv(ReadonlyPrivateEnv + ("DF_PRIVATE_WORKSPACE" -> "/srv/mirror-1"))
+        .toOption.flatMap(_.mirrorWorkspace),
+      Some("/srv/mirror-1"))
+
+  test("M8 D2 readonly config: DF_PRIVATE_CANVAS_ORIGIN is strict and DISTINCT (no echo)"):
+    val sentinel = "zz-never-echoed-origin"
+    // A DISTINCT valid authority parses (strict PrivateAuthority grammar).
+    assertEquals(
+      PrivateConfig.fromEnv(ReadonlyPrivateEnv + ("DF_PRIVATE_CANVAS_ORIGIN" -> "https://canvas.invalid:8443"))
+        .toOption.flatMap(_.canvasOrigin.map(_.origin)),
+      Some("https://canvas.invalid:8443"))
+    // The SAME authority as DF_PRIVATE_ORIGIN is REFUSED (distinct trusted origin).
+    assert(PrivateConfig.fromEnv(
+      ReadonlyPrivateEnv + ("DF_PRIVATE_CANVAS_ORIGIN" -> "https://forest.invalid")).isLeft)
+    // Strict grammar — the SAME rules as DF_PRIVATE_ORIGIN (no trimming).
+    for bad <- List("http://canvas.invalid", "canvas.invalid",
+        s"https://$sentinel.invalid/path", s"https://$sentinel.invalid?x",
+        s" https://$sentinel.invalid", s"https://$sentinel.invalid ",
+        "https://*.invalid", s"https://user@$sentinel.invalid") do
+      val parsed = PrivateConfig.fromEnv(
+        ReadonlyPrivateEnv + ("DF_PRIVATE_CANVAS_ORIGIN" -> bad))
+      assert(parsed.isLeft, s"canvas origin '$bad' must be refused")
+      parsed.left.foreach(message =>
+        assert(!message.contains(sentinel), s"the refusal must never echo the value: $message"))
+    // A BLANK value counts as missing => the required refusal.
+    assert(PrivateConfig.fromEnv(
+      ReadonlyPrivateEnv + ("DF_PRIVATE_CANVAS_ORIGIN" -> "  ")).isLeft)
+
+  test("M8 D2 readonly-only keys are REFUSED in shadow and serve (closed, no echo)"):
+    val sentinel = "zz-never-echoed-value"
+    val bases = List(BasePrivateEnv,
+      BasePrivateEnv + ("DF_PRIVATE_MODE" -> "shadow"),
+      BasePrivateEnv + ("DF_PRIVATE_MODE" -> "serve"))
+    for base <- bases; key <- List("DF_PRIVATE_WORKSPACE", "DF_PRIVATE_CANVAS_ORIGIN") do
+      val parsed = PrivateConfig.fromEnv(base + (key -> sentinel))
+      assert(parsed.isLeft, s"$key must be refused outside readonly mode")
+      parsed.left.foreach(message =>
+        assert(!message.contains(sentinel), s"the refusal must never echo the value: $message"))
+    // PRESENT-OR-BLANK: an empty value still counts as present (fail closed).
+    assert(PrivateConfig.fromEnv(BasePrivateEnv + ("DF_PRIVATE_WORKSPACE" -> "")).isLeft)
+    assert(PrivateConfig.fromEnv(BasePrivateEnv + ("DF_PRIVATE_CANVAS_ORIGIN" -> "")).isLeft)
+
+  test("M8 readonly fence: user writes are refused with the EXACT shadow semantics (ZERO durable effect)"):
+    val forest = new M2TestForest()
+    val fence = new PrivateStoreFence(forest, None, PrivateMode.Readonly)
+    val auditBefore = forest.audit(Forest).length
+    val journalBefore = forest.journal(Forest).length
+    val outcome = fence.submit(claimCommand(SyntheticSeed.ana, "cmd-readonly-1", 7L))
+    assertEquals(outcome.reply, Reply.Unavailable)
+    assertEquals(outcome.replayed, false)
+    assertEquals(outcome.revision, -1L)
+    // ZERO durable effect: the wrapped store was never touched (no owner, no receipt,
+    // no audit/journal growth) — no user writes/claims/control in the readonly mode.
+    assertEquals(ownershipOf(forest, SyntheticSeed.ana), Some(Ownership.Unowned))
+    assertEquals(forest.receipt(SyntheticSeed.ana, CommandId("cmd-readonly-1")), None)
+    assertEquals(forest.audit(Forest).length, auditBefore)
+    assertEquals(forest.journal(Forest).length, journalBefore)
+    // A release under the SAME semantics is refused identically (no owner could exist).
+    assertEquals(fence.submit(releaseCommand(SyntheticSeed.ana, "cmd-readonly-2", 7L)).reply,
+      Reply.Unavailable)
+    assertEquals(forest.receipt(SyntheticSeed.ana, CommandId("cmd-readonly-2")), None)
+    // The commandId was NOT consumed: a later serve run can still use it.
+    val serveFence = new PrivateStoreFence(forest, None, PrivateMode.Serve)
+    assertEquals(serveFence.submit(claimCommand(SyntheticSeed.ana, "cmd-readonly-1", 7L)).reply,
+      Reply.Claimed(8L))
+
+  test("M8 readonly fence: mirror ingest delegates ONLY through the mounted hook; shadow stays closed"):
+    val forest = new M2TestForest()
+    val ingest = new SyntheticIngest()
+    val batch = List(syntheticIngestEvent)
+    val readonly = new PrivateStoreFence(forest, Some(ingest), PrivateMode.Readonly)
+    assert(readonly.accept(Forest, batch).isRight)
+    assertEquals(ingest.accepts, 1)
+    assertEquals(ingest.lastBatch, Some(batch))
+    // NO mounted hook (no token file) => fail-closed retryable 503 mapping.
+    val noHook = new PrivateStoreFence(new M2TestForest(), None, PrivateMode.Readonly)
+    assertEquals(noHook.accept(Forest, batch), Left(IngestError.UnavailableScope))
+    // Existing shadow semantics PRESERVED: shadow NEVER reaches the hook even with it
+    // present (the accept count must not grow).
+    val shadow = new PrivateStoreFence(forest, Some(ingest), PrivateMode.Shadow)
+    assertEquals(shadow.accept(Forest, batch), Left(IngestError.UnavailableScope))
+    assertEquals(ingest.accepts, 1, "shadow must never add another accept")
+    // The ingest READ hooks delegate in readonly too (reads are allowed).
+    assertEquals(readonly.ingestEvent(Forest, EventId("evt-private-fence-1")), None)
+
+  test("M8 readonly: topology hooks refused and Plant/Manage/Explain algebras absent"):
+    val fence: PrivateStoreFence =
+      new PrivateStoreFence(new M2TestForest(), None, PrivateMode.Readonly)
+    intercept[PrivateWriteRefused](fence.removeNode(NodeId("conv-oak-target")))
+    intercept[PrivateWriteRefused](fence.updateSeverity(NodeId("conv-oak-target"), 1L))
+    intercept[PrivateWriteRefused](fence.addNode(syntheticTreeNode))
+    // Reads stay available; the write algebras are absent by construction.
+    assert(fence.isInstanceOf[ForestReadStore], "the read surface must remain")
+    assert(!fence.isInstanceOf[darkforest.core.CreationStore], "no CreationStore in readonly")
+    assert(!fence.isInstanceOf[darkforest.core.ManagementStore], "no ManagementStore in readonly")
+    assert(!fence.isInstanceOf[darkforest.core.management.ExplanationStore], "no ExplanationStore in readonly")
+
+  test("M8 readonly routes: mirror ingest accepted ONLY with the mounted token"):
+    val ingest = new SyntheticIngest()
+    withPrivateServer(mode = PrivateMode.Readonly, ingest = Some(ingest),
+      ingestToken = Some("synthetic-private-token")) { started =>
+      // Wrong bearer => 401 (the separately authenticated producer gate; cookies never
+      // consulted — a gateway session cookie is NOT an ingest credential).
+      assertEquals(httpPost(started, "/ingest", ValidIngestBody,
+        Map("Authorization" -> "Bearer wrong")).status, 401)
+      assertEquals(httpPost(started, "/ingest", ValidIngestBody,
+        Map("Cookie" -> s"df_session=$GatewayToken")).status, 401)
+      val accepted = httpPost(started, "/dark-forest/ingest", ValidIngestBody,
+        Map("Authorization" -> "Bearer synthetic-private-token"))
+      assertEquals(accepted.status, 204)
+      assertEquals(ingest.accepts, 1)
+      assertEquals(ingest.lastBatch.map(_.length), Some(1))
+    }
+    // No token configured => ingest stays permanently 401 even with a bearer presented.
+    withPrivateServer(mode = PrivateMode.Readonly, ingest = Some(new SyntheticIngest()),
+      ingestToken = None) { started =>
+      assertEquals(httpPost(started, "/dark-forest/ingest", ValidIngestBody,
+        Map("Authorization" -> "Bearer anything")).status, 401)
+    }
+
+  test("M8 readonly routes: reads stay gateway-gated (no mock/picker, no anonymous surface)"):
+    val assetRoot = Files.createTempDirectory("df-m8-readonly-assets")
+    try
+      Files.writeString(assetRoot.resolve("index.html"),
+        """<!doctype html><div id="dark-forest-root"></div>""")
+      withPrivateServer(mode = PrivateMode.Readonly, assetRoot = Some(assetRoot),
+        canvasOrigin = Some(PrivateAuthority("canvas.invalid", 443)),
+        sessionLookup = anaGatewayLookup) { started =>
+        // Unauthenticated: 401 (no login HTML, no picker fallback).
+        assertEquals(httpGet(started, "/dark-forest").status, 401)
+        assertEquals(httpGet(started, "/dark-forest/test-session").status, 404)
+        assertEquals(httpGet(started, "/dark-forest/login").status, 404)
+        assertEquals(httpGet(started, "/dark-forest/demo").status, 404)
+        // Gateway-verified individual session: authenticated reads work.
+        val cookie = Map("Cookie" -> s"df_session=$GatewayToken")
+        assertEquals(httpGet(started, "/dark-forest", cookie).status, 200)
+        // Health probes remain PUBLIC INSIDE the isolated network.
+        assertEquals(httpGet(started, "/dark-forest/live").status, 200)
+        assertEquals(httpGet(started, "/dark-forest/ready").status, 200)
+      }
+    finally deleteTree(assetRoot)
+
+  test("M8 readonly WS claim: closed Unavailable outcome; state untouched"):
+    withPrivateServer(mode = PrivateMode.Readonly, sessionLookup = anaGatewayLookup) { started =>
+      val client = connectWs(started, Some(s"https://127.0.0.1:${started.port}"),
+        Some(GatewayToken))
+      try
+        client.sendClient(ClientFrame.Hello("private-m1"))
+        client.awaitServerFrame()
+        client.sendClient(ClientFrame.Command("cmd-ws-readonly-1", None,
+          WireIntent.ClaimConversation(ObservedClaim(SyntheticSeed.targetConv.value, 7L))))
+        client.awaitServerFrame() match
+          case Some(ServerFrame.Result(commandId, conversationId, outcome, observed)) =>
+            assertEquals(commandId, "cmd-ws-readonly-1")
+            assertEquals(conversationId, SyntheticSeed.targetConv.value)
+            assertEquals(outcome, Outcome.Unavailable)
+            assertEquals(observed.owner, None, "a refusal never identifies an owner")
+          case other => fail(s"expected a result frame, got: $other")
+        // ZERO durable effect: the underlying store was never touched.
+        assertEquals(ownershipOf(started.forest, SyntheticSeed.ana), Some(Ownership.Unowned))
+        assertEquals(started.forest.receipt(SyntheticSeed.ana, CommandId("cmd-ws-readonly-1")), None)
+      finally client.close()
+    }
+
+  // ============================================================ M8 D2 — readonly boot surfaces
+
+  test("M8 D2 readonly index: authenticated injection of the trusted bootstrap attributes"):
+    val assetRoot = Files.createTempDirectory("df-m8-readonly-index")
+    try
+      // D3: the markup mirrors the REAL browser/web/index.html mount (relative asset
+      // references included; NO backslash anywhere).
+      Files.writeString(assetRoot.resolve("index.html"),
+        """<!doctype html><html><head><link rel="stylesheet" href="./style.css" /></head>""" +
+        """<body><div id="dark-forest-root"></div>""" +
+        """<script type="module" src="./main.js"></script></body></html>""")
+      withPrivateServer(mode = PrivateMode.Readonly, assetRoot = Some(assetRoot),
+        canvasOrigin = Some(PrivateAuthority("canvas.invalid", 443)),
+        sessionLookup = anaGatewayLookup) { started =>
+        // Unauthenticated: 401 — the injection surface never discloses without verification.
+        assertEquals(httpGet(started, "/dark-forest").status, 401)
+        assertEquals(httpGet(started, "/dark-forest/index.html").status, 401)
+        val cookie = Map("Cookie" -> s"df_session=$GatewayToken")
+        // The SAME injected surface for the root, the slash form and the explicit asset.
+        for path <- List("/dark-forest", "/dark-forest/", "/dark-forest/index.html") do
+          val response = httpGet(started, path, cookie)
+          assertEquals(response.status, 200, s"GET $path")
+          // (The trailing """" trick keeps the CLOSING quote inside the searched string.)
+          assert(response.body.contains("""data-readonly="true""""),
+            s"$path: data-readonly")
+          assert(response.body.contains("""data-canvas-origin="https://canvas.invalid""""),
+            s"$path: data-canvas-origin")
+          assert(response.body.contains("""<div id="dark-forest-root" data-readonly="true""""),
+            s"$path: the attributes ride the mount marker")
+          // D3: NO stray backslash may ever be injected (the triple-quote bug class).
+          assert(!response.body.contains("\\"), s"$path: no stray backslash")
+          // D3: relative asset references become ABSOLUTE /dark-forest/ paths.
+          assert(response.body.contains("href=\"/dark-forest/style.css\""),
+            s"$path: absolute stylesheet path")
+          assert(response.body.contains("src=\"/dark-forest/main.js\""),
+            s"$path: absolute script path")
+          assert(!response.body.contains("href=\"./") && !response.body.contains("src=\"./"),
+            s"$path: no relative asset reference may remain")
+          assertEquals(response.cacheControl, Some("no-store"), s"$path: no-store required")
+        // The RAW file is never served as-is in readonly.
+        assert(!httpGet(started, "/dark-forest", cookie).body
+          .contains("""<div id="dark-forest-root"></div>"""),
+          "the raw un-injected mount must never be served")
+      }
+    finally deleteTree(assetRoot)
+
+  test("M8 D2 readonly index: EVERY injection anomaly fails closed (503, no raw asset)"):
+    val assetRoot = Files.createTempDirectory("df-m8-readonly-index-fail")
+    try
+      val cookie = Map("Cookie" -> s"df_session=$GatewayToken")
+      val canvas = Some(PrivateAuthority("canvas.invalid", 443))
+      // MISSING mount marker => fail closed (NO raw asset, NO partial injection).
+      Files.writeString(assetRoot.resolve("index.html"), "<!doctype html><html></html>")
+      withPrivateServer(mode = PrivateMode.Readonly, assetRoot = Some(assetRoot),
+        canvasOrigin = canvas, sessionLookup = anaGatewayLookup) { started =>
+        val response = httpGet(started, "/dark-forest", cookie)
+        assertEquals(response.status, 503)
+        assertEquals(response.body, """{"error":"readonlyIndexRefused"}""")
+      }
+      // DUPLICATE mount marker => fail closed (ambiguous, never guessed).
+      Files.writeString(assetRoot.resolve("index.html"),
+        """<div id="dark-forest-root"></div><div id="dark-forest-root"></div>""")
+      withPrivateServer(mode = PrivateMode.Readonly, assetRoot = Some(assetRoot),
+        canvasOrigin = canvas, sessionLookup = anaGatewayLookup) { started =>
+        assertEquals(httpGet(started, "/dark-forest", cookie).status, 503)
+      }
+      // readonly runtime WITHOUT a canvas origin (inconsistent wiring) => fail closed.
+      withPrivateServer(mode = PrivateMode.Readonly, assetRoot = Some(assetRoot),
+        canvasOrigin = None, sessionLookup = anaGatewayLookup) { started =>
+        assertEquals(httpGet(started, "/dark-forest", cookie).status, 503)
+      }
+      // Missing asset root => fail closed.
+      withPrivateServer(mode = PrivateMode.Readonly, assetRoot = None,
+        canvasOrigin = canvas, sessionLookup = anaGatewayLookup) { started =>
+        assertEquals(httpGet(started, "/dark-forest", cookie).status, 503)
+      }
+    finally deleteTree(assetRoot)
+
+  test("M8 D2 readonly index: shadow/serve keep the frozen RAW index behavior (no injection)"):
+    val assetRoot = Files.createTempDirectory("df-m8-readonly-index-shadow")
+    try
+      val raw = """<!doctype html><html><body><div id="dark-forest-root"></div></body></html>"""
+      Files.writeString(assetRoot.resolve("index.html"), raw)
+      withPrivateServer(mode = PrivateMode.Shadow, assetRoot = Some(assetRoot),
+        sessionLookup = anaGatewayLookup) { started =>
+        val cookie = Map("Cookie" -> s"df_session=$GatewayToken")
+        val response = httpGet(started, "/dark-forest", cookie)
+        assertEquals(response.status, 200)
+        assertEquals(response.body, raw, "shadow must serve the raw asset byte-identically")
+        assertEquals(response.cacheControl, Some("no-store"))
+      }
+    finally deleteTree(assetRoot)
+
+  test("M8 D2 readonly reads wrapper: Read-only grants, ZERO snapshot rows, authorization delegated"):
+    val stubRow = darkforest.wire.NodeRecord(
+      id = "conv-stub", born = 0.0, state = "Live", parent = None,
+      conversation = Some("conv-stub"), assignment = None, badge = "",
+      topLevelCanvas = None,
+      claim = Some(darkforest.wire.ClaimBadge(None, Counter.of("0").get)))
+    val stub = new ForestReads:
+      def workspacesFor(actor: darkforest.core.ActorId): IO[List[String]] =
+        IO.pure(List("oak", "willow"))
+      def grantsFor(actor: darkforest.core.ActorId): IO[List[String]] =
+        IO.pure(List("Read", "Claim", "Plant"))
+      def snapshot(actor: darkforest.core.ActorId, rowLimit: Int): IO[WindowSnapshot] =
+        IO.pure(WindowSnapshot(42L, List(stubRow)))
+      override def manageWorkspacesFor(actor: darkforest.core.ActorId): IO[Set[String]] =
+        IO.pure(Set("oak"))
+      override def manageTargetsAuthorized(actor: darkforest.core.ActorId,
+          conversationIds: List[String]): IO[Boolean] = IO.pure(true)
+    val wrapped = new PrivateReadonlyReads(stub)
+    // Authorization surfaces delegate EXACTLY (workspacesFor unchanged; M4 probes delegate).
+    assertEquals(wrapped.workspacesFor(SyntheticSeed.ana).unsafeRunSync(),
+      List("oak", "willow"))
+    assertEquals(wrapped.manageWorkspacesFor(SyntheticSeed.ana).unsafeRunSync(), Set("oak"))
+    assertEquals(wrapped.manageTargetsAuthorized(SyntheticSeed.ana, List("conv-stub"))
+      .unsafeRunSync(), true)
+    // NO M1 flat snapshot disclosure: ZERO rows, watermark 0 (fail closed).
+    assertEquals(wrapped.snapshot(SyntheticSeed.ana, 10).unsafeRunSync(),
+      WindowSnapshot(0L, Nil))
+    // The announced grant vocabulary is restricted to Read ONLY.
+    assertEquals(wrapped.grantsFor(SyntheticSeed.ana).unsafeRunSync(), List("Read"))
+
+  test("M8 D2 gateway resolver: a MISSING identity (null actor row) fails closed (anonymous)"):
+    val resolver = new PrivateGatewaySessionResolver(
+      _ => IO.pure(Some((null, Instant.now().plusSeconds(300)))))
+    assertEquals(resolver.verify(GatewayToken).unsafeRunSync(), None)
+    assertEquals(resolver.resolve(GatewayToken).unsafeRunSync(), None)
+    assertEquals(resolver.expiresAt(GatewayToken).unsafeRunSync(), None)
+
+  test("M8 D3 PrivateReadonlyIndex: the ACTUAL browser marker (no backslash) injects exactly"):
+    // The REAL mount markup of browser/web/index.html (relative asset references
+    // included; NO backslash anywhere — the D2 triple-quoted literals carried a
+    // LITERAL backslash and could never match this).
+    val actual =
+      """<!doctype html>
+        |<html lang="en">
+        |  <head>
+        |    <link rel="stylesheet" href="./style.css" />
+        |  </head>
+        |  <body>
+        |    <div id="dark-forest-root"></div>
+        |    <script type="module" src="./main.js"></script>
+        |  </body>
+        |</html>""".stripMargin
+    val rendered = PrivateReadonlyIndex.render(
+      actual.getBytes(StandardCharsets.UTF_8), "https://canvas.invalid")
+    assert(rendered.isDefined, "the real marker must inject")
+    val html = rendered.get
+    assert(html.contains("data-readonly=\"true\""), s"no backslash corruption: $html")
+    assert(html.contains("data-canvas-origin=\"https://canvas.invalid\""),
+      s"the origin value must be intact: $html")
+    assert(!html.contains("\\"), "NO stray backslash may ever be injected")
+    // D3: relative asset references become ABSOLUTE /dark-forest/ paths.
+    assert(html.contains("href=\"/dark-forest/style.css\""), s"$html")
+    assert(html.contains("src=\"/dark-forest/main.js\""), s"$html")
+    assert(!html.contains("href=\"./") && !html.contains("src=\"./"), s"$html")
+    // Fail closed: missing marker; duplicate marker.
+    assertEquals(
+      PrivateReadonlyIndex.render("<html></html>".getBytes(StandardCharsets.UTF_8),
+        "https://c.invalid"), None)
+    assertEquals(
+      PrivateReadonlyIndex.render(
+        "<div id=\"dark-forest-root\"></div><div id=\"dark-forest-root\"></div>"
+          .getBytes(StandardCharsets.UTF_8),
+        "https://c.invalid"), None)
+    // Malformed UTF-8 fails closed.
+    assertEquals(
+      PrivateReadonlyIndex.render(Array[Byte]('d'.toByte, 0xFF.toByte, 0xFE.toByte),
+        "https://c.invalid"), None)
+
+  test("M8 D3 readonly revocation: a flipped gateway lookup cuts the live socket"):
+    // A SYNTHETIC mutable gateway row: valid at upgrade, REVOKED mid-session. The
+    // private READONLY WS upgrade wires the revalidation callback (shadow/serve keep
+    // the frozen None composition — guarded by the D4 test below). The fixture
+    // models a FIXED expiry (`future` is computed ONCE — the D4 gate requires STRICT
+    // expiry EQUALITY with the value attached at upgrade, never mere non-expiry).
+    // The NEXT gated outbound dequeue fails: the terminal refusal rides the socket
+    // INSTEAD of the application result, the session is cut once and no queued
+    // application frame leaks.
+    val revoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val future = Instant.now().plusSeconds(3600)
+    val lookup: String => IO[Option[(String, Instant)]] =
+      _ => IO.pure(if revoked.get() then None else Some(("ana", future)))
+    withPrivateServer(mode = PrivateMode.Readonly, sessionLookup = lookup) { started =>
+      val client = connectWs(started, Some(s"https://127.0.0.1:${started.port}"),
+        Some(GatewayToken))
+      try
+        client.sendClient(ClientFrame.Hello("private-m1"))
+        client.awaitServerFrame() match
+          case Some(ServerFrame.Welcome("ana", _, _, _)) => ()
+          case other => fail(s"expected the welcome frame, got: $other")
+        // The session is valid: the closed readonly claim result flows through the gate.
+        client.sendClient(ClientFrame.Command("cmd-d3-live-1", None,
+          WireIntent.ClaimConversation(ObservedClaim(SyntheticSeed.targetConv.value, 7L))))
+        client.awaitServerFrame() match
+          case Some(ServerFrame.Result(_, _, Outcome.Unavailable, _)) => ()
+          case other => fail(s"expected the closed result, got: $other")
+        // FLIP the external gateway row to revoked/missing MID-SESSION.
+        revoked.set(true)
+        // The next outbound dequeue fails the fresh gateway check: the TERMINAL refusal
+        // replaces the application result and the socket ends (close handshake intact).
+        client.sendClient(ClientFrame.Command("cmd-d3-live-2", None,
+          WireIntent.ClaimConversation(ObservedClaim(SyntheticSeed.targetConv.value, 7L))))
+        client.awaitServerFrame() match
+          case Some(ServerFrame.Refuse(RefusalCode.Unauthenticated)) => ()
+          case other => fail(s"expected the terminal refusal, got: $other")
+        assert(waitUntilClosed(client, FiniteDuration(5, "seconds")),
+          "the revoked socket must end after the terminal refusal")
+        assertEquals(client.awaitServerFrame(FiniteDuration(500, "millis")), None,
+          "no frame may follow the terminal refusal (no queued-frame leak)")
+      finally client.close()
+    }
+
+  test("M8 D4: shadow/serve private upgrades keep the frozen un-gated composition"):
+    // A mutable gateway row flipped AFTER upgrade: in shadow the frozen None composition
+    // has NO revalidation gate — the session-bounded socket is governed ONLY by the
+    // frozen attached expiry (a far-future expiry keeps the socket alive past the flip;
+    // the closed readonly-style claim refusal still rides the frozen path).
+    val revoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val future = Instant.now().plusSeconds(3600)
+    val lookup: String => IO[Option[(String, Instant)]] =
+      _ => IO.pure(if revoked.get() then None else Some(("ana", future)))
+    withPrivateServer(mode = PrivateMode.Shadow, sessionLookup = lookup) { started =>
+      val client = connectWs(started, Some(s"https://127.0.0.1:${started.port}"),
+        Some(GatewayToken))
+      try
+        client.sendClient(ClientFrame.Hello("private-m1"))
+        client.awaitServerFrame() match
+          case Some(ServerFrame.Welcome("ana", _, _, _)) => ()
+          case other => fail(s"expected the welcome frame, got: $other")
+        revoked.set(true) // flip AFTER upgrade — shadow has NO gate: nothing is cut
+        client.sendClient(ClientFrame.Command("cmd-d4-shadow-1", None,
+          WireIntent.ClaimConversation(ObservedClaim(SyntheticSeed.targetConv.value, 7L))))
+        client.awaitServerFrame() match
+          case Some(ServerFrame.Result(_, _, Outcome.Unavailable, _)) => ()
+          case other => fail(s"expected the frozen closed result, got: $other")
+        // The socket is still alive (frozen composition; the far-future expiry governs).
+        assert(!waitUntilClosed(client, FiniteDuration(300, "millis")),
+          "shadow must keep the frozen un-gated composition")
+      finally client.close()
+    }
+
+  test("M8 D4 readonly fence: the legacy flat lookup/history paths refuse (no orphan leak)"):
+    val forest = new M2TestForest()
+    val fence = new PrivateStoreFence(forest, None, PrivateMode.Readonly)
+    // The legacy flat direct-conversation paths return None in readonly ONLY — the old
+    // M1 surface can never leak orphan/descendant information.
+    assertEquals(fence.lookup(SyntheticSeed.ana, SyntheticSeed.targetConv), None)
+    assertEquals(fence.history(SyntheticSeed.ana, SyntheticSeed.targetConv, 10), None)
+    // shadow/serve delegate EXACTLY (frozen behavior preserved).
+    val shadow = new PrivateStoreFence(forest, None, PrivateMode.Shadow)
+    assertEquals(shadow.lookup(SyntheticSeed.ana, SyntheticSeed.targetConv),
+      forest.lookup(SyntheticSeed.ana, SyntheticSeed.targetConv))
+    assertEquals(shadow.history(SyntheticSeed.ana, SyntheticSeed.targetConv, 10),
+      forest.history(SyntheticSeed.ana, SyntheticSeed.targetConv, 10))
+    // The M2 read surface is UNCHANGED: readHistory/resolve/window still delegate in readonly.
+    assertEquals(
+      fence.readHistory(SyntheticSeed.ana, Forest, NodeId("conv-oak-target"), None, 10),
+      forest.readHistory(SyntheticSeed.ana, Forest, NodeId("conv-oak-target"), None, 10))
+    assertEquals(
+      fence.resolve(SyntheticSeed.ana, Forest, NodeId("conv-oak-target")),
+      forest.resolve(SyntheticSeed.ana, Forest, NodeId("conv-oak-target")))
 
   private def bindLoopbackEphemeral(): java.net.ServerSocket =
     // M5-D4: the test port finder binds ONLY loopback — never the wildcard — even

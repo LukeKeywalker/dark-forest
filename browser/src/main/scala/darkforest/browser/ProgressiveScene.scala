@@ -1118,6 +1118,7 @@ final class ProgressiveScene(canvas: dom.html.Canvas, onRestore: () => Unit = ()
     catch case _: Throwable => ()
 
   private var lastHits: List[HitRect] = Nil
+  def hasVisibleCards: Boolean = lastHits.nonEmpty
   private var lastFoldHits: List[HitRect] = Nil
 
   // M7 NEW TREE WEBGL: planner state — focus flag (setPlannerFocus, called

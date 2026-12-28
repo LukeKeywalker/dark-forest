@@ -2,6 +2,7 @@ package darkforest.postgres
 
 import darkforest.core.*
 import darkforest.core.ingest.*
+import darkforest.wire.ingest.ProducerJson
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
@@ -663,4 +664,461 @@ class PgIngestSpec extends munit.FunSuite:
     assertEquals(count("SELECT count(*) FROM node_events WHERE node_id = 'session:f53run'"), 0L)
     assertEquals(count(s"SELECT count(*) FROM conversations " +
       s"WHERE conversation_id = 'canvas:${cid(53)}' AND forest_id = 'main'"), 0L)
+  }
+
+
+  // ------------------------------------------------------------------ [M8-LIVE-READ-ONLY-FOREST] lane C:
+  // OPT-IN private MIRROR mode (`PgStore.createForMirror` / the trailing constructor argument
+  // `mirrorWorkspace`). Mirror forests are NEVER seeded (setup below is explicit SQL, synthetic
+  // only, fail-closed): the raw producer workspace must EQUAL the configured absolute path
+  // exactly (no oak/maple fallback, no path-as-alias), the fixed 'mirror' workspaces row must be
+  // registered, and the mapping is NEVER an authorization (grants are separate membership_grants
+  // rows). In mirror mode M2 nodes + node_flat ACTUALLY NEST (kind='Run' + parent_id=<canvas
+  // parent>, conversation_id stays the node's OWN canvas id; only a parentless canvas is a Root);
+  // unresolved/bad parents quarantine the node WITH descendants (hidden, never promoted) and
+  // recover when the parent arrives. The claim scope is UNCHANGED (conversation-level; mirror
+  // conversations stay read-only — claims are refused) and navigation links use
+  // WindowNode.conversationId separately.
+
+  private val mirrorPath = "/synthetic/mirror/workspace"
+
+  /** Deterministic reset of ONE synthetic mirror forest (re-runs in a shared lifecycle DB never
+   *  collide). Mirror mode NEVER seeds: every fact below is an explicit synthetic fixture. */
+  private def resetMirrorForest(f: String): Unit =
+    List(
+      s"DELETE FROM ingest_meta WHERE forest_id = '$f'",
+      s"DELETE FROM ingest_events WHERE forest_id = '$f'",
+      s"DELETE FROM ingest_nodes WHERE forest_id = '$f'",
+      s"DELETE FROM ingest_managed WHERE forest_id = '$f'",
+      s"DELETE FROM node_events WHERE node_id IN (SELECT node_id FROM nodes WHERE forest_id = '$f')",
+      s"DELETE FROM node_graves WHERE forest_id = '$f'",
+      s"DELETE FROM node_flat WHERE forest_id = '$f'",
+      s"DELETE FROM nodes WHERE forest_id = '$f'",
+      s"DELETE FROM conversations WHERE forest_id = '$f'",
+      s"DELETE FROM managed_state WHERE forest_id = '$f'",
+      s"DELETE FROM creations WHERE forest_id = '$f'",
+      s"DELETE FROM creation_refusals WHERE forest_id = '$f'",
+      s"DELETE FROM receipts WHERE forest_id = '$f'",
+      s"DELETE FROM audit WHERE forest_id = '$f'",
+      s"DELETE FROM journal WHERE forest_id = '$f'",
+      s"DELETE FROM membership_grants WHERE forest_id = '$f'",
+      s"DELETE FROM workspaces WHERE forest_id = '$f'",
+      s"DELETE FROM forests WHERE forest_id = '$f'",
+    ).foreach(exec)
+
+  /** A fresh mirror store on an isolated synthetic forest. `registerWorkspace=false` leaves the
+   *  REQUIRED 'mirror' workspaces row absent (fail-closed materialization); `readGrant=false`
+   *  leaves the actor WITHOUT the separate Read grant (no authorization by mapping). */
+  private def mirrorSetup(
+      name: String,
+      registerWorkspace: Boolean = true,
+      readGrant: Boolean = true,
+  ): (PgStore, ForestId) =
+    val f = ForestId(s"mirror-$name")
+    // [C2] ensureSchema BEFORE any fixture SQL (the reset DELETEs target real tables; a fresh
+    // lifecycle DB may not carry the schema yet), then the deterministic per-forest reset.
+    val store = new PgStore(cfg.url, cfg.user, cfg.password, mirrorWorkspace = Some(mirrorPath))
+    store.ensureSchema()
+    resetMirrorForest(f.value)
+    exec(s"INSERT INTO forests (forest_id, head) VALUES ('${f.value}', 0)")
+    if registerWorkspace then
+      exec(s"INSERT INTO workspaces (forest_id, workspace_id) VALUES ('${f.value}', 'mirror')")
+    if readGrant then
+      exec(s"INSERT INTO membership_grants (forest_id, actor_id, workspace_id, permission) " +
+        s"VALUES ('${f.value}', 'ana', 'mirror', 'Read')")
+    (store, f)
+
+  private def mCreate(id: String, n: Int, t: Double, parent: Option[NodeId] = None): IngestEvent =
+    ev(id, canvas(n), t, EventKind.Create, EventData.fields(FieldsData(
+      parent = parent,
+      conversation = Some(cid(n)),
+      metadata = Map(MetadataField.Workspace -> mirrorPath))))
+
+  private def mRun(id: String, name: String, t: Double, parent: NodeId): IngestEvent =
+    ev(id, session(name), t, EventKind.Activity,
+      EventData.fields(FieldsData(parent = Some(parent))))
+
+  test("M8 mirror factory: positional contract; absolute-path + lane validation fail fast (no DB)") {
+    // lane count validated BEFORE workspace/DB access (0 = standalone is allowed)
+    intercept[IllegalArgumentException](
+      PgStore.createForMirror("jdbc:invalid:mirror", "", "", 17, mirrorPath))
+    // a relative/empty configured path is a caller error (the raw value is never echoed)
+    intercept[IllegalArgumentException](
+      PgStore.createForMirror("jdbc:invalid:mirror", "", "", 0, "relative/path"))
+    intercept[IllegalArgumentException](
+      PgStore.createForMirror("jdbc:invalid:mirror", "", "", 0, ""))
+  }
+
+  test("M8 mirror: REAL nested WindowPage rows; per-conversation ids; claim scope unchanged") {
+    val (s, f) = mirrorSetup("nest")
+    assertEquals(s.accept(f, List(
+      mCreate("m-nest-outer", 90, T0 + 1000),
+      mCreate("m-nest-inner", 91, T0 + 1001, parent = Some(canvas(90))),
+      mRun("m-nest-run", "run90", T0 + 1002, canvas(91)))).isRight, true)
+    // nodes ACTUALLY NEST: the inner canvas is a Run under the outer canvas with its OWN
+    // conversation id; only the parentless canvas is a Root
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(91)}' AND kind = 'Run' " +
+      s"AND parent_id = 'canvas:${cid(90)}' AND conversation_id = 'canvas:${cid(91)}'"), 1L)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(90)}' AND kind = 'Root' AND parent_id IS NULL"), 1L)
+    // node_flat nests too: the inner root sits at depth 1 under the outer root
+    assertEquals(count(s"SELECT count(*) FROM node_flat WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(91)}' AND depth = 1 " +
+      s"AND parent_id = 'canvas:${cid(90)}'"), 1L)
+    // REAL WindowPage rows: the nested edge is visible in the window
+    val page = s.window(ana, f, WindowRequest(anchor = None, after = 100))
+    val byId = page.nodes.map(n => n.id.value -> n).toMap
+    assertEquals(byId(canvas(90).value).kind, NodeKind.Root: NodeKind)
+    assertEquals(byId(canvas(90).value).parentId, None)
+    assertEquals(byId(canvas(91).value).kind, NodeKind.Run: NodeKind)
+    assertEquals(byId(canvas(91).value).parentId, Some(canvas(90)))
+    assertEquals(byId(canvas(91).value).depth, 1)
+    // links use WindowNode.conversationId SEPARATELY: every node carries its OWN conversation
+    assertEquals(byId(canvas(91).value).conversationId, ConversationId("canvas:" + cid(91)))
+    assertEquals(byId(session("run90").value).conversationId, ConversationId("canvas:" + cid(91)))
+    // claim scope remains the ORIGINAL root: window claim fields stay Root-scoped (Run rows are
+    // Unowned/0 by the existing WindowNode contract) ...
+    assertEquals(byId(canvas(91).value).owner, Ownership.Unowned: Ownership)
+    assertEquals(byId(canvas(91).value).claimRev, 0L)
+    // ... and mirror conversations stay READ-ONLY: claims are refused (no authorization by
+    // mapping; the claim path itself is UNCHANGED)
+    assertEquals(s.submit(Command(f, ana, CommandId("m-claim-90"),
+      ConversationId("canvas:" + cid(90)), Intent.Claim(0))).reply, Reply.Unavailable: Reply)
+    exec(s"INSERT INTO membership_grants (forest_id, actor_id, workspace_id, permission) " +
+      s"VALUES ('${f.value}', 'ana', 'mirror', 'Claim')")
+    assertEquals(s.submit(Command(f, ana, CommandId("m-claim-91"),
+      ConversationId("canvas:" + cid(91)), Intent.Claim(0))).reply, Reply.Blocked: Reply)
+    // the refused claims left NO owner/revision behind
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      "AND owner_id IS NOT NULL"), 0L)
+  }
+
+  test("M8 mirror: deep clipped descendant + leaf; ancestor chain nearest-first") {
+    val (s, f) = mirrorSetup("deep")
+    assertEquals(s.accept(f, List(
+      mCreate("m-deep-92", 92, T0 + 1000),
+      mCreate("m-deep-93", 93, T0 + 1001, parent = Some(canvas(92))),
+      mCreate("m-deep-94", 94, T0 + 1002, parent = Some(canvas(93))),
+      mCreate("m-deep-95", 95, T0 + 1003, parent = Some(canvas(94))),
+      mCreate("m-deep-96", 96, T0 + 1004, parent = Some(canvas(95))),
+      mCreate("m-deep-97", 97, T0 + 1005, parent = Some(canvas(96))),
+      mRun("m-deep-leaf", "deep97", T0 + 1006, canvas(97)))).isRight, true)
+    val leaf = session("deep97")
+    // full window: the whole chain nests with correct depths (top root 0 ... leaf 6)
+    val full = s.window(ana, f, WindowRequest(anchor = None, after = 100))
+    val depths = full.nodes.map(n => n.id.value -> n.depth).toMap
+    assertEquals(depths(canvas(92).value), 0)
+    assertEquals(depths(canvas(93).value), 1)
+    assertEquals(depths(canvas(97).value), 5)
+    assertEquals(depths(leaf.value), 6)
+    assertEquals(full.nodes.find(_.id == leaf).get.conversationId,
+      ConversationId("canvas:" + cid(97)))
+    // CLIPPED page: a single-row anchor window clips the parent edge (endpoint outside) and
+    // reports the visible ancestors NEAREST-FIRST
+    val clipped = s.window(ana, f, WindowRequest(anchor = Some(leaf), before = 0, after = 0))
+    assertEquals(clipped.nodes.map(_.id), List(leaf))
+    val leafRow = clipped.nodes.head
+    assertEquals(leafRow.edgeClipped, true)
+    assertEquals(clipped.hasMoreBefore, true)
+    assertEquals(clipped.hasMoreAfter, false)
+    assertEquals(leafRow.ancestorIds.map(_.value),
+      List(canvas(97), canvas(96), canvas(95), canvas(94), canvas(93), canvas(92)).map(_.value))
+    // the bounded window-start page is clipped too (more rows exist beyond it)
+    val start = s.window(ana, f, WindowRequest(anchor = None, after = 2))
+    assert(start.nodes.size <= 3, s"bounded start page leaked: ${start.nodes.size}")
+    assertEquals(start.hasMoreAfter, true)
+  }
+
+  test("M8 mirror: late parent quarantines WITH descendants, then recovers on arrival") {
+    val (s, f) = mirrorSetup("late")
+    // batch 1: the inner canvas + its run stage BEFORE the outer parent exists -> QUARANTINE
+    assertEquals(s.accept(f, List(
+      mCreate("m-late-98", 98, T0 + 1000, parent = Some(canvas(99))),
+      mRun("m-late-run", "late98", T0 + 1001, canvas(98)))).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND hidden = TRUE AND node_id IN ('canvas:${cid(98)}', 'session:late98')"), 2L)
+    val w1 = s.window(ana, f, WindowRequest(anchor = None, after = 100))
+    assert(!w1.nodes.exists(_.id == canvas(98)), "quarantined canvas leaked into the window")
+    assert(!w1.nodes.exists(_.id == session("late98")), "quarantined descendant leaked")
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      s"AND conversation_id = 'canvas:${cid(98)}' AND hidden = TRUE"), 1L)
+    // batch 2: the outer parent arrives LATE — the bounded post-pass re-runs (ALL staged
+    // edges incl. late parents) and the whole subtree RECOVERS nested
+    assertEquals(s.accept(f, List(mCreate("m-late-99", 99, T0 + 1100))).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(98)}' AND kind = 'Run' " +
+      s"AND parent_id = 'canvas:${cid(99)}' AND hidden = FALSE"), 1L)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      "AND node_id = 'session:late98' AND hidden = FALSE"), 1L)
+    val w2 = s.window(ana, f, WindowRequest(anchor = None, after = 100))
+    val byId = w2.nodes.map(n => n.id.value -> n).toMap
+    assertEquals(byId(canvas(99).value).kind, NodeKind.Root: NodeKind)
+    assertEquals(byId(canvas(98).value).parentId, Some(canvas(99)))
+    assertEquals(byId(session("late98").value).depth, 2)
+  }
+
+  test("M8 mirror: archive hides the nested row without losing the edge; restore recovers") {
+    val (s, f) = mirrorSetup("arch")
+    assertEquals(s.accept(f, List(
+      mCreate("m-arch-103", 103, T0 + 1000),
+      mCreate("m-arch-104", 104, T0 + 1001, parent = Some(canvas(103))))).isRight, true)
+    // archive the INNER canvas via telemetry: hidden, but the nested edge + own conversation
+    // id are PRESERVED (structural metadata survives the visibility flip)
+    assertEquals(s.accept(f, List(ev("m-arch-a", canvas(104), T0 + 1100, EventKind.Metadata,
+      EventData.fields(FieldsData(archived = Some(true)))))).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(104)}' AND hidden = TRUE AND kind = 'Run' " +
+      s"AND parent_id = 'canvas:${cid(103)}'"), 1L)
+    assert(!s.window(ana, f, WindowRequest(anchor = None, after = 100))
+      .nodes.exists(_.id == canvas(104)))
+    // restore: visible again with the edge intact; owner/claim state untouched throughout
+    assertEquals(s.accept(f, List(ev("m-arch-r", canvas(104), T0 + 1200, EventKind.Metadata,
+      EventData.fields(FieldsData(archived = Some(false)))))).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(104)}' AND hidden = FALSE AND kind = 'Run' " +
+      s"AND parent_id = 'canvas:${cid(103)}'"), 1L)
+    assert(s.window(ana, f, WindowRequest(anchor = None, after = 100))
+      .nodes.exists(_.id == canvas(104)))
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      "AND owner_id IS NOT NULL"), 0L)
+  }
+
+  test("M8 mirror: access revoke hides EVERYTHING; re-grant restores (grants are separate)") {
+    val (s, f) = mirrorSetup("revoke")
+    assertEquals(s.accept(f, List(
+      mCreate("m-rev-105", 105, T0 + 1000),
+      mCreate("m-rev-106", 106, T0 + 1001, parent = Some(canvas(105))))).isRight, true)
+    assert(s.window(ana, f, WindowRequest(anchor = None, after = 100)).nodes.nonEmpty)
+    // revoke the separate Read grant: the mapping NEVER authorized anything
+    exec(s"DELETE FROM membership_grants WHERE forest_id = '${f.value}' AND actor_id = 'ana'")
+    val denied = s.window(ana, f, WindowRequest(anchor = None, after = 100))
+    assert(denied.nodes.forall(n =>
+      n.id.value != canvas(105).value && n.id.value != canvas(106).value), "revoked read leaked")
+    assertEquals(s.submit(Command(f, ana, CommandId("m-rev-c"),
+      ConversationId("canvas:" + cid(105)), Intent.Claim(0))).reply, Reply.Unavailable: Reply)
+    // re-grant: everything is readable again (the structure survived untouched)
+    exec(s"INSERT INTO membership_grants (forest_id, actor_id, workspace_id, permission) " +
+      s"VALUES ('${f.value}', 'ana', 'mirror', 'Read')")
+    val restored = s.window(ana, f, WindowRequest(anchor = None, after = 100))
+    val ids = restored.nodes.map(_.id.value).toSet
+    assert(ids.contains(canvas(105).value) && ids.contains(canvas(106).value))
+  }
+
+  test("M8 mirror: exact replay is inert (structure, edges and rows stay identical)") {
+    val (s, f) = mirrorSetup("replay")
+    val batch = List(
+      mCreate("m-rep-107", 107, T0 + 1000),
+      mCreate("m-rep-108", 108, T0 + 1001, parent = Some(canvas(107))),
+      mRun("m-rep-run", "rep108", T0 + 1002, canvas(108)))
+    assertEquals(s.accept(f, batch).isRight, true)
+    val nodesBefore = count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}'")
+    val headBefore = s.head(f)
+    assertEquals(s.accept(f, batch).isRight, true) // EXACT replay
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}'"), nodesBefore)
+    assertEquals(s.head(f), headBefore)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(108)}' AND kind = 'Run' " +
+      s"AND parent_id = 'canvas:${cid(107)}'"), 1L)
+    val page = s.window(ana, f, WindowRequest(anchor = None, after = 100))
+    assertEquals(page.nodes.find(_.id == canvas(108)).get.parentId, Some(canvas(107)))
+    assertEquals(page.nodes.find(_.id == session("rep108")).get.depth, 2)
+  }
+
+  test("M8 mirror: restart keeps the nested structure durable (fresh connection, no re-setup)") {
+    val (s, f) = mirrorSetup("restart")
+    assertEquals(s.accept(f, List(
+      mCreate("m-res-109", 109, T0 + 1000),
+      mCreate("m-res-110", 110, T0 + 1001, parent = Some(canvas(109))))).isRight, true)
+    // RESTART: a FRESH mirror store (new connections; schema already applied) reads the SAME
+    // nested window — nothing about the structure is connection-local
+    val restarted = new PgStore(cfg.url, cfg.user, cfg.password,
+      mirrorWorkspace = Some(mirrorPath))
+    val page = restarted.window(ana, f, WindowRequest(anchor = None, after = 100))
+    assertEquals(page.nodes.find(_.id == canvas(110)).get.parentId, Some(canvas(109)))
+    assertEquals(page.nodes.find(_.id == canvas(110)).get.kind, NodeKind.Run: NodeKind)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(109)}' AND kind = 'Root' AND parent_id IS NULL"), 1L)
+  }
+
+  test("M8 mirror: a staged cycle quarantines BOTH nodes (fail closed, never promoted)") {
+    val (s, f) = mirrorSetup("cycle")
+    assertEquals(s.accept(f, List(
+      mCreate("m-cyc-100", 100, T0 + 1000),
+      mCreate("m-cyc-101", 101, T0 + 1001, parent = Some(canvas(100))),
+      mRun("m-cyc-run", "cyc101", T0 + 1002, canvas(101)))).isRight, true)
+    assert(s.window(ana, f, WindowRequest(anchor = None, after = 100))
+      .nodes.exists(_.id == canvas(100)), "acyclic baseline must be visible")
+    // corrupt the staged record of canvas(100) so its winning Parent clock points BACK at
+    // canvas(101) (test-only SQL injection; the reducer never produces this). ProducerJson
+    // output carries double quotes only — safe inside the SQL string literal below.
+    val cycRecord = NodeRecord(T0, Map(
+      FieldKey.Conversation -> FieldClock(T0, "m-cyc-100", FieldValue.Text(cid(100))),
+      FieldKey.Workspace -> FieldClock(T0, "m-cyc-100", FieldValue.Text(mirrorPath)),
+      FieldKey.Parent -> FieldClock(T0 + 1, "m-cyc-100", FieldValue.NodeRef(canvas(101)))))
+    exec(s"UPDATE ingest_nodes SET record = '${ProducerJson.encodeNode(cycRecord)}' " +
+      s"WHERE forest_id = '${f.value}' AND node_id = 'canvas:${cid(100)}'")
+    // ANY changed batch re-runs the bounded post-pass: cycle + depth are verified BEFORE any
+    // write — both nodes AND the descendant quarantine (hidden, never promoted)
+    assertEquals(s.accept(f, List(ev("m-cyc-t", session("cyc101"), T0 + 1100,
+      EventKind.Activity, EventData.fields(FieldsData(state = Some(RunState.Waiting))))))
+      .isRight, true)
+    val w = s.window(ana, f, WindowRequest(anchor = None, after = 100))
+    assert(!w.nodes.exists(n =>
+      n.id == canvas(100) || n.id == canvas(101) || n.id == session("cyc101")),
+      "cyclic chain leaked into the window")
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND hidden = TRUE AND node_id IN ('canvas:${cid(100)}', 'canvas:${cid(101)}', " +
+      s"'session:cyc101')"), 3L)
+  }
+
+  test("M8 mirror: bad workspace never switches scope; unregistered/foreign ids fail closed") {
+    val (s, f) = mirrorSetup("badws")
+    assertEquals(s.accept(f, List(mCreate("m-bws-111", 111, T0 + 1000))).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      s"AND conversation_id = 'canvas:${cid(111)}' AND workspace_id = 'mirror' " +
+      "AND hidden = FALSE"), 1L)
+    // the raw workspace moves to ANOTHER absolute path: fail closed — the row stays hidden on
+    // the 'mirror' workspace (NO switch, NO oak/maple fallback); the path is never an id
+    assertEquals(s.accept(f, List(ev("m-bws-away", canvas(111), T0 + 1100, EventKind.Metadata,
+      EventData.fields(FieldsData(metadata = Map(MetadataField.Workspace -> "/synthetic/mirror/other"))))))
+      .isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      s"AND conversation_id = 'canvas:${cid(111)}' AND workspace_id = 'mirror' " +
+      "AND hidden = TRUE"), 1L)
+    assert(!s.window(ana, f, WindowRequest(anchor = None, after = 100))
+      .nodes.exists(_.id == canvas(111)))
+    // the raw workspace 'oak' is NOT a fallback target either: never materialized here
+    assertEquals(s.accept(f, List(ev("m-bws-oak", canvas(112), T0 + 1110, EventKind.Create,
+      EventData.fields(FieldsData(conversation = Some(cid(112)),
+        metadata = Map(MetadataField.Workspace -> "oak")
+        ))))).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(112)}'"), 0L)
+    // restoring the EXACT configured path: visible again on 'mirror'
+    assertEquals(s.accept(f, List(ev("m-bws-back", canvas(111), T0 + 1200, EventKind.Metadata,
+      EventData.fields(FieldsData(metadata = Map(MetadataField.Workspace -> mirrorPath))))))
+      .isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      s"AND conversation_id = 'canvas:${cid(111)}' AND workspace_id = 'mirror' " +
+      "AND hidden = FALSE"), 1L)
+    // an UNREGISTERED 'mirror' workspaces row fails closed: nothing materializes until the
+    // REQUIRED registration exists (then the next batch materializes normally)
+    val (s2, f2) = mirrorSetup("unreg", registerWorkspace = false)
+    assertEquals(s2.accept(f2, List(mCreate("m-unreg-113", 113, T0 + 1000))).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f2.value}' " +
+      s"AND node_id = 'canvas:${cid(113)}'"), 0L)
+    assertEquals(count(s"SELECT count(*) FROM ingest_nodes WHERE forest_id = '${f2.value}' " +
+      s"AND node_id = 'canvas:${cid(113)}'"), 1L) // staged safely, never materialized
+    exec(s"INSERT INTO workspaces (forest_id, workspace_id) VALUES ('${f2.value}', 'mirror')")
+    assertEquals(s2.accept(f2, List(ev("m-unreg-touch", canvas(113), T0 + 1100,
+      EventKind.Activity, EventData.fields(FieldsData(state = Some(RunState.Waiting))))))
+      .isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f2.value}' " +
+      s"AND node_id = 'canvas:${cid(113)}' AND kind = 'Root'"), 1L)
+    // a missing Read grant means an EMPTY window even though rows exist (no auth by mapping)
+    val (s3, f3) = mirrorSetup("noga", readGrant = false)
+    assertEquals(s3.accept(f3, List(mCreate("m-noga-114", 114, T0 + 1000))).isRight, true)
+    assert(s3.window(ana, f3, WindowRequest(anchor = None, after = 100)).nodes.isEmpty)
+  }
+
+  test("M8 mirror regression: status-change + reparent replays keep ownership+nesting; " +
+    "archive ANCESTOR hides the ENTIRE subtree (resolve+history), restore recovers") {
+    val (s, f) = mirrorSetup("regr")
+    // batch 1 — the ACTUAL create producer format across batches: the outer root carries its
+    // conversation + workspace metadata ON the create event; a session run hangs under it.
+    assertEquals(s.accept(f, List(
+      mCreate("m-regr-c120", 120, T0 + 1000),
+      mRun("m-regr-r1", "regr1", T0 + 1001, canvas(120)))).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(120)}' AND kind = 'Root' AND parent_id IS NULL"), 1L)
+    // batch 2 — SEPARATE workspace-metadata producer format: the inner canvas creates WITH its
+    // parent edge (matching the actual feed) but WITHOUT workspace metadata (staged safely,
+    // NEVER materialized yet — no projected row at all).
+    assertEquals(s.accept(f, List(ev("m-regr-c121", canvas(121), T0 + 1002, EventKind.Create,
+      EventData.fields(FieldsData(parent = Some(canvas(120)), conversation = Some(cid(121)))))))
+      .isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(121)}'"), 0L)
+    assertEquals(count(s"SELECT count(*) FROM ingest_nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(121)}'"), 1L)
+    // batch 3 — the workspace metadata arrives as a SEPARATE later event: the bounded post-pass
+    // materializes the inner canvas NESTED under the outer root (its OWN conversation id kept).
+    assertEquals(s.accept(f, List(ev("m-regr-ws", canvas(121), T0 + 1003, EventKind.Metadata,
+      EventData.fields(FieldsData(metadata = Map(MetadataField.Workspace -> mirrorPath))))))
+      .isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(121)}' AND kind = 'Run' " +
+      s"AND parent_id = 'canvas:${cid(120)}' AND conversation_id = 'canvas:${cid(121)}'"), 1L)
+    // batch 4 — STATUS change on an EXISTING child (the inner canvas), then EXACT replay: the
+    // row's ownership (never claimed in mirror mode) AND nesting are PRESERVED.
+    val statusBatch = List(ev("m-regr-st", canvas(121), T0 + 1004, EventKind.Activity,
+      EventData.fields(FieldsData(state = Some(RunState.Failed)))))
+    assertEquals(s.accept(f, statusBatch).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      s"AND conversation_id = 'canvas:${cid(121)}' AND status = 'Failed'"), 1L)
+    assertEquals(s.accept(f, statusBatch).isRight, true) // EXACT replay
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(121)}' AND kind = 'Run' " +
+      s"AND parent_id = 'canvas:${cid(120)}' AND conversation_id = 'canvas:${cid(121)}'"), 1L)
+    // batch 5 — REPARENT an EXISTING child (session run moves from the inner canvas to the
+    // outer root), then EXACT replay: the new nesting + own-conversation link are PRESERVED.
+    assertEquals(s.accept(f, List(mRun("m-regr-r2", "regr2", T0 + 1005, canvas(121)))).isRight, true)
+    val reparentBatch = List(ev("m-regr-mv", session("regr2"), T0 + 1006, EventKind.Activity,
+      EventData.fields(FieldsData(parent = Some(canvas(120))))))
+    assertEquals(s.accept(f, reparentBatch).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'session:regr2' AND parent_id = 'canvas:${cid(120)}' " +
+      s"AND conversation_id = 'canvas:${cid(120)}'"), 1L)
+    assertEquals(s.accept(f, reparentBatch).isRight, true) // EXACT replay
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'session:regr2' AND parent_id = 'canvas:${cid(120)}'"), 1L)
+    // NO ownership anywhere: mirror claims are refused; owner/rev stay untouched throughout.
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      "AND owner_id IS NOT NULL"), 0L)
+    // batch 6 — ARCHIVE the ANCESTOR: the ENTIRE subtree (outer root, inner canvas, BOTH runs)
+    // leaves the window, and resolve + readHistory fail closed at every level.
+    val archiveBatch = List(ev("m-regr-arch", canvas(120), T0 + 1007, EventKind.Metadata,
+      EventData.fields(FieldsData(archived = Some(true)))))
+    assertEquals(s.accept(f, archiveBatch).isRight, true)
+    val archIds = s.window(ana, f, WindowRequest(anchor = None, after = 100)).nodes
+      .map(_.id.value).toSet
+    assert(!archIds.contains(canvas(120).value) && !archIds.contains(canvas(121).value) &&
+      !archIds.contains(session("regr1").value) && !archIds.contains(session("regr2").value),
+      s"archived ancestor's subtree leaked: $archIds")
+    assertEquals(s.resolve(ana, f, session("regr1")), ResolveResult.Unavailable: ResolveResult)
+    assertEquals(s.resolve(ana, f, session("regr2")), ResolveResult.Unavailable: ResolveResult)
+    assertEquals(s.resolve(ana, f, canvas(121)), ResolveResult.Unavailable: ResolveResult)
+    assertEquals(s.readHistory(ana, f, session("regr1"), None, 10).events,
+      Nil: List[HistoryEvent])
+    assertEquals(s.readHistory(ana, f, canvas(121), None, 10).events,
+      Nil: List[HistoryEvent])
+    // replay of the archive batch: still hidden, nesting + ownership untouched
+    assertEquals(s.accept(f, archiveBatch).isRight, true)
+    assertEquals(count(s"SELECT count(*) FROM nodes WHERE forest_id = '${f.value}' " +
+      s"AND node_id = 'canvas:${cid(121)}' AND kind = 'Run' " +
+      s"AND parent_id = 'canvas:${cid(120)}'"), 1L)
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      "AND owner_id IS NOT NULL"), 0L)
+    // batch 7 — RESTORE the ancestor: the whole subtree is visible again with nesting and the
+    // status change preserved; resolve works again (every mirror link resolves to the OUTERMOST
+    // parentless root's conversation — the claim scope is unchanged).
+    assertEquals(s.accept(f, List(ev("m-regr-rest", canvas(120), T0 + 1008, EventKind.Metadata,
+      EventData.fields(FieldsData(archived = Some(false)))))).isRight, true)
+    val restIds = s.window(ana, f, WindowRequest(anchor = None, after = 100)).nodes
+      .map(_.id.value).toSet
+    assert(restIds.contains(canvas(120).value) && restIds.contains(canvas(121).value) &&
+      restIds.contains(session("regr1").value) && restIds.contains(session("regr2").value),
+      s"restored subtree missing rows: $restIds")
+    val restById = s.window(ana, f, WindowRequest(anchor = None, after = 100)).nodes
+      .map(n => n.id.value -> n).toMap
+    assertEquals(restById(canvas(121).value).parentId, Some(canvas(120)))
+    assertEquals(restById(session("regr2").value).parentId, Some(canvas(120)))
+    assertEquals(count(s"SELECT count(*) FROM conversations WHERE forest_id = '${f.value}' " +
+      s"AND conversation_id = 'canvas:${cid(121)}' AND status = 'Failed'"), 1L)
+    val expectedResolved = ResolveResult.Resolved(ConversationId("canvas:" + cid(120)), 0L,
+      Ownership.Unowned, ConversationStatus.Growing)
+    assertEquals(s.resolve(ana, f, session("regr1")), expectedResolved)
+    assertEquals(s.resolve(ana, f, session("regr2")), expectedResolved)
+    assertEquals(s.resolve(ana, f, canvas(121)), expectedResolved)
   }

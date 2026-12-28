@@ -44,7 +44,8 @@ class PgStore(val url: String, val user: String, val password: String,
     liveWindowLanes: Int = 0,
     val plantConfig: CreationConfig = CreationConfig.Synthetic,
     val manageConfig: ManageConfig = ManageConfig.Disabled,
-    val explanationConfig: ExplanationConfig = ExplanationConfig.Disabled)
+    val explanationConfig: ExplanationConfig = ExplanationConfig.Disabled,
+    val mirrorWorkspace: Option[String] = None)
     extends ForestReadStore with CreationStore with darkforest.core.ingest.IngestStore
     with ManagementStore with darkforest.core.management.ExplanationStore:
 
@@ -61,6 +62,17 @@ class PgStore(val url: String, val user: String, val password: String,
   // switch is a plain boolean needing no validation. BOTH default to DISABLED (fail-closed):
   // the synthetic injection is explicit ([[ManageConfig.Synthetic]] / [[ExplanationConfig.Synthetic]]).
   ExplanationConfig.validate(explanationConfig)
+
+  // [M8-LIVE-READ-ONLY-FOREST] lane C: the OPT-IN private mirror mode. `None` (the default) is
+  // byte-identical legacy behaviour everywhere. `Some(configuredAbsolutePath)` switches ONLY the
+  // ingest materialization path to the private mirror contract: the raw producer workspace must
+  // EQUAL the configured absolute path exactly (no oak/maple fallback, no path-as-alias), the
+  // mapped workspace id is the fixed [[PgStore.MirrorWorkspaceId]] and its `workspaces` row must
+  // be REGISTERED for the forest (fail closed without it); the mapping is NEVER an authorization
+  // (reads still require a separate membership_grants Read on the mirror workspace); M2 nodes and
+  // node_flat ACTUALLY NEST via the bounded post-pass + full rebuild in [[persistIngestPG]]
+  // (mirror-only; the default incremental refresh is untouched). No seed: seeding stays the
+  // explicit [[Seed.seed]] operation.
 
   private val props: Properties =
     val p = new Properties()
@@ -3837,15 +3849,33 @@ class PgStore(val url: String, val user: String, val password: String,
           stagedRecordPG(conn, forestId, node).flatMap { rec =>
             if !IngestProjection.conversationText(rec).contains(uuid) then None
             else
-              IngestProjection.workspaceText(rec)
-                .flatMap(IngestProjection.workspaceFromRaw)
-                .flatMap { wsName =>
-                  val registered = queryOption(conn,
-                    "SELECT 1 FROM workspaces WHERE forest_id = ? AND workspace_id = ?",
-                    st => { st.setString(1, forestId.value); st.setString(2, wsName) })(
-                    _.getInt(1)).isDefined
-                  if registered then Some(WorkspaceId(wsName)) else None
-                }
+              mirrorWorkspace match
+                case Some(configuredPath) =>
+                  // [M8] MIRROR MODE: EXACT equality on the configured absolute path ONLY — no
+                  // oak/maple fallback, no alias table, and the path is NEVER the workspace id
+                  // (the fixed [[PgStore.MirrorWorkspaceId]] is). The `workspaces` row for the
+                  // mirror id must be REGISTERED for this forest (fail closed without it); the
+                  // mapping is NEVER an authorization (reads require separate membership_grants).
+                  IngestProjection.workspaceText(rec).flatMap { raw =>
+                    if raw != configuredPath then None
+                    else
+                      val registered = queryOption(conn,
+                        "SELECT 1 FROM workspaces WHERE forest_id = ? AND workspace_id = ?",
+                        st => {
+                          st.setString(1, forestId.value); st.setString(2, PgStore.MirrorWorkspaceId)
+                        })(_.getInt(1)).isDefined
+                      if registered then Some(WorkspaceId(PgStore.MirrorWorkspaceId)) else None
+                  }
+                case None =>
+                  IngestProjection.workspaceText(rec)
+                    .flatMap(IngestProjection.workspaceFromRaw)
+                    .flatMap { wsName =>
+                      val registered = queryOption(conn,
+                        "SELECT 1 FROM workspaces WHERE forest_id = ? AND workspace_id = ?",
+                        st => { st.setString(1, forestId.value); st.setString(2, wsName) })(
+                        _.getInt(1)).isDefined
+                      if registered then Some(WorkspaceId(wsName)) else None
+                    }
           }
     }
 
@@ -3936,11 +3966,20 @@ class PgStore(val url: String, val user: String, val password: String,
       result.changedNodes.nonEmpty || result.changedManaged.nonEmpty
     if changed then
       val (seeds, materialized, activitySeeds) = materializeIngestPG(conn, forestId, result)
-      // Bounded affected-TREE refresh (structural seeds: resolved roots of every touched/
-      // affected node, old AND new trees of reparents), then latest_activity maintenance for
-      // history-only event nodes (incl. their ancestors) — one set-based statement, no full scan.
-      ProjectionOps.refreshAfterIngest(conn, forestId.value, seeds)
-      ProjectionOps.refreshEventActivity(conn, forestId.value, activitySeeds)
+      mirrorWorkspace match
+        case Some(_) =>
+          // [M8] MIRROR MODE: the bounded private post-pass reconciles the staged canonical
+          // Canvas parent edges onto the projected nodes (M2 nodes + node_flat ACTUALLY NEST),
+          // verifying cycle/depth BEFORE any write, then the FULL projection rebuild runs —
+          // mirror-ONLY (the default incremental refresh below is UNTOUCHED for legacy mode).
+          mirrorReconcilePG(conn, forestId)
+          ProjectionOps.rebuild(conn, forestId.value)
+        case None =>
+          // Bounded affected-TREE refresh (structural seeds: resolved roots of every touched/
+          // affected node, old AND new trees of reparents), then latest_activity maintenance for
+          // history-only event nodes (incl. their ancestors) — one set-based statement, no full scan.
+          ProjectionOps.refreshAfterIngest(conn, forestId.value, seeds)
+          ProjectionOps.refreshEventActivity(conn, forestId.value, activitySeeds)
       // Deterministic conservative-refresh hint: the code-point-smallest conversation
       // MATERIALIZED/SYNCED/HIDDEN by this batch — NEVER a pending reservation or an
       // unmaterialized canvas id, never an authorization (m3-store.md §3).
@@ -4267,9 +4306,20 @@ class PgStore(val url: String, val user: String, val password: String,
                     ()
                   }
                 if nodeForest.isDefined then
-                  using(conn.prepareStatement(
-                    "UPDATE nodes SET workspace_id = ?, conversation_id = ?, parent_id = NULL, " +
-                      "status = ?, archived = ?, hidden = ? WHERE forest_id = ? AND node_id = ?")) { ps =>
+                  // [M8] MIRROR MODE: the previous batch's reconcile may have left this row
+                  // kind='Run' with a parent (nested); resetting parent to NULL alone would
+                  // violate nodes_run_has_parent, so the mirror reset ALSO restores kind='Root'
+                  // in the SAME statement (reconcile re-nests later in this same transaction).
+                  // Legacy mode is byte-identical (the row is always kind='Root' there).
+                  val resetSql =
+                    if mirrorWorkspace.isDefined then
+                      "UPDATE nodes SET workspace_id = ?, conversation_id = ?, kind = 'Root', " +
+                        "parent_id = NULL, status = ?, archived = ?, hidden = ? " +
+                        "WHERE forest_id = ? AND node_id = ?"
+                    else
+                      "UPDATE nodes SET workspace_id = ?, conversation_id = ?, parent_id = NULL, " +
+                        "status = ?, archived = ?, hidden = ? WHERE forest_id = ? AND node_id = ?"
+                  using(conn.prepareStatement(resetSql)) { ps =>
                     ps.setString(1, ws.value)
                     ps.setString(2, cid.value)
                     ps.setString(3, status.toString)
@@ -4445,6 +4495,321 @@ class PgStore(val url: String, val user: String, val password: String,
         }
       }
     (seeds.toList.distinct, materialized.toSet, activitySeeds.toList)
+
+  // ---- [M8-LIVE-READ-ONLY-FOREST] lane C: private mirror reconciliation ----------------------
+  //
+  // MIRROR MODE ONLY (mirrorWorkspace.isDefined): M2 nodes and node_flat MUST ACTUALLY NEST. The
+  // existing materialization builds roots/runs first (ensureRoot resets every touched canvas row
+  // to kind='Root'/parent NULL in the same statement — see resetSql — so the V2 kind/parent CHECKs
+  // stay valid even when a previous batch's reconcile left the row kind='Run' nested); this
+  // post-pass then reconciles the staged CANVAS parent edges onto the projected nodes IN THE SAME
+  // TRANSACTION, BEFORE the projection refresh:
+  //   * the winning edge is the record's Parent clock (IngestProjection.parentOf) of a canvas
+  //     node; a canvas node whose winning parent is a staged, projected, valid canvas node NESTS:
+  //     kind='Run', parent_id=<parent canvas node>, conversation_id stays its OWN canvas:<uuid>;
+  //   * non-Canvas children (runs) inherit the NEAREST conversation as existing (unchanged);
+  //   * only a parentless canvas node is a Root (kind='Root', parent_id NULL);
+  //   * unresolved parents (parent not staged/projected YET — late parents) and bad parents
+  //     (non-canonical, foreign, missing/corrupt staging, cycle, over-depth) QUARANTINE: the node
+  //     AND its whole projected subtree stay hidden (nodes + conversations rows), never promoted;
+  //     they RECOVER when the parent arrives (the pass re-runs on every changed batch);
+  //   * cycle/depth bounds are verified BEFORE any write (fail closed to quarantine);
+  //   * the pass is PURELY BOUNDED (MirrorNodeBound staged canvas nodes — exceeding it fails the
+  //     batch closed, never silently truncates; MirrorMaxDepth chain depth) and NO full scan runs
+  //     in the default store: the full ProjectionOps.rebuild is mirror-ONLY and the default
+  //     incremental refresh is untouched.
+  // The claim scope is UNCHANGED (claims/owner/rev stay conversation-level exactly as before);
+  // navigation links use WindowNode.conversationId (each node's own conversation) separately.
+
+  /** [M8] Mirror post-pass input bound: at most this many STAGED canvas nodes are ever examined
+   *  per pass; exceeding it fails the batch closed (the pass never silently truncates). */
+  private val MirrorNodeBound: Int = 4096
+
+  /** [M8] Mirror chain-depth bound — MIRROR NESTING DEPTH IS CAPPED AT 64 (C2 correction): the
+   *  bounded upward walks, the quarantine-subtree CTE and the descendant hidden-propagation CTE
+   *  all feed THIS bound; a deeper chain fails closed (quarantine), never promoted. */
+  private val MirrorMaxDepth: Int = 64
+
+  /** [M8] Mirror verdict of ONE projected canvas node — computed for ALL projected canvas nodes
+   *  BEFORE any write (cycle/depth verified first). */
+  private enum MirrorVerdict:
+    /** Parentless (or the chain's top): kind='Root', parent_id NULL. */
+    case Top
+    /** Valid nested edge to this parent canvas node: kind='Run', parent_id=<parent>. */
+    case Nested(parent: NodeId)
+    /** Unresolved/bad parent: hidden with descendants, never promoted, recovers on arrival. */
+    case Quarantined
+
+  /** [M8] The mirror reconciliation post-pass (mirror mode ONLY; called inside the accepting
+   *  transaction after materialization, before the rebuild). See the section contract above. */
+  private def mirrorReconcilePG(conn: Connection, forestId: ForestId): Unit =
+    // 1. Bounded load of ALL staged canvas nodes — winning edges INCLUDING late parents (the
+    //    pass is NOT limited to the batch's touched nodes). A corrupt stored record decodes to
+    //    NO edge: the node (and every child chaining through it) quarantines — corruption is
+    //    never mistaken for "no parent" (fail closed).
+    val staged = queryList(conn,
+      s"""SELECT node_id, record FROM ingest_nodes
+         | WHERE forest_id = ? AND node_id LIKE 'canvas:%'
+         | LIMIT ${MirrorNodeBound + 1}""".stripMargin,
+      st => st.setString(1, forestId.value)) { rs =>
+      (NodeId(rs.getString(1)), ProducerJson.decodeNode(rs.getString(2)))
+    }
+    if staged.size > MirrorNodeBound then
+      throw new SQLException("mirror staged hierarchy bound exceeded")
+    val edges: Map[NodeId, Option[NodeId]] = staged.flatMap {
+      case (n, Right(rec)) => Some(n -> IngestProjection.parentOf(rec))
+      case _               => None // corrupt staging: absent from the edge map => quarantined
+    }.toMap
+
+    // 2. The projected canvas nodes of THIS forest (foreign/global-id rows of other forests are
+    //    excluded by the forest scoping; they are never touched).
+    val projected = queryList(conn,
+      s"""SELECT node_id FROM nodes
+         | WHERE forest_id = ? AND node_id LIKE 'canvas:%'
+         | LIMIT ${MirrorNodeBound + 1}""".stripMargin,
+      st => st.setString(1, forestId.value)) { rs => NodeId(rs.getString(1)) }.toSet
+    if projected.size > MirrorNodeBound then
+      throw new SQLException("mirror projected hierarchy bound exceeded")
+    if projected.isEmpty then return
+
+    // 3. Classify EVERY projected canvas node — bounded upward walks, cycle/depth checked
+    //    BEFORE any write happens.
+    val isCanonicalCanvas = (n: NodeId) => IngestProjection.canvasUuid(n).isDefined
+    def classify(n: NodeId): MirrorVerdict =
+      edges.get(n) match
+        case None => MirrorVerdict.Quarantined // missing/corrupt staging: fail closed
+        case Some(edge) =>
+          edge match
+            case None => MirrorVerdict.Top // parentless: the only Root case
+            case Some(p) =>
+              if !isCanonicalCanvas(p) then MirrorVerdict.Quarantined // non-canonical parent: bad
+              else if !edges.contains(p) || !projected.contains(p) then MirrorVerdict.Quarantined
+              else
+                // Bounded upward walk from p: every ancestor must be staged, projected and
+                // valid; a repeat (cycle) or the depth bound fails closed; reaching a
+                // parentless ancestor makes p a valid nesting parent.
+                val visited = mutable.Set.empty[NodeId]
+                var cur: Option[NodeId] = Some(p)
+                var depth = 1
+                var ok = true
+                var found = false
+                while ok && cur.isDefined && !found do
+                  val c = cur.get
+                  if visited.contains(c) then ok = false
+                  else if depth > MirrorMaxDepth then ok = false
+                  else
+                    visited += c
+                    if !edges.contains(c) || !projected.contains(c) then ok = false
+                    else
+                      edges(c) match
+                        case None => found = true
+                        case Some(gp) => depth += 1; cur = Some(gp)
+                if ok && found then MirrorVerdict.Nested(p) else MirrorVerdict.Quarantined
+
+    val verdicts: List[(NodeId, MirrorVerdict)] =
+      projected.toList.sortBy(_.value).map(n => n -> classify(n))
+    val quarantined =
+      verdicts.collect { case (n, MirrorVerdict.Quarantined) => n }.sortBy(_.value)
+    val valid = verdicts.collect {
+      case (n, MirrorVerdict.Top)       => (n, MirrorVerdict.Top)
+      case (n, MirrorVerdict.Nested(p)) => (n, MirrorVerdict.Nested(p))
+    }.sortBy(_._1.value)
+
+    // 4. QUARANTINE writes (all verdicts are already decided — nothing is promoted while a
+    //    parent is unresolved/bad): the quarantined canvas nodes + EVERY projected descendant
+    //    (runs + nested canvases) stay hidden on `nodes`, and the conversations of the subtree
+    //    stay hidden (history/resolve fail closed too). Depth-bounded like the existing closure.
+    if quarantined.nonEmpty then
+      val subtree = queryList(conn,
+        """WITH RECURSIVE sub(node_id, depth) AS (
+          |    SELECT unnest(?::text[]), 0
+          |    UNION ALL
+          |    SELECT c.node_id, sub.depth + 1
+          |    FROM nodes c JOIN sub ON c.parent_id = sub.node_id
+          |    WHERE c.forest_id = ? AND sub.depth < ?
+          |  )
+          |SELECT DISTINCT node_id FROM sub""".stripMargin,
+        st => {
+          st.setArray(1, conn.createArrayOf("text",
+            quarantined.map(_.value).toArray.asInstanceOf[Array[Object]]))
+          st.setString(2, forestId.value)
+          st.setInt(3, MirrorMaxDepth)
+        })(rs => rs.getString(1))
+      val subtreeArr = subtree.toArray.asInstanceOf[Array[Object]]
+      using(conn.prepareStatement(
+        "UPDATE nodes SET hidden = TRUE WHERE forest_id = ? AND node_id = ANY(?)")) { ps =>
+        ps.setString(1, forestId.value)
+        ps.setArray(2, conn.createArrayOf("text", subtreeArr))
+        ps.executeUpdate()
+        ()
+      }
+      using(conn.prepareStatement(
+        """UPDATE conversations SET hidden = TRUE
+          |WHERE forest_id = ? AND conversation_id IN (
+          |  SELECT DISTINCT n.conversation_id FROM nodes n
+          |  WHERE n.forest_id = ? AND n.node_id = ANY(?))""".stripMargin)) { ps =>
+        ps.setString(1, forestId.value)
+        ps.setString(2, forestId.value)
+        ps.setArray(3, conn.createArrayOf("text", subtreeArr))
+        ps.executeUpdate()
+        ()
+      }
+
+    // 5. VALID writes: structural nesting + managed/m4-or-workspace hidden. Deterministic
+    //    (node_id ascending) order; conversation_id is NEVER touched (each canvas row keeps its
+    //    OWN canvas conversation); owner/claim_rev/status/archived are NEVER written here.
+    if valid.nonEmpty then
+      // [C2] BATCHED hidden facts — NO per-node DB calls this pass (the former per-node helper
+      // was N+1): ONE uuid-set creations query, ONE per-forest registration check, ONE
+      // forest-scoped managed-records query, ONE conversation-set managed_state query; every
+      // per-node evaluation below is PURE in-memory logic replicating [[canvasWorkspacePG]]'s
+      // mirror precedence (creations authoritative; else staged conversation/workspace facts +
+      // EXACT configured-path equality + registration) and the managed/m4 precedence EXACTLY.
+      val configuredPath = mirrorWorkspace.getOrElse("") // the pass only runs in mirror mode
+      val uuidByNode: Map[NodeId, Option[String]] =
+        valid.map { case (n, _) => n -> IngestProjection.canvasUuid(n) }.toMap
+      val uuidList = uuidByNode.values.flatten.toList.distinct
+      val creationsMap: Map[String, (ForestId, CreationPhase, String)] =
+        if uuidList.isEmpty then Map.empty
+        else
+          queryList(conn,
+            "SELECT uuid, forest_id, phase, workspace_id FROM creations WHERE uuid = ANY(?)",
+            st => st.setArray(1, conn.createArrayOf("text",
+              uuidList.toArray.asInstanceOf[Array[Object]]))) { rs =>
+            (rs.getString(1),
+              (ForestId(rs.getString(2)), CreationPhase.fromWireKey(rs.getString(3)),
+                rs.getString(4)))
+          }.toMap
+      val mirrorRegistered = queryOption(conn,
+        "SELECT 1 FROM workspaces WHERE forest_id = ? AND workspace_id = ?",
+        st => {
+          st.setString(1, forestId.value); st.setString(2, PgStore.MirrorWorkspaceId)
+        })(_.getInt(1)).isDefined
+      val managedMap: Map[ConversationId, ManagedRecord] = queryList(conn,
+        "SELECT conversation_id, action, changed, event_id FROM ingest_managed " +
+          "WHERE forest_id = ? AND conversation_id = ANY(?)",
+        st => {
+          st.setString(1, forestId.value)
+          st.setArray(2, conn.createArrayOf("text",
+            uuidList.toArray.asInstanceOf[Array[Object]]))
+        }) { rs =>
+        val mcid = ConversationId(rs.getString(1)) // bare uuid (V8: WITHOUT 'canvas:' prefix)
+        mcid -> ManagedRecord(conversation = mcid, action = actionFromWire(rs.getString(2)),
+          changed = rs.getDouble(3), eventId = Option(rs.getString(4)).map(EventId.apply))
+      }.toMap
+      val convList = valid.map { case (n, _) => ConversationId(n.value).value }
+      val m4Map: Map[ConversationId, ManageState] = queryList(conn,
+        "SELECT conversation_id, state FROM managed_state WHERE conversation_id = ANY(?)",
+        st => st.setArray(1, conn.createArrayOf("text",
+          convList.toArray.asInstanceOf[Array[Object]]))) { rs =>
+        ConversationId(rs.getString(1)) -> ManageState.fromWireKey(rs.getString(2))
+      }.toMap
+      // Staged records: the step-1 bounded load already decoded them IN THIS transaction (a
+      // valid node's record is provably decodable — it produced its edge); no re-read.
+      val stagedRecMap: Map[NodeId, NodeRecord] =
+        staged.collect { case (n, Right(rec)) => n -> rec }.toMap
+      val hiddenOf: Map[NodeId, Boolean] = valid.map { case (n, _) =>
+        val uuid = uuidByNode(n)
+        val managedHidden = uuid.flatMap(u => managedMap.get(ConversationId(u))).map(m =>
+          m.action == ManagedAction.Archive || m.action == ManagedAction.Delete)
+        val managedFinal = m4Map.get(ConversationId(n.value)) match
+          case Some(ManageState.Deleted)  => true
+          case Some(ManageState.Archived) => managedHidden.getOrElse(false)
+          case _                          => managedHidden.getOrElse(false)
+        // Fail-closed workspace hide: unmapped raw workspace facts keep the row hidden.
+        val maps = uuid match
+          case None => false
+          case Some(u) =>
+            creationsMap.get(u) match
+              case Some((cf, phase, _)) => cf == forestId && phase == CreationPhase.Confirmed
+              case None =>
+                stagedRecMap.get(n).exists { rec =>
+                  IngestProjection.conversationText(rec).contains(u) &&
+                    IngestProjection.workspaceText(rec).exists(_ == configuredPath) &&
+                    mirrorRegistered
+                }
+        n -> (managedFinal || !maps)
+      }.toMap
+      val topNodes = valid.collect { case (n, MirrorVerdict.Top) => n }
+      val nestedNodes = valid.collect { case (n, MirrorVerdict.Nested(p)) => (n, p) }
+      Seq(true, false).foreach { h =>
+        val ids = topNodes.filter(n => hiddenOf(n) == h).map(_.value)
+        if ids.nonEmpty then
+          using(conn.prepareStatement(
+            "UPDATE nodes SET kind = 'Root', parent_id = NULL, hidden = ? " +
+              "WHERE forest_id = ? AND node_id = ANY(?)")) { ps =>
+            ps.setBoolean(1, h)
+            ps.setString(2, forestId.value)
+            ps.setArray(3, conn.createArrayOf("text", ids.toArray.asInstanceOf[Array[Object]]))
+            ps.executeUpdate()
+            ()
+          }
+      }
+      if nestedNodes.nonEmpty then
+        // [C3] single set-based statement (was N+1 per nested node): unnest the (id, parent,
+        // hidden) triples; the hidden array is BOXED java.lang.Boolean (a primitive boolean[]
+        // is NEVER handed to pgjdbc — same pattern as step 6).
+        using(conn.prepareStatement(
+          """UPDATE nodes r SET kind = 'Run', parent_id = v.parent, hidden = v.h
+            |FROM unnest(?::text[], ?::text[], ?::boolean[]) AS v(id, parent, h)
+            |WHERE r.forest_id = ? AND r.node_id = v.id""".stripMargin)) { ps =>
+          ps.setArray(1, conn.createArrayOf("text",
+            nestedNodes.map { case (n, _) => n.value }.toArray.asInstanceOf[Array[Object]]))
+          ps.setArray(2, conn.createArrayOf("text",
+            nestedNodes.map { case (_, p) => p.value }.toArray.asInstanceOf[Array[Object]]))
+          ps.setArray(3, conn.createArrayOf("boolean",
+            nestedNodes.map { case (n, _) => java.lang.Boolean.valueOf(hiddenOf(n)) }.toArray[Object]))
+          ps.setString(4, forestId.value)
+          ps.executeUpdate()
+          ()
+        }
+      Seq(true, false).foreach { h =>
+        val ids = valid.collect { case (n, _) if hiddenOf(n) == h => n.value }
+        if ids.nonEmpty then
+          using(conn.prepareStatement(
+            "UPDATE conversations SET hidden = ? WHERE forest_id = ? AND conversation_id = ANY(?)")) { ps =>
+            ps.setBoolean(1, h)
+            ps.setString(2, forestId.value)
+            ps.setArray(3, conn.createArrayOf("text", ids.toArray.asInstanceOf[Array[Object]]))
+            ps.executeUpdate()
+            ()
+          }
+      }
+      // 6. Non-Canvas descendants (runs) follow their NEAREST canvas ancestor's valid hidden
+      //    flag (recovery after quarantine + root-hidden propagation). Runs whose nearest
+      //    canvas is QUARANTINED are untouched here (step 4 already hid them).
+      val ancIds = valid.map(_._1.value)
+      val ancFlags = valid.map { case (n, _) => hiddenOf(n) }
+      using(conn.prepareStatement(
+        """WITH RECURSIVE up(node_id, cur_id, depth) AS (
+          |    SELECT node_id, node_id, 0
+          |    FROM nodes WHERE forest_id = ? AND node_id NOT LIKE 'canvas:%'
+          |    UNION ALL
+          |    SELECT up.node_id, c.parent_id, up.depth + 1
+          |    FROM up JOIN nodes c ON c.node_id = up.cur_id
+          |    WHERE c.forest_id = ? AND c.node_id NOT LIKE 'canvas:%'
+          |      AND c.parent_id IS NOT NULL AND up.depth < ?
+          |  ),
+          |  nearest AS (
+          |    SELECT up.node_id, c.node_id AS anc_id
+          |    FROM up JOIN nodes c ON c.node_id = up.cur_id
+          |    WHERE c.forest_id = ? AND c.node_id LIKE 'canvas:%'
+          |  )
+          |UPDATE nodes r SET hidden = v.h
+          |FROM nearest n
+          |JOIN unnest(?::text[], ?::boolean[]) AS v(anc_id, h) ON v.anc_id = n.anc_id
+          |WHERE r.forest_id = ? AND r.node_id = n.node_id""".stripMargin)) { ps =>
+        ps.setString(1, forestId.value)
+        ps.setString(2, forestId.value)
+        ps.setInt(3, MirrorMaxDepth)
+        ps.setString(4, forestId.value)
+        ps.setArray(5, conn.createArrayOf("text", ancIds.toArray.asInstanceOf[Array[Object]]))
+        ps.setArray(6, conn.createArrayOf("boolean",
+          ancFlags.map(b => java.lang.Boolean.valueOf(b)).toArray[Object]))
+        ps.setString(7, forestId.value)
+        ps.executeUpdate()
+        ()
+      }
 
   /**
    * [M3-INGEST-HOOK] confirm-time projection of the STAGED ingest state (m3-store.md §6),
@@ -6597,6 +6962,14 @@ class PgStore(val url: String, val user: String, val password: String,
     )
 
 object PgStore:
+  /** [M8-LIVE-READ-ONLY-FOREST] lane C: the FIXED storage workspace id of the opt-in private
+   *  mirror mode. The configured absolute path is NEVER used as a workspace id (no path-as-alias)
+   *  and there is NO oak/maple fallback: raw producer workspace equality on the configured path
+   *  is the ONLY mapping, its `workspaces` row must be registered for the forest (fail closed
+   *  without it), and the mapping is NEVER an authorization (reads require a separate
+   *  membership_grants Read on this workspace). */
+  val MirrorWorkspaceId: String = "mirror"
+
   /** Open a store and apply migrations (idempotent). Seeding is explicit via [[Seed.seed]]. */
   def create(url: String, user: String, password: String): PgStore =
     val store = new PgStore(url, user, password)
@@ -6648,5 +7021,39 @@ object PgStore:
         s"liveWindowLanes must be in ${LiveWindowLanes.MinLanes}..${LiveWindowLanes.MaxLanes}, got $liveWindowLanes")
     val store = new PgStore(url, user, password, liveWindowLanes,
       manageConfig = manageConfig, explanationConfig = explanationConfig)
+    store.ensureSchema()
+    store
+
+  /** OPT-IN private mirror factory ([M8-LIVE-READ-ONLY-FOREST] lane C): SAME migration/schema as
+   *  [[create]] (ensured here, idempotent) and the SAME live-window lane budget validation as the
+   *  constructor (0 = standalone, 1..16 dedicated lanes), PLUS the private mirror contract via the
+   *  trailing constructor argument `mirrorWorkspace = Some(workspace)`.
+   *
+   *  `workspace` is the PRIVATE CONFIGURED absolute path (fail-fast: non-empty, leading '/'):
+   *  ingest materialization maps a raw producer workspace to [[MirrorWorkspaceId]] ONLY on EXACT
+   *  equality with this path — no oak/maple fallback, no path-as-alias, and the mapped workspace
+   *  row must be REGISTERED in `workspaces` for the forest (fail closed otherwise). The mapping is
+   *  NEVER an authorization: reads/claims still require separate membership_grants grants on the
+   *  mirror workspace. NO seeding happens here (seeding stays the explicit [[Seed.seed]]).
+   *
+   *  Mirror mode changes ONLY the ingest materialization path (nodes + node_flat ACTUALLY NEST via
+   *  the bounded post-pass + full rebuild); every legacy route, the default store and the memory
+   *  interpreter are UNCHANGED. The caller owns the lifecycle (`store.close()` drains lanes). */
+  def createForMirror(
+      url: String,
+      user: String,
+      password: String,
+      liveWindowLanes: Int,
+      workspace: String,
+  ): PgStore =
+    if liveWindowLanes < 0 || liveWindowLanes > LiveWindowLanes.MaxLanes then
+      throw new IllegalArgumentException(
+        s"liveWindowLanes must be 0 (standalone) or in 1..${LiveWindowLanes.MaxLanes}, got $liveWindowLanes")
+    if workspace.isEmpty || !workspace.startsWith("/") then
+      // Fail fast on a relative/empty configured path; the raw value is NEVER echoed (a path can
+      // carry private directory layout).
+      throw new IllegalArgumentException("mirror workspace must be a non-empty absolute path")
+    val store = new PgStore(url, user, password, liveWindowLanes,
+      mirrorWorkspace = Some(workspace))
     store.ensureSchema()
     store

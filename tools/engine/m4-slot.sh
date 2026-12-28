@@ -35,6 +35,39 @@
 #   expansion; no guard/lock/manifest/pin/lifecycle/timeout/redirection/
 #   private-visibility/rc/failure change; M6-ui-* behavior UNCHANGED.
 #
+# M8 parity audit lane (2026-12-25, M8 lane H, ADDITIVE, fail closed):
+#   fresh M8-parity-fixture-* / M8-parity-source-* slugs ONLY, --pg MANDATORY,
+#   caller task arguments restricted to EXACTLY ('browser/fullLinkJS'
+#   'server/compile'); explicit env M8_AUDIT=fixture|source MUST match the
+#   slug prefix (any mismatch — env set on a non-M8 slug, wrong value, wrong
+#   task set, missing --pg — dies BEFORE any evidence dir is created). For
+#   these slugs ONLY, the SAME bounded sbt command additionally appends the
+#   HARDCODED tasks 'm8Audit/compile' and 'export m8Audit/Runtime/fullClasspath'
+#   (e2e/run single-argument convention; NO caller-provided sbt task is ever
+#   allowed for these slugs). ALL fresh M8-* slugs take the SAME M6-real-*
+#   static-roots location-only foreground filter; for the parity slugs ONLY,
+#   ONE additional canonical audit root $ROOT/tools/m8/audit/src/main/scala is
+#   appended (13 roots total) and the filter enforces that EXACT shape and
+#   bound; M6 filter behavior is UNCHANGED. On sbt rc=0 AND aux=0,
+#   BEFORE the post snapshot, under the SAME held build lock and LIVE pg
+#   fixture (teardown stays in the postlude), the script runs foreground
+#   python3 -B "$ROOT/tools/m8/audit/run.py" "$EVID" "$M8_AUDIT_MODE"; the
+#   driver creates ONE count-only audit.txt for BOTH outcomes in the evidence
+#   dir (success or failure); it reads the sbt-exported classpath from
+#   tools/m8/audit/target/streams/runtime/fullClasspath/_global/streams/export
+#   (NOT the private sbt.log; raw logs are NEVER displayed). A successful
+#   parity run MUST leave a regular NONEMPTY nonsymlink audit.txt; anything
+#   else is an additive failure. Any
+#   nonzero audit rc ALWAYS fails the slot (additive failure; sbt rc never
+#   masked); the postlude and meta are preserved unchanged in shape. SOURCE
+#   mode additionally strips the sensitive source config (M8_ROOT_ID,
+#   M8_TIP_ID, DARKFOREST_CANVAS_API_URL, DARKFOREST_CANVAS_KEY_FILE) from
+#   the sbt/fixture child environments (captured as unexported shell vars;
+#   values NEVER printed or logged) and passes them to the guarded python3
+#   audit child ONLY via INLINE env-assignment prefixes on that one command
+#   (never argv, never an external env executable, never eval). NO other
+#   slug/mode/task behavior changes.
+#
 # USAGE
 #   bash tools/engine/m4-slot.sh NEW-SLUG --pg|--no-pg 'module/task' ['suite' ...] ...
 #
@@ -161,6 +194,54 @@ done
 if [[ -n "$pending" ]]; then
   (( pending_suites > 0 )) || die "testOnly '$pending' has no explicit suite name(s) — refusing"
   SBTARGS+=("$pending")
+fi
+
+# --- M8 parity audit lane (M8 lane H; ADDITIVE; fail closed; BEFORE any evidence) ---
+# M8_AUDIT_MODE: '' = off; 'fixture' | 'source' for the exact M8 parity slugs.
+M8_AUDIT_MODE=""
+if [[ -n "${M8_AUDIT:-}" ]]; then
+  # An M8_AUDIT env is ONLY meaningful for the exact M8 parity slugs; anything
+  # else is an unexpected env/slug mismatch — fail closed. The (invalid)
+  # VALUE is never echoed.
+  [[ "$SLUG" == M8-parity-fixture-* || "$SLUG" == M8-parity-source-* ]] \
+    || die "M8_AUDIT env set but slug '$SLUG' is not an M8 parity slug — refusing"
+fi
+case "$SLUG" in
+  M8-parity-fixture-*)
+    [[ "$PG_MODE" == pg ]] || die "M8 parity slug '$SLUG' REQUIRES --pg"
+    [[ "${M8_AUDIT:-}" == fixture ]] \
+      || die "slug '$SLUG' requires explicit env M8_AUDIT=fixture — refusing (value not echoed)"
+    M8_AUDIT_MODE=fixture ;;
+  M8-parity-source-*)
+    [[ "$PG_MODE" == pg ]] || die "M8 parity slug '$SLUG' REQUIRES --pg"
+    [[ "${M8_AUDIT:-}" == source ]] \
+      || die "slug '$SLUG' requires explicit env M8_AUDIT=source — refusing (value not echoed)"
+    M8_AUDIT_MODE=source ;;
+esac
+if [[ -n "$M8_AUDIT_MODE" ]]; then
+  # EXACTLY two caller task arguments in this exact order; no expansion.
+  (( ${#SBTARGS[@]} == 2 )) \
+    && [[ "${SBTARGS[0]}" == "browser/fullLinkJS" && "${SBTARGS[1]}" == "server/compile" ]] \
+    || die "M8 parity slugs allow EXACTLY 'browser/fullLinkJS server/compile' (got ${#SBTARGS[@]} arg(s)) — refusing"
+  # HARDCODED additive tasks appended to the SAME bounded sbt command. No
+  # caller-provided sbt task can ever reach these slugs beyond the exact
+  # two-token set validated above.
+  SBTARGS+=("m8Audit/compile" "export m8Audit/Runtime/fullClasspath")
+  if [[ "$M8_AUDIT_MODE" == source ]]; then
+    # SOURCE mode only: strip the sensitive source config from the sbt and
+    # pg-fixture child environments. Each value is captured into an
+    # UNEXPORTED shell var and the original is unset BEFORE the fixture
+    # starts and BEFORE sbt runs; values are NEVER printed or logged. The
+    # captured values reach the guarded foreground python3 audit child ONLY
+    # via INLINE env-assignment prefixes on that one command below (never
+    # argv, never an external env executable, never eval), never into
+    # fixture or sbt.
+    M8_SRC_ROOT_ID="${M8_ROOT_ID-}";                        unset M8_ROOT_ID
+    M8_SRC_TIP_ID="${M8_TIP_ID-}";                          unset M8_TIP_ID
+    M8_SRC_CANVAS_API_URL="${DARKFOREST_CANVAS_API_URL-}";  unset DARKFOREST_CANVAS_API_URL
+    M8_SRC_CANVAS_KEY_FILE="${DARKFOREST_CANVAS_KEY_FILE-}"; unset DARKFOREST_CANVAS_KEY_FILE
+    export -n M8_SRC_ROOT_ID M8_SRC_TIP_ID M8_SRC_CANVAS_API_URL M8_SRC_CANVAS_KEY_FILE
+  fi
 fi
 
 # --- preflight checks (return nonzero + message; callers decide die vs postlude) --
@@ -306,6 +387,12 @@ START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 #     src/{main,test}/scala (known canonical regular nonsymlink .scala
 #     sources). NO task/argument expansion; no guard/lock/manifest/pin/
 #     lifecycle/timeout/redirection/private-visibility/rc/failure change.
+#   * M8 slugs (M8 lane H/H2, ADDITIVE): ALL fresh M8-* slugs take the SAME
+#     static-roots filter path; for M8-parity-fixture-* / M8-parity-source-*
+#     ONLY, ONE additional canonical audit root
+#     $ROOT/tools/m8/audit/src/main/scala is appended (13 roots total; the
+#     filter enforces that EXACT shape and the 13-root bound). The
+#     rc/PIPESTATUS contract is identical; M6 paths UNCHANGED.
 # EVERY other slug/mode/task set uses the original direct-redirect invocation
 # unchanged. AUX_FAILED must exist BEFORE the run so the filter can only ADD a
 # failure (never mask the sbt rc).
@@ -315,7 +402,7 @@ if [[ "$PG_MODE" == no && "$SLUG" == M6-ui-* \
       && ${#SBTARGS[@]} -eq 1 && "${SBTARGS[0]}" == "browser/fastLinkJS" ]]; then
   COMPILER_DIAG=1
   DIAG_ROOT_ARGS=( "$ROOT/browser/src/main/scala/darkforest/browser" )
-elif [[ "$SLUG" == M6-real-* ]]; then
+elif [[ "$SLUG" == M6-real-* || "$SLUG" == M8-* ]]; then
   COMPILER_DIAG=1
   DIAG_ROOT_ARGS=( static-roots
     "$ROOT/server/src/main/scala"   "$ROOT/server/src/test/scala"
@@ -324,6 +411,10 @@ elif [[ "$SLUG" == M6-real-* ]]; then
     "$ROOT/postgres/src/main/scala" "$ROOT/postgres/src/test/scala"
     "$ROOT/memory/src/main/scala"   "$ROOT/memory/src/test/scala"
     "$ROOT/browser/src/main/scala"  "$ROOT/browser/src/test/scala" )
+  if [[ -n "$M8_AUDIT_MODE" ]]; then
+    # Parity slugs ONLY: the ONE canonical M8 audit root (13 roots total).
+    DIAG_ROOT_ARGS+=( "$ROOT/tools/m8/audit/src/main/scala" )
+  fi
 fi
 
 # --- bounded foreground sbt (private log; never displayed; no retries) ------------
@@ -351,6 +442,58 @@ else
 fi
 set -e
 echo "m4-slot: sbt finished rc=$rc (raw log kept private at $EVID/sbt.log)"
+
+# 0. M8 parity audit (M8 lane H/H2, ADDITIVE). Runs ONLY for the exact
+#    M8-parity-fixture-* / M8-parity-source-* slugs (validated fail-closed at
+#    parse time), ONLY when sbt rc=0 AND aux=0 so far, BEFORE the post
+#    snapshot, under the SAME held build lock and LIVE pg fixture (teardown
+#    remains in the postlude). FOREGROUND python3 -B; never background, never
+#    unguarded. run.py reads the sbt-exported classpath from
+#    tools/m8/audit/target/streams/runtime/fullClasspath/_global/streams/
+#    export (NOT the private sbt.log; raw logs are NEVER displayed) and the
+#    driver creates ONE count-only audit.txt for BOTH outcomes (success or
+#    failure) in the evidence dir; a successful run MUST leave a regular
+#    NONEMPTY nonsymlink audit.txt. Any nonzero
+#    audit rc ALWAYS fails the slot (additive; the sbt rc is never masked).
+#    SOURCE mode passes the captured sensitive source config to THIS child
+#    ONLY via inline env-assignment prefixes on the python command (never
+#    argv, never an external env executable, never eval; never to fixture
+#    or sbt); values are never printed or logged.
+AUDIT_RC=""
+if [[ -n "$M8_AUDIT_MODE" ]]; then
+  if (( rc == 0 && AUX_FAILED == 0 )); then
+    if [[ -L "$ROOT/tools/m8/audit/run.py" || ! -f "$ROOT/tools/m8/audit/run.py" ]]; then
+      echo "m4-slot: tools/m8/audit/run.py absent or a symlink — M8 audit cannot run; failing closed" >&2
+      AUX_FAILED=1
+    else
+      set +e
+      if [[ "$M8_AUDIT_MODE" == source ]]; then
+        # Inline env assignments ONLY (command-scoped; values ride in the
+        # child ENVIRONMENT, never its argv; no external env, no eval).
+        M8_ROOT_ID="$M8_SRC_ROOT_ID" \
+        M8_TIP_ID="$M8_SRC_TIP_ID" \
+        DARKFOREST_CANVAS_API_URL="$M8_SRC_CANVAS_API_URL" \
+        DARKFOREST_CANVAS_KEY_FILE="$M8_SRC_CANVAS_KEY_FILE" \
+          python3 -B "$ROOT/tools/m8/audit/run.py" "$EVID" "$M8_AUDIT_MODE"
+      else
+        python3 -B "$ROOT/tools/m8/audit/run.py" "$EVID" "$M8_AUDIT_MODE"
+      fi
+      AUDIT_RC=$?
+      set -e
+      if (( AUDIT_RC != 0 )); then
+        echo "m4-slot: M8 audit failed rc=$AUDIT_RC — count-only detail: $EVID/audit.txt (driver-created) — additive failure (sbt rc not masked)" >&2
+        AUX_FAILED=1
+      elif [[ -L "$EVID/audit.txt" || ! -f "$EVID/audit.txt" || ! -s "$EVID/audit.txt" ]]; then
+        echo "m4-slot: M8 audit left no regular nonempty nonsymlink $EVID/audit.txt — failing closed (additive; sbt rc not masked)" >&2
+        AUX_FAILED=1
+      else
+        echo "m4-slot: M8 audit OK — count-only summary: $EVID/audit.txt (driver-created)"
+      fi
+    fi
+  else
+    echo "m4-slot: M8 audit not applicable (sbt rc=$rc aux=$AUX_FAILED) — slot already failing; audit does not run" >&2
+  fi
+fi
 
 # 1. Drift check (evidence only; bounded sanitized diff).
 snapshot "$EVID/manifest-post.sha256"
@@ -439,6 +582,9 @@ exec 8>&-
 {
   echo "slug=$SLUG mode=$PG_MODE start=$START_UTC end=$END_UTC sbt_rc=$rc"
   echo "aux_failed=$AUX_FAILED postlude_ok=$POSTLUDE_OK"
+  if [[ -n "$M8_AUDIT_MODE" ]]; then
+    echo "m8_audit=$M8_AUDIT_MODE audit_rc=${AUDIT_RC:-not-run}"
+  fi
   if [[ "$PG_MODE" == pg ]]; then
     echo "pg_stop_state=${PG_STOP_STATE:-unset} teardown_failed=${TEARDOWN_FAILED:-unset}"
   fi

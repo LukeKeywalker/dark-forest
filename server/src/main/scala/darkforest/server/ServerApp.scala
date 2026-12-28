@@ -17,6 +17,7 @@ import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.security.MessageDigest
 import scala.concurrent.duration.*
 
@@ -321,28 +322,104 @@ object ServerApp:
                 receive = frames => frames.evalMap(_ => IO.unit),
               )
           case Some((actorName, expiry)) =>
-            authenticatedUpgrade(wb, deps, ActorId(actorName), Some(expiry))
+            // M8 D4: the revocation revalidation callback is wired in the READONLY live
+            // mode ONLY — shadow/serve keep the frozen None composition. A FRESH lookup
+            // (IO.defer) against the EXTERNAL gateway on the SAME upgrade request runs at
+            // EVERY gated outbound dequeue (the keepalive Ping rides the SAME takeOutbound
+            // buffer, so an idle socket is re-checked every keepalive cadence too — NO
+            // extra timer). Valid ONLY for the STRICTLY SAME actor AND MANDATORY EXPIRY
+            // EQUALITY with the value attached at upgrade (a rotated/revoked/missing row
+            // breaks it; the resolver enforces expiry + revocation SQL-side and re-checks
+            // expiry app-side). ANY error fails closed (false => one sequential cut: the
+            // terminal refusal + the session cut — no authenticated data is released).
+            deps.privateRuntime match
+              case Some(runtime) if runtime.mode == PrivateMode.Readonly =>
+                val revalidate: IO[Boolean] = IO.defer {
+                  privateSessionPair(req, deps).flatMap {
+                    case None => IO.pure(false)
+                    case Some((revalidatedActor, revalidatedExpiry)) =>
+                      IO.pure(revalidatedActor == actorName && revalidatedExpiry == expiry)
+                  }.handleError(_ => false)
+                }
+                authenticatedUpgrade(wb, deps, ActorId(actorName), Some(expiry), Some(revalidate))
+              case _ =>
+                authenticatedUpgrade(wb, deps, ActorId(actorName), Some(expiry))
         }
 
-  /** Index: authenticated => the index asset (404 => honest 503); unauthenticated => 401. */
+  /**
+   * Index: authenticated => the index asset (404 => honest 503); unauthenticated => 401.
+   * M8 D2: in the `readonly` live mode the authenticated index is served WITH the injected
+   * trusted bootstrap attributes (data-readonly / data-canvas-origin; fail closed — see
+   * [[privateReadonlyIndex]]); EVERY other mode keeps the frozen asset behavior
+   * byte-identical. The SAME handler covers `/dark-forest` and `/dark-forest/` (empty path
+   * segments are filtered before routing, so both collapse here — NO alias).
+   */
   private def privateIndex(req: Request[IO], deps: ServerDeps): IO[Response[IO]] =
     privateSessionPair(req, deps).flatMap {
       case None => IO.pure(unauthorizedJson)
       case Some(_) =>
-        assetResponse(List("index.html"), deps).flatMap { response =>
-          if response.status == Status.NotFound then
-            IO.pure(json(Status.ServiceUnavailable,
-              ujson.Obj("error" -> ujson.Str("assetsNotConfigured")).render()))
-          else IO.pure(response)
-        }
+        deps.privateRuntime match
+          case Some(runtime) if runtime.mode == PrivateMode.Readonly =>
+            privateReadonlyIndex(deps, runtime)
+          case _ =>
+            assetResponse(List("index.html"), deps).flatMap { response =>
+              if response.status == Status.NotFound then
+                IO.pure(json(Status.ServiceUnavailable,
+                  ujson.Obj("error" -> ujson.Str("assetsNotConfigured")).render()))
+              else IO.pure(response)
+            }
     }
 
-  /** Assets are private too: unauthenticated => 401 (no disclosure of ANY asset, ever). */
+  /**
+   * Assets are private too: unauthenticated => 401 (no disclosure of ANY asset, ever).
+   * M8 D2: the readonly index is ALSO injected when requested by its explicit asset path
+   * (`/dark-forest/index.html`) — the SAME injection surface, NO alias route.
+   */
   private def privateAssetResponse(segments: List[String], req: Request[IO], deps: ServerDeps): IO[Response[IO]] =
     privateSessionPair(req, deps).flatMap {
       case None => IO.pure(unauthorizedJson)
-      case Some(_) => assetResponse(segments, deps)
+      case Some(_) =>
+        deps.privateRuntime match
+          case Some(runtime)
+            if runtime.mode == PrivateMode.Readonly && segments == List("index.html") =>
+            privateReadonlyIndex(deps, runtime)
+          case _ => assetResponse(segments, deps)
     }
+
+  /**
+   * M8 D2 readonly index delivery: reads the index asset, injects the trusted bootstrap
+   * attributes into the #dark-forest-root mount marker EXACTLY ONCE ([[PrivateReadonlyIndex]])
+   * and answers text/html with NO-STORE (plus nosniff/DENY, mirroring the asset discipline).
+   * EVERY anomaly fails closed with the closed 503 body (NO raw asset, NO partial injection,
+   * NO origin echo): missing canvas origin, missing/unreadable asset, malformed UTF-8,
+   * missing/duplicate mount marker.
+   */
+  private def privateReadonlyIndex(deps: ServerDeps, runtime: PrivateRuntime): IO[Response[IO]] =
+    (runtime.canvasOrigin, deps.config.assetRoot) match
+      case (Some(origin), Some(root)) =>
+        AssetServer.resolve(root, List("index.html")) match
+          case None => IO.pure(readonlyIndexRefused)
+          case Some(path) =>
+            IO.blocking(Files.readAllBytes(path)).attempt.flatMap {
+              case Left(_) => IO.pure(readonlyIndexRefused)
+              case Right(bytes) =>
+                PrivateReadonlyIndex.render(bytes, origin.origin) match
+                  case None => IO.pure(readonlyIndexRefused)
+                  case Some(html) =>
+                    IO.pure(Response[IO](Status.Ok)
+                      .withEntity(html)
+                      .withHeaders(Headers(
+                        `Content-Type`(org.http4s.MediaType.text.html),
+                        Header.Raw(CIString("X-Content-Type-Options"), "nosniff"),
+                        Header.Raw(CIString("X-Frame-Options"), "DENY"),
+                        Header.Raw(CIString("Cache-Control"), "no-store"),
+                      )))
+            }
+      case _ => IO.pure(readonlyIndexRefused)
+
+  private val readonlyIndexRefused: Response[IO] =
+    json(Status.ServiceUnavailable,
+      ujson.Obj("error" -> ujson.Str("readonlyIndexRefused")).render())
 
   // M5-D2: `PrivateOriginRejection` is a TOP-LEVEL enum in OriginGuard.scala (not nested in
   // `object OriginGuard`) — the reference must match the declaration.
@@ -645,6 +722,10 @@ object ServerApp:
       deps: ServerDeps,
       actor: ActorId,
       sessionExpiry: Option[java.time.Instant],
+      // M8 D3: the optional revocation revalidation callback (private readonly upgrade
+      // ONLY). `None` reproduces the FROZEN composition BYTE-FOR-BYTE — every M1–M4
+      // stack and the demo upgrade pass None and are untouched.
+      revalidate: Option[IO[Boolean]] = None,
   ): IO[Response[IO]] =
     for
       connId <- IO(java.util.UUID.randomUUID().toString)
@@ -657,13 +738,76 @@ object ServerApp:
       // every other bound (stall deadline, auth, revalidation, queue cap) are unchanged.
       response <- wb.withDefragment(false).withFilterPingPongs(true)
         .build(
-          send = Stream.repeatEval(session.takeOutbound).unNoneTerminate
-            .concurrently(session.pollStream)
-            .concurrently(session.keepAliveStream(deps.config.m2WsKeepAliveMs.millis)),
+          send = revocationGuardedSend(session, deps, revalidate),
           receive = frames => session.receivePipe(frames).onFinalize(session.onConnectionEnd),
         )
       _ <- deps.hub.register(HubEntry(connId, actor.value, session.terminate(CloseCodes.Normal)))
     yield response
+
+  /**
+   * M8 D4 send-stream composition — ENTIRELY within ServerApp (WsSession is NOT edited).
+   *
+   *  - `revalidate = None`: the FROZEN composition BYTE-FOR-BYTE (every M1–M4 stack, the
+   *    demo upgrade AND the private shadow/serve upgrades).
+   *  - `Some(rawCheck)` (private READONLY ONLY): the revocation gate —
+   *    (1) EVERY outbound frame passes `rawCheck` BEFORE release, INCLUDING the keepalive
+   *    Ping (`WsSession.keepAliveStream` enqueues it into the SAME takeOutbound buffer
+   *    every keepalive cadence — an idle socket is therefore re-checked periodically
+   *    with NO extra timer); ONLY the Close frame bypasses (no payload — the RFC6455
+   *    close handshake completes);
+   *    (2) on the FIRST failed check: ONE sequential cut — a sticky `Ref[Boolean]` flag,
+   *    the once-only uncancelable `WsSession.terminate` (close frame + end-of-stream
+   *    sentinel + hub unregister + M2 shutdown; the transport-owned finalizer still owns
+   *    worker cleanup) and the TERMINAL `Refuse(Unauthenticated)` frame emitted via THIS
+   *    stream (at most once);
+   *    (3) every later data frame DROPS at the gate (never leaks); the normal close
+   *    passes and the sentinel ends the stream.
+   *
+   * Failures fail closed: ANY check error is `false`; the sticky flag makes the cut
+   * exactly once. (fs2 3.11.0 has NO evalMapConcat; `flatMap(gateStep)` over the
+   * `WebSocketFrame => Stream` step is the exact per-frame gate.)
+   */
+  private def revocationGuardedSend(
+      session: WsSession,
+      deps: ServerDeps,
+      revalidate: Option[IO[Boolean]],
+  ): Stream[IO, WebSocketFrame] =
+    val keepAlive = session.keepAliveStream(deps.config.m2WsKeepAliveMs.millis)
+    revalidate match
+      case None =>
+        Stream.repeatEval(session.takeOutbound).unNoneTerminate
+          .concurrently(session.pollStream)
+          .concurrently(keepAlive)
+      case Some(rawCheck) =>
+        // ONE sticky cut flag (Ref[Boolean]): the FIRST failed check cuts exactly once;
+        // every later data frame drops; the terminal rides the gate stream itself.
+        Stream.eval(Ref.of[IO, Boolean](false)).flatMap { revoked =>
+          val terminalFrame = WebSocketFrame.Text(
+            WireCodec.encodeServer(ServerFrame.Refuse(RefusalCode.Unauthenticated)))
+          def gateStep(frame: WebSocketFrame): Stream[IO, WebSocketFrame] =
+            frame match
+              case _: WebSocketFrame.Close => Stream.emit(frame) // handshake: no payload
+              case _ => // EVERY other frame (payload AND the keepalive Ping) is gated
+                Stream.eval(revoked.get).flatMap {
+                  case true => Stream.empty // already cut: drop remaining data, never leak
+                  case false =>
+                    Stream.eval(rawCheck.handleError(_ => false)).flatMap {
+                      case true => Stream.emit(frame)
+                      case false =>
+                        // ONE sequential cut: sticky flag + the once-only session cut;
+                        // the terminal refusal rides THIS stream (map(_ => terminalFrame)
+                        // — the exact `.as` semantics, one element emitted after the cut).
+                        Stream.eval(
+                          revoked.set(true) *> session.terminate(CloseCodes.Normal)
+                        ).map(_ => terminalFrame)
+                    }
+                }
+          Stream.repeatEval(session.takeOutbound)
+            .unNoneTerminate
+            .flatMap(gateStep)
+            .concurrently(session.pollStream)
+            .concurrently(keepAlive)
+        }
 
   // ------------------------------------------------------------------ M3 ingest boundary
 
@@ -783,3 +927,77 @@ object WsLimits:
 
   /** Best-effort drain bound when closing a socket whose reader stopped reading. */
   val TerminateDrainTimeout: FiniteDuration = 5.seconds
+
+/**
+ * M8 D2 readonly index injection — reached ONLY from the authenticated private readonly
+ * index surfaces (`/dark-forest`, `/dark-forest/` and the explicit `/dark-forest/index.html`
+ * asset; NO alias route, NO frozen-branch change). The EXACT mount marker
+ * `<div id="dark-forest-root"` must appear EXACTLY ONCE in the served index; the trusted
+ * bootstrap attributes are inserted immediately after it:
+ *   data-readonly="true"
+ *   data-canvas-origin="<the configured trusted canvas authority>"
+ * ANY other shape fails closed (`None` => the caller answers the closed 503): missing
+ * marker, duplicate markers, malformed UTF-8. The origin value is grammar-validated
+ * upstream ([[PrivateAuthority]]) and minimally attribute-escaped here (defense in
+ * depth — the validated grammar cannot produce escapable characters).
+ */
+object PrivateReadonlyIndex:
+
+  // M8 D3: PLAIN escaped strings ONLY — Scala 3 triple quotes carry a backslash
+  // LITERALLY (they have NO escapes), so the previous triple-quoted marker/attribute
+  // literals could NEVER match the real browser markup and corrupted the origin value.
+  // The ACTUAL marker in browser/web/index.html is `<div id="dark-forest-root"></div>`
+  // (NO backslash) — the spec tests this EXACT markup.
+  private val MountMarker = "<div id=\"dark-forest-root\""
+
+  /** D3: the readonly mount prefix — relative `./asset` references are rewritten to
+   *  ABSOLUTE /dark-forest/ paths so the bare `/dark-forest` index is fully usable. */
+  private val MountPrefix = "/dark-forest/"
+
+  /** Bounded strict UTF-8 decode + injection + asset absolutization; `None` on ANY
+   *  anomaly (fail closed). */
+  def render(bytes: Array[Byte], canvasOrigin: String): Option[String] =
+    decodeStrictUtf8(bytes).flatMap(html => inject(html, canvasOrigin).map(absolutizeAssetPaths))
+
+  /** Inject after the EXACTLY-ONCE mount marker; `None` when absent or duplicated. */
+  def inject(html: String, canvasOrigin: String): Option[String] =
+    val first = html.indexOf(MountMarker)
+    if first < 0 then None
+    else if html.indexOf(MountMarker, first + MountMarker.length) >= 0 then None
+    else
+      val insertAt = first + MountMarker.length
+      val attributes =
+        " data-readonly=\"true\" data-canvas-origin=\"" + escapeAttribute(canvasOrigin) + "\""
+      Some(html.substring(0, insertAt) + attributes + html.substring(insertAt))
+
+  /**
+   * D3: rewrite ONLY the exact relative-reference forms `href="./` and `src="./` to the
+   * absolute mount prefix — a deterministic bounded string rewrite (NO regex, NO markup
+   * parsing); every other reference is untouched.
+   */
+  private def absolutizeAssetPaths(html: String): String =
+    html
+      .replace("href=\"./", "href=\"" + MountPrefix)
+      .replace("src=\"./", "src=\"" + MountPrefix)
+
+  /** Minimal HTML-attribute escaping (defense in depth; the validated origin grammar
+   *  cannot produce these characters). */
+  private def escapeAttribute(value: String): String =
+    value.flatMap {
+      case '&' => "&amp;"
+      case '"' => "&quot;"
+      case '<' => "&lt;"
+      case '>' => "&gt;"
+      case c => c.toString
+    }
+
+  /** Strict UTF-8 decode (REPORT); `None` on malformed input — fail closed. */
+  private def decodeStrictUtf8(bytes: Array[Byte]): Option[String] =
+    try
+      Some(
+        StandardCharsets.UTF_8.newDecoder()
+          .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+          .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+          .decode(java.nio.ByteBuffer.wrap(bytes))
+          .toString)
+    catch case _: java.nio.charset.CharacterCodingException => None

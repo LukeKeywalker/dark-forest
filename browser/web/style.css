@@ -1107,6 +1107,25 @@ body {
   align-items: center;
   gap: 8px;
 }
+/* M8 lane E — the SMALL READ-ONLY status badge (declared read-only mode).
+   A status pill, never a control: it matches the frozen connection pill's
+   visual language (panel surface + edge border) with an accent-tinted
+   label so the mode is unmistakable at a glance. Rendered ONLY on a
+   declared read-only surface. */
+.m6-readonly-status {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--forest-edge);
+  border-radius: 20px;
+  background: var(--forest-panel);
+  color: var(--forest-accent);
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+}
 /* The frozen [data-connection] readout restyled as the original "Live" pill. */
 .m6-masthead .connection {
   display: grid;

@@ -46,6 +46,16 @@ final class M4JobsPanel(
     caps: Signal[Option[M4Capabilities]],
     /** Progressive surface active (the panel is a progressive-only mount). */
     progressive: Signal[Boolean],
+    /** M8 lane E: the surface is DECLARED read-only (the `data-readonly`
+     *  bootstrap attribute on `#dark-forest-root`, read EXACTLY ONCE before
+     *  mount — [[M8ReadonlySurface]]). A declared surface NEVER offers the
+     *  my-claims section (its buttons would emit `m4.myClaims` — the M8
+     *  readonly runtime has NO Plant/Manage/Explain algebras and treats
+     *  their frames as protocol violations — and its archived-row Release
+     *  button is a claim mutation control). ABSENT declaration => false =>
+     *  the byte-identical frozen panel (demo shell, synthetic stack and the
+     *  private shadow/serve modes never inject the attribute). */
+    readonly: Boolean,
     /** Eligible management targets of the CURRENT pinned selection
      *  (top-level canonical roots owned by the actor, captured revisions)
      *  + honest exclusion notes. */
@@ -77,7 +87,12 @@ final class M4JobsPanel(
   val view: Div = div(
     cls := "m4-jobs",
     dataAttr("data-region") := "m4-jobs",
-    hidden <-- progressive.map(!_),
+    // M8 lane E: a DECLARED read-only surface hides the WHOLE panel (its
+    // manage/jobs/claims/explain sections are the mutation + claims surfaces;
+    // on the readonly runtime none of them is ever available — no capability
+    // announcement, and the my-claims read axis is gated per-section below).
+    // ABSENT declaration => `!p || false` === `!p` => byte-identical.
+    hidden <-- progressive.map(p => !p || readonly),
     manageSection,
     jobsSection,
     claimsSection,
@@ -293,6 +308,13 @@ final class M4JobsPanel(
   private def claimsSection: Div = div(
     cls := "m4-jobs-section m4-claims",
     dataAttr("data-region") := "claims",
+    // M8 lane E (defense in depth under the panel-level gate): the my-claims
+    // section is NEVER offered on a DECLARED read-only surface — its
+    // load/next/prev buttons emit `m4.myClaims` (a protocol violation on the
+    // readonly runtime: refused + CLOSED connection) and the archived-row
+    // Release button is a claim mutation control. ABSENT declaration =>
+    // `hidden = false` => byte-identical frozen section.
+    hidden := readonly,
     div(cls := "m4-jobs-heading", "My claims"),
     div(
       cls := "m4-claims-controls",

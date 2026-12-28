@@ -128,6 +128,7 @@ final class M7ClaimControls(
     onClaim: () => Unit,
     onRelease: () => Unit,
     onRefresh: () => Unit,
+    readonly: Boolean = false,
 ):
   /** data-* attributes: Laminar 17 has no generated data bindings
    *  (the file's established helper). */
@@ -151,8 +152,8 @@ final class M7ClaimControls(
     cls := "claim",
     dataAttr("data-action") := "claim",
     "Claim in DarkForest",
-    disabled <-- decisionSignal.map(d => !d.claimEnabled),
-    hidden <-- decisionSignal.map(d => !d.claimEnabled),
+    disabled <-- decisionSignal.map(d => readonly || !d.claimEnabled),
+    hidden <-- decisionSignal.map(d => readonly || !d.claimEnabled),
     title <-- decisionSignal.map(d => d.blockedClaim.getOrElse("")),
     onClick --> ((_: dom.MouseEvent) => onClaim()),
   )
@@ -166,8 +167,8 @@ final class M7ClaimControls(
     cls := "refresh-selection",
     dataAttr("data-action") := "refresh-selection",
     "Refresh selection",
-    disabled <-- decisionSignal.map(d => !d.refreshEnabled),
-    hidden <-- decisionSignal.map(d => !d.refreshEnabled),
+    disabled <-- decisionSignal.map(d => readonly || !d.refreshEnabled),
+    hidden <-- decisionSignal.map(d => readonly || !d.refreshEnabled),
     title <-- decisionSignal.map(d => d.blockedRefresh.getOrElse("")),
     onClick --> ((_: dom.MouseEvent) => onRefresh()),
   )
@@ -180,8 +181,8 @@ final class M7ClaimControls(
     cls := "release",
     dataAttr("data-action") := "release",
     "Release claim",
-    disabled <-- decisionSignal.map(d => !d.releaseEnabled),
-    hidden <-- decisionSignal.map(d => !d.releaseEnabled),
+    disabled <-- decisionSignal.map(d => readonly || !d.releaseEnabled),
+    hidden <-- decisionSignal.map(d => readonly || !d.releaseEnabled),
     title <-- decisionSignal.map(d => d.blockedRelease.getOrElse("")),
     onClick --> ((_: dom.MouseEvent) => onRelease()),
   )
@@ -196,7 +197,7 @@ final class M7ClaimControls(
   val ownerReadout: Span = span(
     cls := "m7-claim-owner",
     dataAttr("data-m7-claim-owner") <-- decisionSignal.map(d => d.ownerReadout.getOrElse("")),
-    hidden <-- decisionSignal.map(d => d.ownerReadout.isEmpty),
+    hidden <-- decisionSignal.map(d => readonly || d.ownerReadout.isEmpty),
     child.text <-- decisionSignal.map(d => d.ownerReadout.getOrElse("")),
   )
 
@@ -207,7 +208,7 @@ final class M7ClaimControls(
   val refreshHint: Span = span(
     cls := "m7-claim-refresh-hint",
     dataAttr("data-m7-refresh-hint") := "true",
-    hidden <-- decisionSignal.map(!_.refreshPrompt),
+    hidden <-- decisionSignal.map(readonly || !_.refreshPrompt),
     child.text <-- decisionSignal.map(d =>
       if d.refreshPrompt then
         "Refresh selection to re-pin the current revision before acting."
@@ -232,5 +233,10 @@ final class M7ClaimControls(
    *  may run at all. `release = false` -> Claim, `release = true` ->
    *  Release (matches ForestApp's `submit(release: Boolean)`). */
   def canSubmit(release: Boolean): Boolean =
-    val d = decisionNow()
-    if release then d.releaseEnabled else d.claimEnabled
+    // M8 lane E: a DECLARED read-only surface offers NO claim/release action
+    // (fail closed even with stale state — the buttons are hidden/disabled
+    // and this gate closes the composed `submit` path).
+    if readonly then false
+    else
+      val d = decisionNow()
+      if release then d.releaseEnabled else d.claimEnabled

@@ -46,12 +46,22 @@ import scala.util.Try
 final class M7CanvasLinks private (
     origin: Option[String],
     links: M7CanvasLinks.LinksState,
+    readonly: Boolean,
 ):
 
+  /** M8 lane E — true iff the trusted `data-readonly="true"` declaration was
+   *  read on this root (EXACTLY ONCE, before mount). On a declared surface
+   *  the ONLY link shape is the strict canonical direct link (see
+   *  [[readonlyTarget]]); the frozen M7 resolution is never used. */
+  def isReadonly: Boolean = readonly
+
   /** Resolves the trusted conversation URL for `source`; None on invalid
-   *  source, missing origin, or a disabled (malformed) links map. */
+   *  source, missing origin, or a disabled (malformed) links map. On a
+   *  declared read-only surface this dispatches to the strict canonical
+   *  direct-link path (never an alias, never an inferred root claim id). */
   def target(source: String, demo: Boolean): Option[(String, Boolean)] =
-    if links == M7CanvasLinks.LinksState.Malformed then None
+    if readonly then readonlyTarget(source)
+    else if links == M7CanvasLinks.LinksState.Malformed then None
     else
       origin.flatMap { base =>
         M7CanvasLinks.normalizeSource(source).flatMap { normalized =>
@@ -69,20 +79,53 @@ final class M7CanvasLinks private (
         }
       }
 
+  /** M8 lane E — the READ-ONLY strict canonical direct link.
+   *
+   *  A declared read-only surface resolves a conversation URL ONLY from a
+   *  STRICT canonical source: a bare canonical lowercase uuid, or
+   *  `canvas:<canonical-lowercase-uuid>` (the canonical ConversationId
+   *  encoding, core `Creation.CanonicalPrefix`). EVERYTHING else is
+   *  REJECTED (None, fail closed):
+   *   - demo ids (`dark-forest`, `dark-forest-clone`, `dark-forest-root`)
+   *     and ANY other legacy-safe opaque id (conv-oak-target, ...) — these
+   *     are NOT canonical uuids;
+   *   - an EXPLICIT map — including an IDENTITY map: readonly is
+   *     direct-only and NEVER follows an alias, so the PRESENCE of
+   *     `data-canvas-links` (valid OR malformed) rejects the whole link
+   *     surface;
+   *   - malformed or non-UUID sources (run/node ids, `session:`/`agent:`
+   *     prefixes, dots, empty).
+   *
+   *  There is NO inferred root claim id and NO selection-resolution
+   *  fallback here: the source is the caller's row/ancestor value, validated
+   *  strictly. The returned `linkedDemoExample` flag is ALWAYS false (a
+   *  declared read-only surface is never a demo shell). */
+  private def readonlyTarget(source: String): Option[(String, Boolean)] =
+    if links != M7CanvasLinks.LinksState.Absent then None
+    else
+      origin.flatMap { base =>
+        M7CanvasLinks.normalizeSourceReadonly(source).map { normalized =>
+          (base + "/conversations/" + M7CanvasLinks.urlSegment(normalized), false)
+        }
+      }
+
 object M7CanvasLinks:
 
   private enum LinksState:
     case Absent, Malformed
     case Valid(map: Map[String, String])
 
-  /** Reads the bootstrap attributes ONCE (before mount). */
+  /** Reads the bootstrap attributes ONCE (before mount). The trusted
+   *  `data-readonly` declaration is read here with the SAME read-once
+   *  discipline (M8ReadonlySurface) — never re-inferred per frame. */
   def fromRoot(root: Element): M7CanvasLinks =
     val origin =
       Option(root.getAttribute("data-canvas-origin")).flatMap(validateOrigin)
     val links = Option(root.getAttribute("data-canvas-links")) match
       case None => LinksState.Absent
       case Some(raw) => parseLinks(raw)
-    new M7CanvasLinks(origin, links)
+    val readonly = M8ReadonlySurface.fromRoot(root)
+    new M7CanvasLinks(origin, links, readonly)
 
   // --- validation (JS-regex-safe: no inline (?i) modifier) ----------------
 
@@ -108,6 +151,20 @@ object M7CanvasLinks:
       val rest = source.substring(CanvasPrefix.length)
       if CanonicalUuid.matches(rest) then Some(rest) else None
     else if LegacyIdPattern.matches(source) then Some(source)
+    else None
+
+  /** M8 lane E — READ-ONLY STRICT canonical normalization: ONLY a bare
+   *  canonical lowercase uuid, or `canvas:<canonical-lowercase-uuid>` (the
+   *  canonical ConversationId encoding). EVERY other shape is rejected:
+   *  legacy/demo ids (dark-forest, conv-oak-target), non-uuid prefixes
+   *  (session:/agent:/canvas:not-a-uuid), uppercase uuids, run/node ids,
+   *  dots, empty. No legacy-safe pass-through — a read-only surface links
+   *  ONLY to a canonical uuid conversation. */
+  private def normalizeSourceReadonly(source: String): Option[String] =
+    if CanonicalUuid.matches(source) then Some(source)
+    else if source.startsWith(CanvasPrefix) then
+      val rest = source.substring(CanvasPrefix.length)
+      if CanonicalUuid.matches(rest) then Some(rest) else None
     else None
 
   private def validateOrigin(raw: String): Option[String] =

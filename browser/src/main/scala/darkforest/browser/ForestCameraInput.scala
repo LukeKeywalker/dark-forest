@@ -51,12 +51,14 @@ final class ForestCameraInput(
     // drawn GL surface even when the region box differs. Falls back to the
     // event element when no surface is mounted (non-WebGL fallback).
     surface: () => Option[dom.html.Element] = () => None,
+    initialStage: ZoomStage = ZoomStage.Full,
+    keepIndividualNodes: Boolean = false,
 ):
   import ForestCameraInput.*
 
   private var target = initial
   private var current = initial
-  private var stage = ZoomStage.Full
+  private var stage = initialStage
   private var rafHandle = -1
   private var reducedMotion = detectReducedMotion()
   /** Stored MediaQueryList so detach() can remove the motion listener (no
@@ -266,14 +268,7 @@ final class ForestCameraInput(
 
   private def publishCamera(): Unit =
     onCamera(current)
-    // Settle to the FIXED POINT of the hysteresis map: three levels mean
-    // two stageFor evaluations always suffice, so EVERY publish — wheel
-    // tick, lerp frame, reset, button snap, slider Home/End — reports the
-    // final level for this scale with exactly ONE stage callback (no
-    // extra window generations). All thresholds unchanged; band-aware,
-    // so continuous gestures behave exactly as before.
-    val first = ZoomStage.stageFor(current.scale, stage)
-    val settled = ZoomStage.stageFor(current.scale, first)
+    val settled = settledStage(current.scale, stage, keepIndividualNodes)
     if settled != stage then
       stage = settled
       onStageChange(settled)
@@ -463,6 +458,16 @@ final class ForestCameraInput(
     reducedMotionCallback = None
 
 object ForestCameraInput:
+  /** Settle jumps across both thresholds before comparing stages. In the live
+   *  forest, Aggregate would replace all descendants with root summaries.
+   *  Keep compact records at any distance so zoom never acts like a fold. */
+  private[browser] def settledStage(
+      scale: Double, previous: ZoomStage, keepIndividualNodes: Boolean
+  ): ZoomStage =
+    val next = ZoomStage.stageFor(scale, ZoomStage.stageFor(scale, previous))
+    if keepIndividualNodes && next == ZoomStage.Aggregate then ZoomStage.Compact
+    else next
+
   /** Per-event zoom intensity (wheel deltaY units -> log-scale factor). */
   private val WheelIntensity = 0.0015
   private val WheelCtrlIntensity = 0.01

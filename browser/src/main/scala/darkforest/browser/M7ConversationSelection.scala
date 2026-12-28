@@ -85,3 +85,78 @@ object M7ConversationSelection:
             case found @ Some(_) => found
             case None => walk(byId.get(id).flatMap(_.parent), hops + 1)
     walk(startParent, 0)
+
+  // ---------------------------------------------------------------- M8 lane E
+  //
+  // The READ-ONLY strict source resolver. A declared read-only surface
+  // ([M8-LIVE-READ-ONLY-FOREST]) resolves the "Open conversation" target
+  // from the SERVER-AUTHORIZED own link / nearest authorized loaded ancestor
+  // ONLY — it NEVER falls back to the correlated selection resolution (a
+  // STRUCTURAL claim root, never a trusted direct-link target) and NEVER
+  // exposes a temporarily-wrong ancestor derived from a geometry-only row.
+
+  /** A GEOMETRY-ONLY row: an aggregate/band cluster summary (`aggregateRuns`
+   *  present — "Cluster with N descendants", the M2 contract's structural
+   *  geometry), NOT a real conversation row. Such a row is NEVER a link
+   *  source, and — because the hierarchy THROUGH it is provisional while
+   *  loading — it BLOCKS the ancestry walk (fail closed). This mirrors the
+   *  frozen selected-row discipline (`selectedRow.exists(_.aggregateRuns.isEmpty)`
+   *  in ForestApp.m7OpenConversation): an aggregate row is never a link
+   *  target, at ANY position of the ancestry. */
+  private def isGeometryOnly(row: M2NodeRecord): Boolean =
+    row.aggregateRuns.isDefined
+
+  /**
+   * M8 lane E — READ-ONLY source candidate, PRESENCE-only in the SAME fixed
+   * preference order as [[source]] BUT without the correlated-resolution
+   * fallback and with the geometry-only guard:
+   *  1. the selected row's OWN `linkConversation`, else its `conversation`
+   *     — UNLESS the selected row is geometry-only (aggregate), in which
+   *     case its own link is NEVER sourced and the ancestry walk simply
+   *     starts at its parent;
+   *  2. else the NEAREST loaded ANCESTOR's `linkConversation`, else its
+   *     `conversation` — a geometry-only ANCESTOR is never a source AND
+   *     STOPS the walk (the hierarchy through a provisional cluster row is
+   *     not trusted); an ancestor that is not loaded also fails closed (no
+   *     invented id).
+   * Returns None when no eligible candidate is present — never an invented
+   * id, never the structural claim root. The caller feeds the result to
+   * `M7CanvasLinks.target` (read-only mode), which performs the strict
+   * canonical validation and fails closed on a present-but-invalid value.
+   */
+  def readonlySource(
+      selectedId: String,
+      rows: List[M2NodeRecord],
+  ): Option[String] =
+    val byId = rows.iterator.map(r => r.id -> r).toMap
+    // 1: the selected row's own candidate — geometry-only never sources.
+    byId.get(selectedId).filterNot(isGeometryOnly).flatMap(rowLink)
+      // 2: else the nearest eligible ancestor (geometry-only blocks).
+      .orElse(nearestAncestorReadonlyLink(selectedId, byId))
+
+  /** The nearest loaded ELIGIBLE ancestor (starting at the selected row's
+   *  PARENT) carrying a link candidate. A geometry-only (aggregate) ancestor
+   *  is never a source AND STOPS the walk (returns None); an unloaded parent
+   *  also fails closed. Bounded by [[AncestryGuard]] hops against a malformed
+   *  cycle. */
+  private def nearestAncestorReadonlyLink(
+      selectedId: String,
+      byId: Map[String, M2NodeRecord],
+  ): Option[String] =
+    val startParent = byId.get(selectedId).flatMap(_.parent)
+    @tailrec
+    def walk(currentId: Option[String], hops: Int): Option[String] =
+      currentId match
+        case None => None
+        case Some(id) if hops >= AncestryGuard => None
+        case Some(id) =>
+          byId.get(id) match
+            case None => None // parent not loaded — fail closed, never invented
+            case Some(row) if isGeometryOnly(row) => None // geometry-only blocks
+            case Some(row) =>
+              // M8 lane E (E3): explicit `match` keeps the recursion in TAIL
+              // position (`.orElse(walk(...))` is NOT a tail call, breaks @tailrec).
+              rowLink(row) match
+                case found @ Some(_) => found
+                case None => walk(row.parent, hops + 1)
+    walk(startParent, 0)

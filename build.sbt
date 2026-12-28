@@ -129,6 +129,13 @@ lazy val browser = project
     name := "browser",
     scalacOptions ++= baseScalacOptions,
     libraryDependencies += ("com.raquo" %%% "laminar" % laminarV),
+    // M8 lane H (ADDITIVE, Test scope ONLY): munit for browser tests at the SAME
+    // pinned version as coreJS (munitV), and a Test-scoped CommonJS linker
+    // config so Node-based munit tests can link/run. The PRODUCTION (Compile)
+    // ESModule linking and output directories below are UNCHANGED; the root
+    // aggregate is UNCHANGED.
+    libraryDependencies += ("org.scalameta" %%% "munit" % munitV % Test),
+    Test / scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule)),
     scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.ESModule)),
     // Vite serves browser/web; the Scala.js bundle is emitted for it to import.
     Compile / fastLinkJS / scalaJSLinkerOutputDirectory := baseDirectory.value / "web" / "dist",
@@ -207,4 +214,20 @@ lazy val server = project
     libraryDependencies += ("co.fs2" %% "fs2-io" % fs2V),
     libraryDependencies += munit % Test,
     Test / fork := true,
+  )
+
+// ------------------------------------------------------------------ m8Audit (JVM, NON-aggregated)
+// M8 lane H: standalone audit project. Deliberately NOT part of root.aggregate
+// (production build graph unchanged) and NOT invoked by any caller-provided
+// task. The ONLY sanctioned caller path is tools/engine/m4-slot.sh for the
+// exact M8-parity-fixture-* / M8-parity-source-* slugs, which append the
+// HARDCODED tasks 'm8Audit/compile' and 'export m8Audit/Runtime/fullClasspath'
+// to the same bounded sbt command. dependsOn(server) WITHOUT any change to
+// server's own dependencies.
+lazy val m8Audit = project
+  .in(file("tools/m8/audit"))
+  .dependsOn(server)
+  .settings(
+    name := "m8-audit",
+    scalacOptions ++= baseScalacOptions,
   )

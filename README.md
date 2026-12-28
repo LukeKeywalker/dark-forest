@@ -1,8 +1,11 @@
 # <a id="darkforest"></a>![DarkForest](docs/images/darkforest-heading.svg)
 
-The `scala-rewrite` branch contains a **local demo of collaborative conversation claims**. Two people can watch the same conversation, inspect its history and see ownership changes over a WebSocket. A claim stays with its owner until they release it. Teammates can still read the conversation.
+The `scala-rewrite` branch includes a Scala.js forest built with Laminar and WebGL, a Scala WebSocket server and PostgreSQL. There are two ways to try it.
 
-The demo runs a Scala.js client with Laminar and WebGL, a Scala HTTP/WebSocket server and a disposable PostgreSQL database. It uses synthetic users and conversations. For live agent runs, producer ingestion and the existing Docker Compose deployment, see the [original Python dashboard](#original-python-dashboard).
+- **[Live read-only forest (M8)](docs/m8-live-read-only-forest.md)** mirrors an authorized Agent Canvas tree into a separate persistent database. Browse the hierarchy and select **Open conversation** to continue in Canvas under your existing permissions. The mirror stores lifecycle metadata and parent links. Messages stay in Canvas. Creating, claiming, archiving and deleting real conversations are disabled in this view.
+- **[Local demo](#run-the-scala-demo)** uses synthetic users and conversations in a disposable database. Try collaborative claims in two browser profiles. A claim stays with its owner until they explicitly release it. Teammates retain read access.
+
+The live graph centers the root if the initial viewport would be empty. Zooming out keeps individual nodes visible down to 5% and preserves manual folds. See the [M8 verification notes](docs/milestones/m8-live-read-only-forest.md) for coverage and limits. The [original Python dashboard](#original-python-dashboard) can continue running alongside the preview.
 
 ## Run the Scala demo
 

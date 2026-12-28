@@ -4,8 +4,9 @@
 M6 opt-in foreground filter used by tools/engine/m4-slot.sh for fresh
 M6-ui-* (browser-only fastLinkJS, --no-pg) and — REAL-2, ADDITIVE — fresh
 M6-real-* slugs (any already-allowed task set, incl. --pg combined testOnly
-tasks and compile). It sits in the SAME bounded foreground pipeline as the
-sbt child: sbt's combined stdout+stderr is piped through this process, which
+tasks and compile) and — H2, ADDITIVE — ALL fresh M8-* slugs. It sits in the
+SAME bounded foreground pipeline as the sbt child: sbt's combined stdout+stderr
+is piped through this process, which
 
   (1) streams every input byte VERBATIM to the private run log (opened in
       exclusive-create 'xb' mode; write-only; the log is NEVER read back; no
@@ -29,14 +30,19 @@ sbt child: sbt's combined stdout+stderr is piped through this process, which
         <repo>/browser/src/main/scala/darkforest/browser/ with a single
         canonical *.scala basename present in that directory.
 
-      * static-roots mode (REAL-2, M6-real-*; arg3 = "static-roots", then 1
-        to 12 root arguments): every root must match the exact static shape
+      * static-roots mode (REAL-2, M6-real-*; H2: ALL fresh M8-* slugs;
+        arg3 = "static-roots", then 1 to 13 root arguments): every root must
+        match the exact static shape
         <repo>/{server,core,wire,postgres,memory,browser}/src/{main,test}/scala
         (absolute, agreeing on one repo root, regular nonsymlink directory or
-        absent — absent roots simply allow nothing). Known sources are the
-        canonical regular nonsymlink *.scala files found under those roots
-        (bounded by MAX_KNOWN_SOURCES; fail closed above the bound). A path
-        token must resolve under the repo root to a known source.
+        absent — absent roots simply allow nothing). H2 ADDITION: at most ONE
+        root may instead match the exact canonical M8 audit shape
+        <repo>/tools/m8/audit/src/main/scala (same containment/symlink/
+        regular-file rules), only for this purpose, and the total root bound
+        rises from 12 to 13 (module roots remain bounded by 12). Known sources
+        are the canonical regular nonsymlink *.scala files found under those
+        roots (bounded by MAX_KNOWN_SOURCES; fail closed above the bound). A
+        path token must resolve under the repo root to a known source.
 
       In BOTH modes the source file must exist, be a regular file, NOT be a
       symlink, and realpath-resolve under the repo root.
@@ -63,12 +69,20 @@ MAX_DIAGS = 500            # hard bound on published diagnostic lines
 MAX_OUT_LEN = 200          # per-line output bound
 MAX_KNOWN_SOURCES = 5000   # REAL-2 static-roots known-source bound
 STATIC_ROOT_MAX = 12       # 6 modules x {main,test} x {scala root} max
+# H2 (M8 lane): at most ONE canonical audit root of the EXACT shape
+# <repo>/tools/m8/audit/src/main/scala may be added, only for this purpose;
+# the total static-root bound therefore rises from 12 to 13. No other root
+# shape is permitted and NO new diagnostics fields are ever emitted.
+AUDIT_ROOT_MAX = 1
+STATIC_ROOT_TOTAL_MAX = STATIC_ROOT_MAX + AUDIT_ROOT_MAX  # 13
 
 SRC_SUFFIX = "browser/src/main/scala/darkforest/browser/"
 NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.scala$")
 DIR_COMPONENT_RE = re.compile(r"^[A-Za-z0-9_]+$")
 STATIC_ROOT_SHAPE_RE = re.compile(
     r"/(server|core|wire|postgres|memory|browser)/src/(main|test)/scala$")
+# H2: the ONE additional canonical root shape, exact-match only.
+AUDIT_ROOT_SHAPE_RE = re.compile(r"/tools/m8/audit/src/main/scala$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 # (a) immediate form: [error] <path>.scala:LINE:COL ...
@@ -143,15 +157,27 @@ def collect_static_roots(roots):
     """
     repo_root = None
     checked = []
+    n_module = n_audit = 0
     for r in roots:
         if not r.startswith("/"):
             die("static roots must be absolute paths")
         rn = os.path.normpath(r)
         m = STATIC_ROOT_SHAPE_RE.search(rn)
+        if m:
+            n_module += 1
+        else:
+            m = AUDIT_ROOT_SHAPE_RE.search(rn)
+            if m:
+                n_audit += 1
         if not m:
             die("root %r does not match the allowed static shape "
                 "<repo>/{server,core,wire,postgres,memory,browser}/"
-                "src/{main,test}/scala" % r)
+                "src/{main,test}/scala (or the single canonical audit shape "
+                "<repo>/tools/m8/audit/src/main/scala)" % r)
+        if n_module > STATIC_ROOT_MAX:
+            die("more than %d module static roots" % STATIC_ROOT_MAX)
+        if n_audit > AUDIT_ROOT_MAX:
+            die("at most %d canonical audit root is allowed" % AUDIT_ROOT_MAX)
         rr = rn[:m.start()]
         if not rr:
             die("cannot derive a repo root from %r" % r)
@@ -222,8 +248,9 @@ def main():
 
     if sys.argv[3] == "static-roots":
         roots = sys.argv[4:]
-        if not roots or len(roots) > STATIC_ROOT_MAX:
-            die("static-roots requires between 1 and %d roots" % STATIC_ROOT_MAX)
+        if not roots or len(roots) > STATIC_ROOT_TOTAL_MAX:
+            die("static-roots requires between 1 and %d roots"
+                % STATIC_ROOT_TOTAL_MAX)
         repo_root, known = collect_static_roots(roots)
         validate = validate_source_static
     else:
