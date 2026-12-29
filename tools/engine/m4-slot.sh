@@ -244,6 +244,20 @@ if [[ -n "$M8_AUDIT_MODE" ]]; then
   fi
 fi
 
+# M9 coordinator: only a fixed task pair may run the additional synthetic
+# checks, in this slot, while the run-owned fixture and build lock are held.
+[[ ! -v M9_GUARDED_WEB ]] || die 'refusing external M9 output override'
+M9_LINK=0
+if [[ "$SLUG" == M9-* ]]; then
+  for arg in "${SBTARGS[@]}"; do
+    if [[ "$arg" == browser/fastLinkJS || "$arg" == browser/fullLinkJS ]]; then M9_LINK=1; fi
+  done
+  if [[ "$SLUG" == M9-synthetic-* || "$SLUG" == M9-isolated-* ]]; then
+    [[ "$PG_MODE" == pg && ${#SBTARGS[@]} == 2 && "${SBTARGS[0]}" == browser/fullLinkJS && "${SBTARGS[1]}" == server/compile ]] || die 'unexpected M9 driver tasks'
+    SBTARGS+=("server/Test/compile" "export server/Test/fullClasspath")
+  fi
+fi
+
 # --- preflight checks (return nonzero + message; callers decide die vs postlude) --
 check_pin() {
   local f="$PIN_FILE" ino sz sha
@@ -290,6 +304,10 @@ flock -n 8 || die "build lock is BUSY before start — refusing"
 exec 8>&-
 flock -x -w "$LOCK_WAIT_S" 9 || die "could not acquire build lock within ${LOCK_WAIT_S}s"
 check_pin || die "pin re-check after lock acquisition failed"
+if (( M9_LINK )); then
+  source "$ROOT/tools/engine/m9-assets.sh"
+  MOD_DIR[browser]="target/verification/m4-$SLUG/browser-target"
+fi
 
 # --- PG fixture (guarded; NEVER timeout-wrapped) ----------------------------------
 on_exit() {
@@ -327,6 +345,11 @@ snapshot() {
            characterization tools project docs; do
     [[ -d "$r" ]] && roots+=("$r")
   done
+  local -a native=()
+  if [[ "$SLUG" == M9-* ]]; then
+    roots+=(integrations/agent-canvas)
+    native=(-o -name '*.tsx' -o -name '*.patch' -o -name '*.diff' -o -name '*.editpatch.txt')
+  fi
   {
     for f in build.sbt verify dev package.json package-lock.json; do
       [[ -f "$f" && ! -L "$f" ]] && sha256sum "$f"
@@ -335,6 +358,7 @@ snapshot() {
       \( -name '*.scala' -o -name '*.sbt' -o -name '*.sh' -o -name '*.md' \
          -o -name '*.py'  -o -name '*.mjs' -o -name '*.cjs' -o -name '*.js' \
          -o -name '*.ts'  -o -name '*.json' -o -name '*.properties' \
+         "${native[@]}" \
          -o -name '*.html' -o -name '*.css' -o -name '*.conf' \
          -o -name '*.yml' -o -name '*.yaml' -o -name '*.sql' -o -name 'run' \) \
       -not -path '*/target/*'      -not -path '*/node_modules/*' \
@@ -402,7 +426,7 @@ if [[ "$PG_MODE" == no && "$SLUG" == M6-ui-* \
       && ${#SBTARGS[@]} -eq 1 && "${SBTARGS[0]}" == "browser/fastLinkJS" ]]; then
   COMPILER_DIAG=1
   DIAG_ROOT_ARGS=( "$ROOT/browser/src/main/scala/darkforest/browser" )
-elif [[ "$SLUG" == M6-real-* || "$SLUG" == M8-* ]]; then
+elif [[ "$SLUG" == M6-real-* || "$SLUG" == M8-* || "$SLUG" == M9-* ]]; then
   COMPILER_DIAG=1
   DIAG_ROOT_ARGS=( static-roots
     "$ROOT/server/src/main/scala"   "$ROOT/server/src/test/scala"
@@ -495,6 +519,37 @@ if [[ -n "$M8_AUDIT_MODE" ]]; then
   fi
 fi
 
+M9_RC=not-run
+if (( M9_LINK && rc == 0 )); then
+  bundle="$M9_GUARDED_WEB/dist/main.js"
+  [[ -f "$bundle" && -s "$bundle" && "$(realpath -e "$bundle")" == "$bundle" ]] || AUX_FAILED=1
+fi
+if [[ "$SLUG" == M9-synthetic-* && $rc == 0 && $AUX_FAILED == 0 ]]; then
+  driver="$ROOT/tools/m9/synthetic.py"
+  if [[ -f "$driver" && "$(realpath -e "$driver")" == "$driver" ]]; then
+    M9_RC=0
+    python3 -B "$driver" "$EVID" || M9_RC=$?
+  fi
+  if [[ "$M9_RC" != 0 || ! -s "$EVID/synthetic.json" || -L "$EVID/synthetic.json" ]]; then
+    echo 'm4-slot: M9 synthetic gate failed' >&2
+    AUX_FAILED=1
+  fi
+fi
+
+# Explicitly authorized isolated acceptance. A separate, fixed foreground
+# driver and result; never promote the synthetic gate to a live pass.
+if [[ "$SLUG" == M9-isolated-* && $rc == 0 && $AUX_FAILED == 0 ]]; then
+  driver="$ROOT/tools/m9/isolated/run.py"
+  if [[ -f "$driver" && "$(realpath -e "$driver")" == "$driver" ]]; then
+    M9_RC=0
+    python3 -I -B "$driver" "$EVID" || M9_RC=$?
+  fi
+  if [[ "$M9_RC" != 0 || ! -s "$EVID/acceptance.json" || -L "$EVID/acceptance.json" ]]; then
+    echo 'm4-slot: M9 isolated acceptance failed' >&2
+    AUX_FAILED=1
+  fi
+fi
+
 # 1. Drift check (evidence only; bounded sanitized diff).
 snapshot "$EVID/manifest-post.sha256"
 if ! cmp -s "$EVID/manifest-pre.sha256" "$EVID/manifest-post.sha256"; then
@@ -582,6 +637,7 @@ exec 8>&-
 {
   echo "slug=$SLUG mode=$PG_MODE start=$START_UTC end=$END_UTC sbt_rc=$rc"
   echo "aux_failed=$AUX_FAILED postlude_ok=$POSTLUDE_OK"
+  if [[ "$SLUG" == M9-synthetic-* || "$SLUG" == M9-isolated-* ]]; then echo "m9_rc=$M9_RC"; fi
   if [[ -n "$M8_AUDIT_MODE" ]]; then
     echo "m8_audit=$M8_AUDIT_MODE audit_rc=${AUDIT_RC:-not-run}"
   fi

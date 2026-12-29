@@ -139,6 +139,17 @@ final class WsSession private (
     state: Ref[IO, WsSessionState],
     fragment: Ref[IO, Option[(ByteArrayOutputStream, Long)]],
     sessionExpiry: Option[Instant],
+    /** M9 [DF-M9-LIVE-CREATE] plant sockets ONLY: the gateway session revalidation
+     *  (exact current actor + expiry equality) threaded from the upgrade. `None` is the
+     *  frozen behavior — every M1–M4 stack, the demo and the private shadow/serve/readonly
+     *  upgrades construct without it (the readonly OUTBOUND gate is a separate mechanism,
+     *  unchanged). When present, a command NEVER executes on a revoked/invalid session:
+     *  the check runs AFTER the db permit wait and IMMEDIATELY before the effect (M1), or
+     *  BEFORE the frame is delegated to the M3 session (M3 plant — the router-level bound;
+     *  the M3 session's own permit/gates are untouched). The revalidation takes NO db
+     *  permit (its gateway lookup rides its own pool connection) — no permit deadlock.
+     *  ANY failure fails closed. No actor, token or body is ever logged here. */
+    commandRevalidate: Option[IO[Boolean]],
 ):
 
   private val forestId = ForestId(deps.config.forestId)
@@ -263,6 +274,12 @@ final class WsSession private (
                 case p: M3ClientFrame.Plant  => m3.onPlant(p)
                 case s: M3ClientFrame.Status => m3.onStatus(s)
         }
+
+  // M9 [DF-M9-LIVE-CREATE]: the gateway session revalidation for an M3 PLANT is threaded
+  // INSIDE [[M3Session]] (`sessionRevalidate` — after the db permit acquisition, immediately
+  // before the store effect). A router-level recheck here was REMOVED as redundant: it could
+  // only run BEFORE delegation, while the permit-hold point inside M3Session is the exact
+  // fail-closed boundary (the frozen `None` path is byte-identical).
 
   /**
    * Strict M4 decode + dispatch (server/m4-contract.md §3/§6). Decode failures are M1-style
@@ -513,7 +530,11 @@ final class WsSession private (
                             // browser folds immediately instead of keeping stale scoped data
                             // displayed. Negotiated M3 ONLY — no M1/M2 path changes.
                             terminate(CloseCodes.Normal),
-                            terminate(CloseCodes.InternalError))
+                            terminate(CloseCodes.InternalError),
+                            // M9 [DF-M9-LIVE-CREATE]: the gateway session revalidation is
+                            // threaded into the M3 session's permit-held store path (plant
+                            // sockets ONLY; `None` is the frozen composition everywhere else).
+                            commandRevalidate)
                             .map(Some(_))
                         case _ => IO.pure(None)
                 // M4 session ONLY for a negotiated `m2:m3:m4:` client on a stack implementing
@@ -778,8 +799,8 @@ final class WsSession private (
     // released before any socket write (rewrite plan §3). The LAZY liveness gate runs AFTER the
     // permit is held: a termination/expiry racing the permit never spends the author's DB and
     // never emits on a dead session (server/m3-session.md §3).
-    deps.dbPermits.permit.use(_ => withLiveSession(IO.blocking(deps.store.submit(command)))).attempt.flatMap {
-      case Right(None) => IO.unit // closed/expired after the permit: no effect, no frame
+    deps.dbPermits.permit.use(_ => gatedSubmit(command)).attempt.flatMap {
+      case Right(None) => IO.unit // dead/revoked after the permit: no effect, no frame
       case Right(Some(outcome)) =>
         emit(resultFrame(commandId, command.conversationId.value, outcome)) *>
           deps.changeSignal.update(_ + 1L) // wake every connection's poller immediately
@@ -788,6 +809,27 @@ final class WsSession private (
           emit(ServerFrame.Refuse(RefusalCode.BadRequest)) *> terminate(CloseCodes.ProtocolError)
       case Left(err) =>
         logError("submit", err) *> terminate(CloseCodes.InternalError)
+    }
+
+  /**
+   * Permit-held effect gate: the local liveness gate, then (M9 plant sockets ONLY) the
+   * gateway session revalidation — AFTER the permit wait and IMMEDIATELY before the effect.
+   * A revoked/invalid session NEVER executes the command (no effect, no frame); the socket
+   * is cut once (terminate takes NO permit — no deadlock; the OUTBOUND gate is a separate
+   * M8 mechanism, untouched). ANY revalidation failure fails closed. The frozen `None`
+   * path is byte-identical to the historical liveness-gated blocking submit.
+   */
+  private def gatedSubmit(command: Command): IO[Option[CommandOutcome]] =
+    sessionLiveGate.flatMap {
+      case false => IO.pure(None)
+      case true =>
+        commandRevalidate match
+          case None => IO.blocking(deps.store.submit(command)).map(Some(_))
+          case Some(revalidate) =>
+            revalidate.attempt.map(_.getOrElse(false)).flatMap {
+              case false => terminate(CloseCodes.Normal).as(None)
+              case true  => IO.blocking(deps.store.submit(command)).map(Some(_))
+            }
     }
 
   /**
@@ -917,13 +959,19 @@ final class WsSession private (
   // ------------------------------------------------------------------ logging (no untrusted payloads)
 
   private def logClose(reason: String): IO[Unit] =
-    IO(Console.err.println(s"[darkforest ws] conn=$connId actor=${actor.value} close=$reason"))
+    IO(Console.err.println(s"[darkforest ws] conn=$connId actor=$logActor close=$reason"))
 
   private def logRejection(reason: String): IO[Unit] =
-    IO(Console.err.println(s"[darkforest ws] conn=$connId actor=${actor.value} reject=$reason"))
+    IO(Console.err.println(s"[darkforest ws] conn=$connId actor=$logActor reject=$reason"))
 
   private def logError(where: String, err: Throwable): IO[Unit] =
-    IO(Console.err.println(s"[darkforest ws] conn=$connId actor=${actor.value} $where failed: ${err.getClass.getSimpleName}"))
+    IO(Console.err.println(s"[darkforest ws] conn=$connId actor=$logActor $where failed: ${err.getClass.getSimpleName}"))
+
+  /** M9 private-path logging discipline (plant mode ONLY): the session actor is NEVER
+   *  rendered — no user data in logs on the M9 path; every other stack (M1–M4 synthetic,
+   *  demo, private shadow/serve/readonly) keeps the frozen format byte-identical. */
+  private def logActor: String =
+    if deps.privateRuntime.exists(_.mode == PrivateMode.Plant) then "<redacted>" else actor.value
 
 object WsSession:
 
@@ -945,12 +993,17 @@ object WsSession:
       deps: ServerDeps,
       bucket: TokenBucket,
       sessionExpiry: Option[Instant] = None,
+      // M9 [DF-M9-LIVE-CREATE]: the gateway session revalidation is threaded ONLY into
+      // plant-socket upgrades (ServerApp passes it there); EVERY other construction site
+      // keeps the frozen `None` composition byte-identical.
+      commandRevalidate: Option[IO[Boolean]] = None,
   ): IO[WsSession] =
     for
       outbound <- OutboundBuffer.create(WsLimits.OutboundQueueDepth)
       state <- Ref.of[IO, WsSessionState](WsSessionState(helloed = false, subs = Map.empty, closed = false, m2 = None, m3 = None, m4 = None))
       fragment <- Ref.of[IO, Option[(ByteArrayOutputStream, Long)]](None)
-    yield new WsSession(connId, actor, deps, outbound, bucket, state, fragment, sessionExpiry)
+    yield new WsSession(connId, actor, deps, outbound, bucket, state, fragment, sessionExpiry,
+      commandRevalidate)
 
 object CloseCodes:
   val Normal: Int = 1000

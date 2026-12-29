@@ -229,7 +229,7 @@ function requireLoopbackOrigin(origin, what) {
  *  transmitted to any other origin) and NEVER recorded anywhere. */
 async function bundleProvenance(server, cookie) {
   requireLoopbackOrigin(server.origin, "server.origin");
-  const localSha = sha256(await fs.promises.readFile(path.resolve("browser/web/dist/main.js")));
+  const localSha = sha256(await fs.promises.readFile(path.resolve(process.env.M9_GUARDED_WEB || "browser/web", "dist/main.js")));
   let servedSha = null;
   let bytes = 0;
   let status = null;

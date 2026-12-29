@@ -196,6 +196,25 @@ private[server] object M2Records:
     math.max(0, math.min(M2Session.MaxOverscanRows,
       (M2Session.MaxWindowReadRows - (params.before + params.after + 1)) / 2))
 
+  /** M9 [DF-M9-LIVE-CREATE]: the OWN-claim-facts predicate for a Run record — the node's
+   *  conversation is EXACTLY a canonical canvas conversation (`canvas:<canonical lowercase
+   *  uuid>` — the same definition [[darkforest.core.Creation.validateUuid]] uses) AND the
+   *  store-provided claim facts are PRESENT (owned, or a non-zero revision). The frozen core
+   *  default for Run rows (Unowned/0) is NOT "present": synthetic/legacy stacks keep the
+   *  frozen no-badge wire byte-identically. Never a root fact — the caller maps the node's
+   *  OWN [[darkforest.core.WindowNode.owner]]/`claimRev`. */
+  def ownClaimFactsPresent(node: darkforest.core.WindowNode): Boolean =
+    (node.owner != Ownership.Unowned || node.claimRev != 0L) &&
+      isCanonicalCanvasConversation(node.conversationId)
+
+  /** M9: EXACT canonical canvas conversation id check (prefix + canonical lowercase UUID
+   *  suffix, nothing more). */
+  def isCanonicalCanvasConversation(conversationId: darkforest.core.ConversationId): Boolean =
+    val value = conversationId.value
+    value.startsWith(darkforest.core.Creation.CanonicalPrefix) &&
+      darkforest.core.ingest.Validate.isCanonicalUuid(
+        value.drop(darkforest.core.Creation.CanonicalPrefixLength))
+
   /** The extended request for ONE bounded read (geometry + overscan in a single snapshot). */
   def extendedParams(params: M2WindowParams): M2WindowParams =
     val extra = overscanRows(params)
@@ -255,6 +274,20 @@ private[server] object M2Records:
       aggregateActivity = if aggregate then Some(clampToInt(node.latestActivity)) else None,
       claim =
         if node.kind == NodeKind.Root && !aggregate then
+          Some(ClaimBadge(
+            owner = node.owner match
+              case Ownership.Owned(by) => Some(by.value)
+              case Ownership.Unowned   => None,
+            claimRev = WsSession.counterOf(node.claimRev),
+          ))
+        else if !aggregate && M2Records.ownClaimFactsPresent(node) then
+          // M9 [DF-M9-LIVE-CREATE]: a REAL Run node whose conversation is EXACTLY a canonical
+          // canvas conversation carries its OWN store-provided claim facts when PRESENT —
+          // the badge is the node's OWN owner/revision, NEVER the root's (no root fallback),
+          // and M2Diff's per-node claim diff ships the updates keyed by the node id. An
+          // UNCLAIMED canonical Run node (Unowned/0 — the frozen core default for Run rows)
+          // keeps the frozen no-badge wire byte-identically, so every synthetic/legacy stack
+          // is unchanged; only store-provided non-default facts become visible.
           Some(ClaimBadge(
             owner = node.owner match
               case Ownership.Owned(by) => Some(by.value)

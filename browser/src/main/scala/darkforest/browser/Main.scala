@@ -66,9 +66,18 @@ object Mounts:
    * gates on `clientId.startsWith("m2:")` and the e2e/scale harnesses seed
    * their OWN raw clientIds, so the longer `m2:m3:m4:` prefix keeps every
    * existing assertion green while earning the M4 read extensions.
+   *
+   * M9 lane [DF-M9-LIVE-CREATE]: on a DECLARED private surface
+   * (`data-m9-plant="true"`, never simultaneous with `data-readonly`) the
+   * `m4` segment is DROPPED — the client negotiates `m2:m3:` ONLY, so no
+   * `m4.capabilities` announcement and NO `m4.*` frame can ride the M9
+   * connection. The M9 flow rides the EXISTING M3 creation family and the
+   * standard M1 claims. Every undeclared surface (demo shell, synthetic
+   * dev/test stack, frozen private/readonly runtimes) keeps the frozen
+   * `m2:m3:m4:` prefix byte-identically.
    */
-  private def newClientId(): String =
-    "m2:m3:m4:client-" + Random.alphanumeric.take(12).mkString
+  private def newClientId(declaredM9: Boolean): String =
+    M9PlantSurface.clientIdPrefix(declaredM9) + "client-" + Random.alphanumeric.take(12).mkString
 
   @JSExportTopLevel("mount")
   def mount(root: dom.html.Div): Unit =
@@ -253,7 +262,9 @@ object Mounts:
       if js.isUndefined(w.__dfMountCount) || w.__dfMountCount == null then 0.0
       else w.__dfMountCount.asInstanceOf[Double]
     w.__dfMountCount = prev + 1.0
-    connection.connect(newClientId())
+    // M9 lane: the declaration is read EXACTLY ONCE before connect — the
+    // hello prefix carries (or drops) the `m4` segment accordingly.
+    connection.connect(newClientId(M9PlantSurface.fromRoot(root)))
 
   /**
    * The DEMO SWITCH (server/m5-demo.md §4.4): store the chosen account (tab-scoped

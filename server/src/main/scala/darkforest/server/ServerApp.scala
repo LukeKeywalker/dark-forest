@@ -322,18 +322,29 @@ object ServerApp:
                 receive = frames => frames.evalMap(_ => IO.unit),
               )
           case Some((actorName, expiry)) =>
-            // M8 D4: the revocation revalidation callback is wired in the READONLY live
-            // mode ONLY — shadow/serve keep the frozen None composition. A FRESH lookup
-            // (IO.defer) against the EXTERNAL gateway on the SAME upgrade request runs at
-            // EVERY gated outbound dequeue (the keepalive Ping rides the SAME takeOutbound
-            // buffer, so an idle socket is re-checked every keepalive cadence too — NO
-            // extra timer). Valid ONLY for the STRICTLY SAME actor AND MANDATORY EXPIRY
-            // EQUALITY with the value attached at upgrade (a rotated/revoked/missing row
-            // breaks it; the resolver enforces expiry + revocation SQL-side and re-checks
-            // expiry app-side). ANY error fails closed (false => one sequential cut: the
-            // terminal refusal + the session cut — no authenticated data is released).
+            // M8 D4 + M9 [DF-M9-LIVE-CREATE]: the revocation revalidation callback is wired
+            // in the READONLY and PLANT live modes ONLY — shadow/serve keep the frozen None
+            // composition. A FRESH lookup (IO.defer) against the EXTERNAL gateway on the
+            // SAME upgrade request runs at EVERY gated outbound dequeue (the keepalive Ping
+            // rides the SAME takeOutbound buffer, so an idle socket is re-checked every
+            // keepalive cadence too — NO extra timer). Valid ONLY for the STRICTLY SAME
+            // actor AND MANDATORY EXPIRY EQUALITY with the value attached at upgrade (a
+            // rotated/revoked/missing row breaks it; the resolver enforces expiry +
+            // revocation SQL-side and re-checks expiry app-side). ANY error fails closed
+            // (false => one sequential cut: the terminal refusal + the session cut — no
+            // authenticated data is released).
+            // M9: plant sockets thread the SAME callback into WsSession as well
+            // (`commandRevalidate`): a revoked socket NEVER executes a command even before
+            // any outbound frame — the command path rechecks AFTER the permit wait,
+            // IMMEDIATELY before the effect (the revalidation takes NO db permit — its
+            // gateway lookup rides its own pool connection; no permit deadlock).
+            // NOTE: plant resolves through the SAME plain gateway resolver as shadow/serve
+            // (the mirror-bound variant is READONLY-only) — the revalidation is the
+            // actor+expiry equality cut, nothing mirror-specific. M8 readonly keeps its
+            // frozen OUTBOUND-only composition (no commandRevalidate).
             deps.privateRuntime match
-              case Some(runtime) if runtime.mode == PrivateMode.Readonly =>
+              case Some(runtime)
+                  if runtime.mode == PrivateMode.Readonly || runtime.mode == PrivateMode.Plant =>
                 val revalidate: IO[Boolean] = IO.defer {
                   privateSessionPair(req, deps).flatMap {
                     case None => IO.pure(false)
@@ -341,7 +352,11 @@ object ServerApp:
                       IO.pure(revalidatedActor == actorName && revalidatedExpiry == expiry)
                   }.handleError(_ => false)
                 }
-                authenticatedUpgrade(wb, deps, ActorId(actorName), Some(expiry), Some(revalidate))
+                if runtime.mode == PrivateMode.Plant then
+                  authenticatedUpgrade(wb, deps, ActorId(actorName), Some(expiry),
+                    Some(revalidate), commandRevalidate = Some(revalidate))
+                else
+                  authenticatedUpgrade(wb, deps, ActorId(actorName), Some(expiry), Some(revalidate))
               case _ =>
                 authenticatedUpgrade(wb, deps, ActorId(actorName), Some(expiry))
         }
@@ -350,9 +365,12 @@ object ServerApp:
    * Index: authenticated => the index asset (404 => honest 503); unauthenticated => 401.
    * M8 D2: in the `readonly` live mode the authenticated index is served WITH the injected
    * trusted bootstrap attributes (data-readonly / data-canvas-origin; fail closed — see
-   * [[privateReadonlyIndex]]); EVERY other mode keeps the frozen asset behavior
-   * byte-identical. The SAME handler covers `/dark-forest` and `/dark-forest/` (empty path
-   * segments are filtered before routing, so both collapse here — NO alias).
+   * [[privateReadonlyIndex]]). M9 [DF-M9-LIVE-CREATE]: the `plant` mode serves the SAME
+   * authenticated root index WITH the plant bootstrap attributes (data-m9-plant /
+   * data-canvas-origin; fail closed — see [[privatePlantIndex]]); EVERY other mode keeps
+   * the frozen asset behavior byte-identical. The SAME handler covers `/dark-forest` and
+   * `/dark-forest/` (empty path segments are filtered before routing, so both collapse
+   * here — NO alias).
    */
   private def privateIndex(req: Request[IO], deps: ServerDeps): IO[Response[IO]] =
     privateSessionPair(req, deps).flatMap {
@@ -361,6 +379,8 @@ object ServerApp:
         deps.privateRuntime match
           case Some(runtime) if runtime.mode == PrivateMode.Readonly =>
             privateReadonlyIndex(deps, runtime)
+          case Some(runtime) if runtime.mode == PrivateMode.Plant =>
+            privatePlantIndex(deps, runtime)
           case _ =>
             assetResponse(List("index.html"), deps).flatMap { response =>
               if response.status == Status.NotFound then
@@ -373,7 +393,8 @@ object ServerApp:
   /**
    * Assets are private too: unauthenticated => 401 (no disclosure of ANY asset, ever).
    * M8 D2: the readonly index is ALSO injected when requested by its explicit asset path
-   * (`/dark-forest/index.html`) — the SAME injection surface, NO alias route.
+   * (`/dark-forest/index.html`) — the SAME injection surface, NO alias route. M9: the
+   * plant index gets the SAME treatment at the SAME two surfaces ONLY — NO other path.
    */
   private def privateAssetResponse(segments: List[String], req: Request[IO], deps: ServerDeps): IO[Response[IO]] =
     privateSessionPair(req, deps).flatMap {
@@ -383,6 +404,9 @@ object ServerApp:
           case Some(runtime)
             if runtime.mode == PrivateMode.Readonly && segments == List("index.html") =>
             privateReadonlyIndex(deps, runtime)
+          case Some(runtime)
+            if runtime.mode == PrivateMode.Plant && segments == List("index.html") =>
+            privatePlantIndex(deps, runtime)
           case _ => assetResponse(segments, deps)
     }
 
@@ -420,6 +444,43 @@ object ServerApp:
   private val readonlyIndexRefused: Response[IO] =
     json(Status.ServiceUnavailable,
       ujson.Obj("error" -> ujson.Str("readonlyIndexRefused")).render())
+
+  /**
+   * M9 [DF-M9-LIVE-CREATE] plant index delivery: the EXACT [[privateReadonlyIndex]]
+   * discipline (same strict mount marker, same fail-closed 503, same header set) but the
+   * injected bootstrap attributes are `data-m9-plant="true"` + `data-canvas-origin`
+   * (NOT data-readonly). Reached ONLY from the authenticated private plant index surfaces
+   * (`/dark-forest`, `/dark-forest/` and the explicit `/dark-forest/index.html` asset;
+   * NO other path, NO alias route). The canvas origin is the runtime's injected trusted
+   * authority ([[PrivateRuntime.canvasOrigin]]); ANY anomaly fails closed with the closed
+   * 503 body (NO raw asset, NO partial injection, NO origin echo).
+   */
+  private def privatePlantIndex(deps: ServerDeps, runtime: PrivateRuntime): IO[Response[IO]] =
+    (runtime.canvasOrigin, deps.config.assetRoot) match
+      case (Some(origin), Some(root)) =>
+        AssetServer.resolve(root, List("index.html")) match
+          case None => IO.pure(plantIndexRefused)
+          case Some(path) =>
+            IO.blocking(Files.readAllBytes(path)).attempt.flatMap {
+              case Left(_) => IO.pure(plantIndexRefused)
+              case Right(bytes) =>
+                PrivateReadonlyIndex.renderPlant(bytes, origin.origin) match
+                  case None => IO.pure(plantIndexRefused)
+                  case Some(html) =>
+                    IO.pure(Response[IO](Status.Ok)
+                      .withEntity(html)
+                      .withHeaders(Headers(
+                        `Content-Type`(org.http4s.MediaType.text.html),
+                        Header.Raw(CIString("X-Content-Type-Options"), "nosniff"),
+                        Header.Raw(CIString("X-Frame-Options"), "DENY"),
+                        Header.Raw(CIString("Cache-Control"), "no-store"),
+                      )))
+            }
+      case _ => IO.pure(plantIndexRefused)
+
+  private val plantIndexRefused: Response[IO] =
+    json(Status.ServiceUnavailable,
+      ujson.Obj("error" -> ujson.Str("plantIndexRefused")).render())
 
   // M5-D2: `PrivateOriginRejection` is a TOP-LEVEL enum in OriginGuard.scala (not nested in
   // `object OriginGuard`) — the reference must match the declaration.
@@ -722,15 +783,21 @@ object ServerApp:
       deps: ServerDeps,
       actor: ActorId,
       sessionExpiry: Option[java.time.Instant],
-      // M8 D3: the optional revocation revalidation callback (private readonly upgrade
-      // ONLY). `None` reproduces the FROZEN composition BYTE-FOR-BYTE — every M1–M4
-      // stack and the demo upgrade pass None and are untouched.
+      // M8 D3: the optional OUTBOUND revocation revalidation callback (private readonly
+      // upgrades; M9 plant too). `None` reproduces the FROZEN composition BYTE-FOR-BYTE —
+      // every M1–M4 stack, the demo upgrade and the private shadow/serve upgrades pass
+      // None and are untouched.
       revalidate: Option[IO[Boolean]] = None,
+      // M9 [DF-M9-LIVE-CREATE]: the SAME callback threaded into WsSession's COMMAND path
+      // (plant sockets ONLY): a revoked socket never executes a command even before any
+      // outbound frame. `None` (every other upgrade) is the frozen behavior.
+      commandRevalidate: Option[IO[Boolean]] = None,
   ): IO[Response[IO]] =
     for
       connId <- IO(java.util.UUID.randomUUID().toString)
       bucket <- TokenBucket.wsFrameBucket
-      session <- WsSession.create(connId, actor, deps, bucket, sessionExpiry)
+      session <- WsSession.create(connId, actor, deps, bucket, sessionExpiry,
+        commandRevalidate)
       // The send stream ALSO carries the bounded RFC6455 idle keepalive (ONE real Ping per
       // `m2WsKeepAliveMs`): an idle-but-healthy socket stays below the transport idle expiry
       // (http4s Ember applies its OWN idleTimeout to WebSocket connections). `concurrently`
@@ -749,7 +816,7 @@ object ServerApp:
    *
    *  - `revalidate = None`: the FROZEN composition BYTE-FOR-BYTE (every M1–M4 stack, the
    *    demo upgrade AND the private shadow/serve upgrades).
-   *  - `Some(rawCheck)` (private READONLY ONLY): the revocation gate —
+   *  - `Some(rawCheck)` (private READONLY and M9 PLANT upgrades ONLY): the revocation gate —
    *    (1) EVERY outbound frame passes `rawCheck` BEFORE release, INCLUDING the keepalive
    *    Ping (`WsSession.keepAliveStream` enqueues it into the SAME takeOutbound buffer
    *    every keepalive cadence — an idle socket is therefore re-checked periodically
@@ -936,6 +1003,9 @@ object WsLimits:
  * bootstrap attributes are inserted immediately after it:
  *   data-readonly="true"
  *   data-canvas-origin="<the configured trusted canvas authority>"
+ * M9 [DF-M9-LIVE-CREATE]: the plant index reuses the SAME strict renderer with the plant
+ * attribute set (`data-m9-plant="true"` + `data-canvas-origin`, NOT data-readonly) —
+ * [[renderPlant]]. The readonly path itself is UNCHANGED (byte-identical output).
  * ANY other shape fails closed (`None` => the caller answers the closed 503): missing
  * marker, duplicate markers, malformed UTF-8. The origin value is grammar-validated
  * upstream ([[PrivateAuthority]]) and minimally attribute-escaped here (defense in
@@ -950,6 +1020,12 @@ object PrivateReadonlyIndex:
   // (NO backslash) — the spec tests this EXACT markup.
   private val MountMarker = "<div id=\"dark-forest-root\""
 
+  /** The M8 readonly mount attribute (byte-identical to the historical injection). */
+  private val ReadonlyModeAttribute = " data-readonly=\"true\""
+
+  /** M9 plant mount attribute (NOT data-readonly). */
+  private val PlantModeAttribute = " data-m9-plant=\"true\""
+
   /** D3: the readonly mount prefix — relative `./asset` references are rewritten to
    *  ABSOLUTE /dark-forest/ paths so the bare `/dark-forest` index is fully usable. */
   private val MountPrefix = "/dark-forest/"
@@ -957,17 +1033,36 @@ object PrivateReadonlyIndex:
   /** Bounded strict UTF-8 decode + injection + asset absolutization; `None` on ANY
    *  anomaly (fail closed). */
   def render(bytes: Array[Byte], canvasOrigin: String): Option[String] =
-    decodeStrictUtf8(bytes).flatMap(html => inject(html, canvasOrigin).map(absolutizeAssetPaths))
+    renderWith(bytes, canvasOrigin, ReadonlyModeAttribute)
+
+  /** M9 plant variant: the SAME strict discipline, plant attribute set only. */
+  def renderPlant(bytes: Array[Byte], canvasOrigin: String): Option[String] =
+    renderWith(bytes, canvasOrigin, PlantModeAttribute)
+
+  private def renderWith(
+      bytes: Array[Byte],
+      canvasOrigin: String,
+      modeAttribute: String,
+  ): Option[String] =
+    decodeStrictUtf8(bytes)
+      .flatMap(html => inject(html, canvasOrigin, modeAttribute).map(absolutizeAssetPaths))
 
   /** Inject after the EXACTLY-ONCE mount marker; `None` when absent or duplicated. */
   def inject(html: String, canvasOrigin: String): Option[String] =
+    inject(html, canvasOrigin, ReadonlyModeAttribute)
+
+  private def inject(
+      html: String,
+      canvasOrigin: String,
+      modeAttribute: String,
+  ): Option[String] =
     val first = html.indexOf(MountMarker)
     if first < 0 then None
     else if html.indexOf(MountMarker, first + MountMarker.length) >= 0 then None
     else
       val insertAt = first + MountMarker.length
       val attributes =
-        " data-readonly=\"true\" data-canvas-origin=\"" + escapeAttribute(canvasOrigin) + "\""
+        modeAttribute + " data-canvas-origin=\"" + escapeAttribute(canvasOrigin) + "\""
       Some(html.substring(0, insertAt) + attributes + html.substring(insertAt))
 
   /**

@@ -1,6 +1,10 @@
 # <a id="darkforest"></a>![DarkForest](docs/images/darkforest-heading.svg)
 
-The `scala-rewrite` branch includes a Scala.js forest built with Laminar and WebGL, a Scala WebSocket server and PostgreSQL. There are two ways to try it.
+The `scala-rewrite` branch includes a Scala.js forest built with Laminar and WebGL, a Scala WebSocket server and PostgreSQL.
+
+**[M9 live creation](docs/milestones/m9-live-create.md)** passed [isolated two-user acceptance](docs/milestones/m9-active-lanes-2u.md) with a real Agent Server, Canvas conversation controls and a fixed-response model. New conversations belong to their creators until explicitly released. Teammates can still read them. The Abacus preview remains on M8 while the [M9 deployment steps](docs/milestones/m9-live-create.md#source-and-operator-handoff) are pending.
+
+There are two ways to try the forest today.
 
 - **[Live read-only forest (M8)](docs/m8-live-read-only-forest.md)** mirrors an authorized Agent Canvas tree into a separate persistent database. Browse the hierarchy and select **Open conversation** to continue in Canvas under your existing permissions. The mirror stores lifecycle metadata and parent links. Messages stay in Canvas. Creating, claiming, archiving and deleting real conversations are disabled in this view.
 - **[Local demo](#run-the-scala-demo)** uses synthetic users and conversations in a disposable database. Try collaborative claims in two browser profiles. A claim stays with its owner until they explicitly release it. Teammates retain read access.

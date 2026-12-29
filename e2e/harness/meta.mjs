@@ -4,6 +4,7 @@ import path from "node:path";
 import { writeMeta } from "./report.mjs";
 
 const [, , repoRoot, runDir, commit, dirty, seed, pwVersion, chromium, casesArg] = process.argv;
+const web = process.env.M9_GUARDED_WEB || path.join(repoRoot, "browser/web");
 writeMeta(runDir, {
   suite: "darkforest-m1-e2e",
   commit,
@@ -15,8 +16,8 @@ writeMeta(runDir, {
   playwright: pwVersion,
   chromium,
   postgres: "postgres:16-alpine (run-owned disposable via tools/engine/pg-lifecycle.sh)",
-  assetRoot: path.join(repoRoot, "browser/web"),
-  bundle: path.join(repoRoot, "browser/web/dist/main.js"),
+  assetRoot: web,
+  bundle: path.join(web, "dist/main.js"),
   classpathFile: path.join(runDir, "server-classpath.raw"),
   syntheticOnly: true,
 });

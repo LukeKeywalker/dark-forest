@@ -50,16 +50,24 @@ import scala.concurrent.duration.FiniteDuration
  *    IdP/gateway integration is STILL REQUIRED before rollout (rewrite plan §7 open
  *    decision; the table interface is a documented contract, NOT provisioned here) —
  *    nothing in this runtime authorizes operational activation.
- *  - NO Canvas adapter/worker and NO Plant/Manage/Explain jobs: the store fence below does
- *    not implement those algebras, so the capability negotiation can never announce them
- *    and their wire frames are protocol violations (WsSession router, unchanged).
+ *  - NO Canvas adapter/worker and NO Plant/Manage/Explain jobs in `shadow`/`serve`/
+ *    `readonly`: the store fence below does not implement those algebras, so the capability
+ *    negotiation can never announce them and their wire frames are protocol violations
+ *    (WsSession router, unchanged).
+ *  - M9 [DF-M9-LIVE-CREATE]: `PrivateMode.Plant` exists ONLY as INTERNAL wiring for the
+ *    sibling M9 entry point (darkforest/m9, package darkforest.server — M9Main owns the
+ *    plant worker bootstrap, the live canvas adapter and the PG session binding). THIS
+ *    entry point never produces it (no env value) and REFUSES it even if a plant config is
+ *    copied/constructed directly — fail closed, no partial startup. `shadow`/`serve`/
+ *    `readonly`, the demo and every frozen M1–M4 route are UNCHANGED.
  *  - REAL migrations only (`PgIntegration.bootstrapPrivate` — NO seed; forest data comes
  *    from the authorized rehearsal/production import).
  *  - `DF_PRIVATE_MODE` (default `shadow`) rejects ALL mutations at the actual store
  *    boundary — claims, releases AND ingest — even with a bearer present. The optional
  *    explicit `serve` mode permits claims/releases ONLY through the authorized user's
  *    original store policy, and authenticated ingest ONLY if `/run/secrets/ingest_token`
- *    is privately mounted. No worker runs in EITHER mode; no leases/auto-release exist.
+ *    is privately mounted. NO worker runs in ANY mode of this entry point. No leases/
+ *    auto-release exist.
  *  - M8 [M8-LIVE-READ-ONLY-FOREST] adds the explicit `readonly` mode (lane D): the TRUE
  *    read-only LIVE mode — the EXACT shadow write semantics are PRESERVED (claims,
  *    releases and every other user mutation are refused at the store boundary with ZERO
@@ -100,11 +108,12 @@ object PrivateMain extends IOApp:
           // Secret phase: STRICT/missing fail; the values are NEVER printed or logged.
           // shadow NEVER reads the ingest secret (strictly fewer secret accesses); serve
           // and the M8 readonly live mode read it ONLY if privately mounted (absent =>
-          // None => ingest always 401).
+          // None => ingest always 401). The Plant arm below is defensive ONLY (this entry
+          // point refuses plant before any secret is read).
           val prepared: IO[ExitCode] = for
             password <- PrivateSecrets.readRequired(config.pgPasswordPath)
             ingestToken <- config.mode match
-              case PrivateMode.Shadow => IO.pure(None)
+              case PrivateMode.Shadow | PrivateMode.Plant => IO.pure(None)
               // serve AND the M8 readonly live mode read the ingest secret OPTIONALALLY
               // (absent => None => ingest always 401; present-but-broken => failure).
               case PrivateMode.Serve | PrivateMode.Readonly =>
@@ -120,6 +129,11 @@ object PrivateMain extends IOApp:
             case error: PrivateSecretError =>
               IO(Console.err.println(s"[darkforest] private secret error: ${error.getMessage}")) *>
                 IO.pure(ExitCode.Error)
+            // M9: the plant refusal message is a CLOSED fixed constant (never environment
+            // detail, payloads or identifiers), so it may be printed.
+            case error: PrivatePlantError =>
+              IO(Console.err.println(s"[darkforest] private plant error: ${error.getMessage}")) *>
+                IO.pure(ExitCode.Error)
             case error =>
               IO(Console.err.println(
                 s"[darkforest] private startup failed: ${error.getClass.getSimpleName}")) *>
@@ -131,6 +145,11 @@ object PrivateMain extends IOApp:
    * store bootstrap => fence + read-only session resolver => reads => hub/permits/signal =>
    * Ember bind. Reverse release order: sockets/hub => store => pool. NO CanvasAdapter, NO
    * CreationWorker, NO M4Worker are ever acquired here (server/m5-private.md §5).
+   *
+   * M9 [DF-M9-LIVE-CREATE]: `PrivateMode.Plant` is INTERNAL wiring for the sibling M9 entry
+   * point ONLY — this entry point REFUSES it (fail closed) before any resource is acquired,
+   * even if a plant config is copied/constructed directly. The M4Worker is NEVER acquired
+   * in ANY private mode.
    *
    * M8 D2: `shadow`/`serve` bootstrap via the real-migrations NO-seed factory
    * ([[PgIntegration.bootstrapPrivate]]); the `readonly` live mode instead wires the M8 MIRROR
@@ -149,7 +168,15 @@ object PrivateMain extends IOApp:
       ingestToken: Option[String],
   ): Resource[IO, Int] =
     val serverConfig = config.toServerConfig(password, ingestToken)
+    // M9: this entry point NEVER runs the plant family — `PrivateMode.Plant` is INTERNAL
+    // wiring for the sibling M9 entry point. A plant config — even a copied/constructed
+    // one — is REFUSED here, fail closed, BEFORE any resource is acquired.
+    val modeGate: Resource[IO, Unit] =
+      if config.mode == PrivateMode.Plant then
+        Resource.eval(IO.raiseError(new PrivatePlantError(PrivatePlantError.Refused)))
+      else Resource.pure(())
     for
+      _ <- modeGate
       pool <- JdbcPool.make(serverConfig.dbConcurrency, serverConfig.pgUrl,
         serverConfig.pgUser, serverConfig.pgPassword)
       // M8 D2: readonly => the MIRROR store (workspace-bounded, NO seed); shadow/serve =>
@@ -157,6 +184,8 @@ object PrivateMain extends IOApp:
       store <- Resource.make(mirrorBootstrap(config, serverConfig))(s => IO.blocking(s.close()))
       // The write fence sits AT THE ACTUAL STORE BOUNDARY: reads delegate, mutations are
       // mode-gated, the Plant/Manage/Explain algebras are absent by construction.
+      // (Plant mode is refused above — this fence never sees it; its defensive Plant arms
+      // keep it fail closed for that mode regardless.)
       fenced = new PrivateStoreFence(store, Some(store), config.mode)
       // M5-D2: sessions resolve ONLY from the EXTERNAL gateway table (read-only digests);
       // the synthetic df_server_test_sessions table is NEVER consulted here.
@@ -276,6 +305,8 @@ object PrivateMain extends IOApp:
         "serve — claims/release ONLY via the original store policy; tokened ingest ONLY if the private ingest secret is mounted; NO worker"
       case PrivateMode.Readonly =>
         "readonly (M8 live read-only) — ALL user mutations refused at the store boundary (shadow write semantics preserved); separately authenticated mirror ingest ONLY if the private ingest secret is mounted; NO worker"
+      // Unreachable: allResources refuses plant before the banner is ever printed.
+      case PrivateMode.Plant => "plant (refused by this entry point)"
     s"""[darkforest] private runtime listening on ${config.bindHost}:$port (container-internal; the host publishes loopback-only)
        |  mode:       $modeStatus
        |  forest:     ${config.forestId}
@@ -320,17 +351,21 @@ final class PrivateReadonlyReads(underlying: ForestReads) extends ForestReads:
 // ------------------------------------------------------------------ mode + authority
 
 /**
- * The three explicit runtime modes (server/m5-private.md §2 + M8 lane D). `shadow` is the
- * fail-closed default. `serve` follows the original store policy for claims/releases.
- * M8 [M8-LIVE-READ-ONLY-FOREST] adds `readonly`: the TRUE read-only LIVE mode — the EXACT
- * shadow WRITE semantics (every user mutation refused with ZERO durable effect) PRESERVED,
- * plus mirror ingest permitted ONLY through the separately authenticated producer gate and
- * ONLY with the privately mounted ingest token. No worker exists in ANY mode.
+ * The explicit runtime modes (server/m5-private.md §2 + M8 lane D + M9 [DF-M9-LIVE-CREATE]).
+ * `shadow` is the fail-closed default. `serve` follows the original store policy for
+ * claims/releases. M8 [M8-LIVE-READ-ONLY-FOREST] adds `readonly`: the TRUE read-only LIVE
+ * mode — the EXACT shadow WRITE semantics (every user mutation refused with ZERO durable
+ * effect) PRESERVED, plus mirror ingest permitted ONLY through the separately authenticated
+ * producer gate and ONLY with the privately mounted ingest token. M9 [DF-M9-LIVE-CREATE]
+ * adds `Plant` as INTERNAL wiring ONLY for the sibling M9 entry point (darkforest/m9):
+ * [[PrivateConfig.fromEnv]] NEVER produces it and this entry point REFUSES it (fail
+ * closed). NO worker runs in ANY mode of this entry point.
  */
 enum PrivateMode:
   case Shadow
   case Serve
   case Readonly
+  case Plant
 
 /**
  * The exact configured private HTTPS authority. `parse` is STRICT: `https://host[:port]`
@@ -621,7 +656,9 @@ object PrivateConfig:
                     "DF_PRIVATE_ORIGIN")
       case _ => Right(None)
 
-  /** ABSENT (or blank) = `shadow` (the fail-closed default); exactly `shadow`/`serve`/`readonly`. */
+  /** ABSENT (or blank) = `shadow` (the fail-closed default); exactly `shadow`/`serve`/`readonly`.
+   *  (M9: `plant` is INTERNAL wiring for the sibling entry point — it is NEVER an accepted
+   *  env value here; an unknown value is refused.) */
   private def parseMode(raw: Option[String]): Either[String, PrivateMode] =
     raw.map(_.trim).filter(_.nonEmpty) match
       case None => Right(PrivateMode.Shadow)
@@ -770,6 +807,8 @@ final class PrivateWriteRefused(message: String) extends RuntimeException(messag
  *  - DOES NOT implement `CreationStore`, `ManagementStore` or `ExplanationStore`: Plant /
  *    Manage / Explain can never be negotiated, announced or dispatched (the WsSession router
  *    treats their frames as protocol violations), and NO worker exists in this runtime.
+ *    (M9: the plant family is wired by the sibling M9 entry point's own fence — this fence
+ *    never sees that mode; its Plant arms are defensive fail-closed duplicates.)
  *
  * `close()` is a deliberate no-op: the fence never OWNS the wrapped store — the bootstrap
  * Resource finalizer closes it exactly once (single-owner semantics preserved).
@@ -787,8 +826,10 @@ final class PrivateStoreFence(
 
   def lookup(actor: ActorId, conversationId: ConversationId): Option[ConversationState] =
     mode match
-      case PrivateMode.Readonly => None // M8 D4: legacy flat path; readonly refuses
-      case _                    => underlying.lookup(actor, conversationId)
+      // M8 D4: legacy flat path; readonly refuses. The Plant arm is defensive ONLY (this
+      // entry point refuses plant before any resource is acquired).
+      case PrivateMode.Readonly | PrivateMode.Plant => None
+      case _                                        => underlying.lookup(actor, conversationId)
 
   def receipt(actor: ActorId, commandId: CommandId): Option[Receipt] =
     underlying.receipt(actor, commandId)
@@ -802,8 +843,10 @@ final class PrivateStoreFence(
   def history(actor: ActorId, conversationId: ConversationId,
               limit: Int): Option[List[HistoryEvent]] =
     mode match
-      case PrivateMode.Readonly => None // M8 D4: legacy flat path; readonly refuses
-      case _                    => underlying.history(actor, conversationId, limit)
+      // M8 D4: legacy flat path; readonly refuses. The Plant arm is defensive ONLY (this
+      // entry point refuses plant before any resource is acquired).
+      case PrivateMode.Readonly | PrivateMode.Plant => None
+      case _                                        => underlying.history(actor, conversationId, limit)
 
   // ---- ForestStore write boundary (mode-gated) ----
 
@@ -818,7 +861,9 @@ final class PrivateStoreFence(
     mode match
       case PrivateMode.Serve =>
         underlying.submit(command)
-      case PrivateMode.Shadow | PrivateMode.Readonly =>
+      // M9: defensive ONLY — this entry point refuses plant before any resource is
+      // acquired; the arm keeps the fence fail closed for that mode regardless.
+      case PrivateMode.Shadow | PrivateMode.Readonly | PrivateMode.Plant =>
         CommandOutcome(
           reply = Reply.Unavailable,
           commandId = command.commandId,
@@ -890,7 +935,9 @@ final class PrivateStoreFence(
 
   def accept(forestId: ForestId, batch: List[IngestEvent]): Either[IngestError, IngestResult] =
     mode match
-      case PrivateMode.Shadow => Left(IngestError.UnavailableScope)
+      // M9: defensive ONLY — this entry point refuses plant before any resource is
+      // acquired; the same retryable UnavailableScope semantics apply.
+      case PrivateMode.Shadow | PrivateMode.Plant => Left(IngestError.UnavailableScope)
       // serve AND the M8 readonly live mode: mirror ingest ONLY through the separately
       // authenticated hook (the HTTP Bearer producer gate already ran; no mounted token
       // => the hook is absent => fail-closed 503).

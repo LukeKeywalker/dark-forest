@@ -45,9 +45,10 @@ class PgStore(val url: String, val user: String, val password: String,
     val plantConfig: CreationConfig = CreationConfig.Synthetic,
     val manageConfig: ManageConfig = ManageConfig.Disabled,
     val explanationConfig: ExplanationConfig = ExplanationConfig.Disabled,
-    val mirrorWorkspace: Option[String] = None)
+    val mirrorWorkspace: Option[String] = None,
+    val verifiedBindings: Boolean = false)
     extends ForestReadStore with CreationStore with darkforest.core.ingest.IngestStore
-    with ManagementStore with darkforest.core.management.ExplanationStore:
+    with ManagementStore with darkforest.core.management.ExplanationStore with CreationBindingStore:
 
   // Constructor lane-budget guard (m2-A-livewindow-1835): 0 => standalone (no lanes; every route
   // keeps its fresh-connection behaviour); 1..16 => dedicated live-window lanes. A NEGATIVE or >16
@@ -109,12 +110,25 @@ class PgStore(val url: String, val user: String, val password: String,
     p.setProperty("options", "-c statement_timeout=10000")
     DriverManager.getConnection(url, p)
 
-  /** Apply migrations (idempotent). Called by [[PgStore.create]]; safe to call again. */
+  // [M9-LIVE-CREATE] lane store-reconcile: the OPT-IN verified-binding enforcement. `false`
+  // (the default) is byte-identical legacy behaviour everywhere (the M8 mirror store, the
+  // default store, the memory interpreter and every existing route). `true` turns ON the M9
+  // live-create contract: the V10 `creation_bindings` addition is applied (via
+  // Migrations.M9LiveVersions — the default schema list STAYS exactly V1–V9), the dequeue
+  // gate holds any queued job without a persisted verified actor binding, and the confirmation
+  // gate refuses to confirm without a binding matching the persisted original requester.
+  // Constructed via [[PgStore.createForLiveCreate]] for the M9 live path; NEVER silently on.
+
+  /** Apply migrations (idempotent). Called by [[PgStore.create]]; safe to call again.
+   *  The M9 live-create store (`verifiedBindings = true`) applies [[Migrations.M9LiveVersions]]
+   *  (V1–V9 + V10 creation bindings); every other route applies the DEFAULT list — EXACTLY
+   *  V1–V9, byte-identical (the M8 readiness/mirror pin). */
   def ensureSchema(): Unit =
     val conn = open()
     try
       conn.setAutoCommit(false)
-      Migrations.migrate(conn)
+      Migrations.migrate(conn,
+        if verifiedBindings then Migrations.M9LiveVersions else Migrations.Versions)
       conn.commit()
     catch
       case e =>
@@ -393,9 +407,30 @@ class PgStore(val url: String, val user: String, val password: String,
   // joins here, so a conversation hidden after the projection was built goes dark WITHOUT a
   // refresh (intermediate ancestors included). The node_flat keyset seek remains the driving
   // index access; the walk is a bounded per-candidate-row filter, never a forest-wide scan.
-  private val flatFrom =
-    """FROM node_flat n
-      |LEFT JOIN conversations c ON c.conversation_id = n.conversation_id AND n.kind = 'Root'""".stripMargin
+  // [M9-LIVE-CREATE] M9 live-create mode: verified-binding enforcement AND mirror workspace
+  // (the server lane wires BOTH). Every NESTED-Canvas correction below is gated on this flag so
+  // the M8 mirror store and every legacy store keep byte-identical SQL and behavior.
+  private def m9Live: Boolean = verifiedBindings && mirrorWorkspace.isDefined
+
+  // A node row that IS a nested Canvas conversation: kind='Run' but carrying its OWN
+  // conversation id (node_id = conversation_id = canvas:<canonical-uuid>). Only the M9 mirror
+  // reconcile produces this shape (a planted reservation is ALWAYS a parentless Root); the
+  // predicate is never true for M8/legacy stores, and the m9Live gate keeps that invariant
+  // enforceable even though the shape cannot occur there.
+  private def nestedConvSql(alias: String): String =
+    s"($alias.kind = 'Run' AND $alias.node_id = $alias.conversation_id " +
+      s"AND $alias.conversation_id LIKE 'canvas:%')"
+
+  private val flatFrom: String =
+    if m9Live then
+      // [M9] NESTED Canvas conversations join their OWN conversation row (own status/owner/
+      // claim revision) — the join condition extends past kind='Root' to the nested shape.
+      s"""FROM node_flat n
+         |LEFT JOIN conversations c ON c.conversation_id = n.conversation_id
+         |  AND (n.kind = 'Root' OR ${nestedConvSql("n")})""".stripMargin
+    else
+      """FROM node_flat n
+        |LEFT JOIN conversations c ON c.conversation_id = n.conversation_id AND n.kind = 'Root'""".stripMargin
 
   private def flatRow(rs: ResultSet): FlatRow =
     FlatRow(
@@ -439,17 +474,41 @@ class PgStore(val url: String, val user: String, val password: String,
       case other => throw new IllegalArgumentException(s"unsupported bind: $other")
     }
 
-  private def predicateSql(p: ReadPredicate, n: String = "n", c: String = "c"): String = p match
-    case ReadPredicate.Failed =>
-      s"""(($n.kind = 'Root' AND $c.status = 'Failed') OR ($n.kind = 'Run' AND $n.status = 'Failed'))"""
-    case ReadPredicate.Growing =>
-      s"""(($n.kind = 'Root' AND $c.status = 'Growing') OR ($n.kind = 'Run' AND $n.status = 'Growing'))"""
-    case ReadPredicate.Settled =>
-      s"""(($n.kind = 'Root' AND $c.status = 'Settled') OR ($n.kind = 'Run' AND $n.status = 'Settled'))"""
-    case ReadPredicate.Archived =>
-      s"""(($n.kind = 'Root' AND $c.archived) OR ($n.kind = 'Run' AND $n.archived))"""
-    // A Run has no claim of its own; "unclaimed" is trivially true for it (ReadPolicy parity).
-    case ReadPredicate.Unclaimed => s"""($n.kind = 'Run' OR $c.owner_id IS NULL)"""
+  private def predicateSql(p: ReadPredicate, n: String = "n", c: String = "c"): String =
+    // [M9] A NESTED Canvas conversation row (kind='Run' but its OWN conversation) is filtered
+    // by its OWN conversation's live facts (like a Root) — never by the root ancestor's, never
+    // by telemetry node status alone. Plain Run nodes keep the legacy node-status rule exactly.
+    def rootOrNested: String = s"($n.kind = 'Root' OR ${nestedConvSql(n)})"
+    def plainRun: String = s"($n.kind = 'Run' AND NOT ${nestedConvSql(n)})"
+    p match
+      case ReadPredicate.Failed =>
+        if m9Live then
+          s"""(($rootOrNested AND $c.status = 'Failed') OR ($plainRun AND $n.status = 'Failed'))"""
+        else
+          s"""(($n.kind = 'Root' AND $c.status = 'Failed') OR ($n.kind = 'Run' AND $n.status = 'Failed'))"""
+      case ReadPredicate.Growing =>
+        if m9Live then
+          s"""(($rootOrNested AND $c.status = 'Growing') OR ($plainRun AND $n.status = 'Growing'))"""
+        else
+          s"""(($n.kind = 'Root' AND $c.status = 'Growing') OR ($n.kind = 'Run' AND $n.status = 'Growing'))"""
+      case ReadPredicate.Settled =>
+        if m9Live then
+          s"""(($rootOrNested AND $c.status = 'Settled') OR ($plainRun AND $n.status = 'Settled'))"""
+        else
+          s"""(($n.kind = 'Root' AND $c.status = 'Settled') OR ($n.kind = 'Run' AND $n.status = 'Settled'))"""
+      case ReadPredicate.Archived =>
+        if m9Live then
+          s"""(($rootOrNested AND $c.archived) OR ($plainRun AND $n.archived))"""
+        else
+          s"""(($n.kind = 'Root' AND $c.archived) OR ($n.kind = 'Run' AND $n.archived))"""
+      // A Run has no claim of its own; "unclaimed" is trivially true for it (ReadPolicy parity).
+      // [M9] a NESTED Canvas conversation row is claimed by its OWN conversation: "unclaimed"
+      // means ITS owner is NULL (like a Root) — never trivially true for it.
+      case ReadPredicate.Unclaimed =>
+        if m9Live then
+          s"""(($rootOrNested AND $c.owner_id IS NULL) OR $plainRun)"""
+        else
+          s"""($n.kind = 'Run' OR $c.owner_id IS NULL)"""
 
   /** Fold positions of the requested folds that exist in the projection (missing ids fold nothing). */
   private def foldPaths(conn: Connection, forestId: ForestId, folds: Set[NodeId]): List[(String, String)] =
@@ -569,9 +628,17 @@ class PgStore(val url: String, val user: String, val password: String,
   ): (String, List[Any]) =
     val inner = eligibility(forestId, actor, request, foldPairs, nowSeconds,
       alias = "d", convAlias = "cd", withContext = false)
+    // [M9] the context-descendant join extends to nested Canvas conversations (own conversation
+    // row), mirroring flatFrom; non-M9 stores keep the kind='Root'-only join byte-identically.
+    val dConvJoin =
+      if m9Live then
+        s"LEFT JOIN conversations cd ON cd.conversation_id = d.conversation_id " +
+          s"AND (d.kind = 'Root' OR ${nestedConvSql("d")})"
+      else
+        "LEFT JOIN conversations cd ON cd.conversation_id = d.conversation_id AND d.kind = 'Root'"
     val sql =
       s"""EXISTS (SELECT 1 FROM node_flat d
-         |LEFT JOIN conversations cd ON cd.conversation_id = d.conversation_id AND d.kind = 'Root'
+         |$dConvJoin
          |WHERE d.forest_id = $outerAlias.forest_id
          |  AND d.root_sort_key = $outerAlias.root_sort_key
          |  AND d.root_id = $outerAlias.root_id
@@ -733,11 +800,18 @@ class PgStore(val url: String, val user: String, val password: String,
         //    + its conversation row per candidate; a missing conversation row fails open to
         //    unclaimed EXACTLY like the memory interpreter's claimOf (no row => Unowned).
         if v.unclaimedOnly then
+          // [M9] a NESTED Canvas conversation row is claimed by its OWN conversation: the owner
+          // lookup resolves the row ITSELF (never the root ancestor). Root and plain Run rows
+          // keep the root-owner rule byte-identically.
+          val ownerNode =
+            if m9Live then
+              s"CASE WHEN ${nestedConvSql(alias)} THEN $alias.node_id ELSE $alias.root_id END"
+            else s"$alias.root_id"
           sb.append(
             s""" AND NOT EXISTS (SELECT 1
                | FROM nodes rn
                | JOIN conversations cr ON cr.conversation_id = rn.conversation_id
-               | WHERE rn.node_id = $alias.root_id AND rn.forest_id = $alias.forest_id
+               | WHERE rn.node_id = $ownerNode AND rn.forest_id = $alias.forest_id
                |   AND cr.owner_id IS NOT NULL)""".stripMargin)
 
         // -- time over the OWNING canvas/root start (root_sort_key = -birth millis => seconds).
@@ -953,6 +1027,13 @@ class PgStore(val url: String, val user: String, val password: String,
         st.setString(7, g.id.value)
       })(_.getInt(1)).getOrElse(0)
 
+  // [M9] the row-level mirror of nestedConvSql: a Run node carrying its OWN canvas conversation
+  // (gated on m9Live so non-M9 stores are byte-identical).
+  private def nestedOwnConv(r: FlatRow): Boolean =
+    m9Live && r.kind == NodeKind.Run &&
+      r.nodeId.value == r.conversationId.value &&
+      r.conversationId.value.startsWith(Creation.CanonicalPrefix)
+
   private def toWindowNode(r: FlatRow, rowIds: Set[NodeId]): WindowNode =
     // pathIds carries the node itself last; ancestors are everything before it, nearest first.
     val ancestors = r.pathIds.split('/').toList.dropRight(1).reverse.filterNot(id => rowIds.contains(NodeId(id)))
@@ -966,8 +1047,10 @@ class PgStore(val url: String, val user: String, val password: String,
       archived = r.effArchived,
       birth = r.birth,
       severity = r.severity,
-      owner = if r.kind == NodeKind.Root then r.effOwner else Ownership.Unowned,
-      claimRev = if r.kind == NodeKind.Root then r.effClaimRev else 0L,
+      // [M9] a NESTED Canvas conversation row carries its OWN owner/claim revision (joined via
+      // the extended flatFrom); a plain Run node stays Unowned/0 (telemetry never claims).
+      owner = if r.kind == NodeKind.Root || nestedOwnConv(r) then r.effOwner else Ownership.Unowned,
+      claimRev = if r.kind == NodeKind.Root || nestedOwnConv(r) then r.effClaimRev else 0L,
       ancestorIds = ancestors.map(NodeId.apply),
       edgeClipped = r.parentId.exists(id => !rowIds.contains(id)),
       descendantCount = r.vdc,
@@ -1493,32 +1576,63 @@ class PgStore(val url: String, val user: String, val password: String,
       // recursive CTE (bounded depth, PK joins — no per-row roundtrips, no forest-wide scan)
       // plus the ROOT conversation read LIVE with its workspace grant re-checked.
       if !nodeVisibleChain(conn, forestId, actor, nodeId) then ResolveResult.Unavailable
-      else
+      else if m9Live then
+        // [M9] A NESTED Canvas conversation resolves to its OWN conversation — own id, own
+        // owner/claim revision, own status: NEVER the root ancestor's (no parent inheritance).
+        // The node's OWN conversation workspace grant is re-checked against CURRENT membership
+        // (A1.F3 parity). A nested-shaped node whose conversation row is missing fails closed
+        // (Unavailable) — it never degrades into the root walk.
         queryOption(conn,
-          """WITH RECURSIVE chain AS (
-            |  SELECT node_id, parent_id FROM nodes WHERE node_id = ?
-            |  UNION ALL
-            |  SELECT p.node_id, p.parent_id FROM nodes p JOIN chain c ON p.node_id = c.parent_id
-            |)
-            |SELECT cv.conversation_id, cv.status, cv.owner_id, cv.claim_rev, cv.workspace_id
-            |FROM chain c
-            |JOIN nodes n ON n.node_id = c.node_id
-            |JOIN conversations cv ON cv.conversation_id = n.conversation_id
-            |WHERE c.parent_id IS NULL
-            |LIMIT 1""".stripMargin,
-          st => st.setString(1, nodeId.value)) { rs =>
-          (ConversationId(rs.getString("conversation_id")), statusOf(rs.getString("status")),
-            ownershipOf(rs.getString("owner_id")), rs.getLong("claim_rev"),
-            WorkspaceId(rs.getString("workspace_id")))
+          s"""SELECT cv.conversation_id, cv.status, cv.owner_id, cv.claim_rev, cv.workspace_id
+             |FROM nodes n
+             |LEFT JOIN conversations cv ON cv.conversation_id = n.conversation_id
+             |WHERE n.forest_id = ? AND n.node_id = ? AND ${nestedConvSql("n")}""".stripMargin,
+          st => { st.setString(1, forestId.value); st.setString(2, nodeId.value) }) { rs =>
+          (Option(rs.getString("conversation_id")), rs.getString("status"),
+            rs.getString("owner_id"), rs.getLong("claim_rev"), rs.getString("workspace_id"))
         } match
-          case Some((convId, status, owner, rev, convWs)) =>
-            // The root conversation's workspace grant is re-checked against CURRENT membership
-            // (A1.F3: a grant revoked after the chain was built must refuse).
-            if canReadWorkspace(conn, forestId, actor, convWs) then
-              ResolveResult.Resolved(convId, rev, owner, status)
+          case Some((None, _, _, _, _)) => ResolveResult.Unavailable
+          case Some((Some(convId), status, owner, rev, convWs)) =>
+            if canReadWorkspace(conn, forestId, actor, WorkspaceId(convWs)) then
+              ResolveResult.Resolved(ConversationId(convId), rev, ownershipOf(owner), statusOf(status))
             else ResolveResult.Unavailable
-          case None => ResolveResult.Unavailable
+          case None => rootWalkResolve(conn, forestId, actor, nodeId)
+      else rootWalkResolve(conn, forestId, actor, nodeId)
     }
+
+  /** The root resolution: walk the chain to the PARENTLESS root and resolve the ROOT
+   *  conversation (workspace grant re-checked). Extracted verbatim from [[resolve]] so the M9
+   *  nested branch can fall through to it; non-M9 stores take this path unconditionally. */
+  private def rootWalkResolve(
+      conn: Connection,
+      forestId: ForestId,
+      actor: ActorId,
+      nodeId: NodeId,
+  ): ResolveResult =
+    queryOption(conn,
+      """WITH RECURSIVE chain AS (
+        |  SELECT node_id, parent_id FROM nodes WHERE node_id = ?
+        |  UNION ALL
+        |  SELECT p.node_id, p.parent_id FROM nodes p JOIN chain c ON p.node_id = c.parent_id
+        |)
+        |SELECT cv.conversation_id, cv.status, cv.owner_id, cv.claim_rev, cv.workspace_id
+        |FROM chain c
+        |JOIN nodes n ON n.node_id = c.node_id
+        |JOIN conversations cv ON cv.conversation_id = n.conversation_id
+        |WHERE c.parent_id IS NULL
+        |LIMIT 1""".stripMargin,
+      st => st.setString(1, nodeId.value)) { rs =>
+      (ConversationId(rs.getString("conversation_id")), statusOf(rs.getString("status")),
+        ownershipOf(rs.getString("owner_id")), rs.getLong("claim_rev"),
+        WorkspaceId(rs.getString("workspace_id")))
+    } match
+      case Some((convId, status, owner, rev, convWs)) =>
+        // The root conversation's workspace grant is re-checked against CURRENT membership
+        // (A1.F3: a grant revoked after the chain was built must refuse).
+        if canReadWorkspace(conn, forestId, actor, convWs) then
+          ResolveResult.Resolved(convId, rev, owner, status)
+        else ResolveResult.Unavailable
+      case None => ResolveResult.Unavailable
 
   def readHistory(
       actor: ActorId,
@@ -3392,12 +3506,21 @@ class PgStore(val url: String, val user: String, val password: String,
     inTransaction { conn =>
       // Bounded ORDERED dequeue: oldest reservation first, deterministic uuid tie-break.
       // FOR UPDATE SKIP LOCKED: concurrent workers never double-hand a job.
+      // [M9] an UNBOUND queued job is excluded from the candidate set ENTIRELY (it stays
+      // queued — a HOLD with no state change): fetching-and-holding the oldest job would
+      // STARVE every bound job behind it in the age order (the production worker dequeues with
+      // limit 1). With the flag OFF the candidate query is byte-identical to the legacy one.
+      val boundOnly =
+        if verifiedBindings then
+          """ AND EXISTS (SELECT 1 FROM creation_bindings b
+                         | WHERE b.forest_id = creations.forest_id AND b.uuid = creations.uuid)""".stripMargin
+        else ""
       val candidates = queryList(conn,
-        """SELECT uuid, actor_id, command_id, workspace_id, profile, planted_at, attempts
-          |FROM creations
-          |WHERE forest_id = ? AND dispatch_state = 'queued'
-          |ORDER BY planted_at, uuid
-          |FOR UPDATE SKIP LOCKED LIMIT ?""".stripMargin,
+        s"""SELECT uuid, actor_id, command_id, workspace_id, profile, planted_at, attempts
+           |FROM creations
+           |WHERE forest_id = ? AND dispatch_state = 'queued'$boundOnly
+           |ORDER BY planted_at, uuid
+           |FOR UPDATE SKIP LOCKED LIMIT ?""".stripMargin,
         st => { st.setString(1, forestId.value); st.setInt(2, bounded) }) { rs =>
         (rs.getString("uuid"), ActorId(rs.getString("actor_id")),
           CommandId(rs.getString("command_id")),
@@ -3411,35 +3534,46 @@ class PgStore(val url: String, val user: String, val password: String,
         // either happened BEFORE this dequeue (job cancelled) or cannot commit until after it.
         // A requester who lost Read+Plant (or registration) has the job CANCELLED — never
         // dispatched, terminal Failed (reason accessRevoked), never claimable.
-        if plantAccessOK(conn, forestId, actor, workspaceId, profile, lockGrants = true) then
-          val newAttempts = queryOption(conn,
-            """UPDATE creations
-              |SET dispatch_state = 'dispatched', attempts = attempts + 1, dispatched_at = ?
-              |WHERE uuid = ? AND dispatch_state = 'queued'
-              |RETURNING attempts""".stripMargin,
-            st => { st.setLong(1, nowMillis); st.setString(2, uuid) })(_.getLong(1))
-          newAttempts.foreach { attempt =>
-            jobs += OutboxJob(
-              forestId = forestId, uuid = uuid,
-              conversationId = Creation.canonicalId(uuid),
-              workspaceId = workspaceId, profile = profile,
-              plantedAt = plantedAt, attempt = attempt,
-            )
-          }
-        else
-          using(conn.prepareStatement(
-            """UPDATE creations
-              |SET phase = 'failed', dispatch_state = 'settled', settle_outcome = 'failed',
-              |    settle_reason = 'accessRevoked', settled_at = ?
-              |WHERE uuid = ? AND dispatch_state = 'queued'""".stripMargin)) { ps =>
-            ps.setLong(1, nowMillis)
-            ps.setString(2, uuid)
-            ps.executeUpdate()
+        //
+        // [M9-LIVE-CREATE] opt-in gate (`verifiedBindings`): the dequeue decision ALSO requires
+        // the persisted verified actor binding (strictly before dispatch, correlated by the
+        // stable server-reserved uuid — see takeDecisionPG / CreationGuard.evaluateDispatch).
+        // An unbound queued job is HELD: never dispatched, never cancelled, no state change.
+        // With the flag OFF the decision is the byte-identical legacy plantAccessOK path.
+        takeDecisionPG(conn, forestId, uuid, actor, workspaceId, profile) match
+          case TakeDecision.Dispatch =>
+            val newAttempts = queryOption(conn,
+              """UPDATE creations
+                |SET dispatch_state = 'dispatched', attempts = attempts + 1, dispatched_at = ?
+                |WHERE uuid = ? AND dispatch_state = 'queued'
+                |RETURNING attempts""".stripMargin,
+              st => { st.setLong(1, nowMillis); st.setString(2, uuid) })(_.getLong(1))
+            newAttempts.foreach { attempt =>
+              jobs += OutboxJob(
+                forestId = forestId, uuid = uuid,
+                conversationId = Creation.canonicalId(uuid),
+                workspaceId = workspaceId, profile = profile,
+                plantedAt = plantedAt, attempt = attempt,
+              )
+            }
+          case TakeDecision.Cancel =>
+            using(conn.prepareStatement(
+              """UPDATE creations
+                |SET phase = 'failed', dispatch_state = 'settled', settle_outcome = 'failed',
+                |    settle_reason = 'accessRevoked', settled_at = ?
+                |WHERE uuid = ? AND dispatch_state = 'queued'""".stripMargin)) { ps =>
+              ps.setLong(1, nowMillis)
+              ps.setString(2, uuid)
+              ps.executeUpdate()
+              ()
+            }
+            insertCreationAudit(conn, forestId, actor, Creation.canonicalId(uuid),
+              commandId, CreationPhase.wireKey(CreationPhase.Failed), 0L, 0L)
+            // cancelled queued work: audited, never claimable
+          case TakeDecision.Hold =>
+            // held queued: no state change, no audit — the server binds after verification;
+            // the next dequeue hands the job out (restart-safe: the hold survives a restart).
             ()
-          }
-          insertCreationAudit(conn, forestId, actor, Creation.canonicalId(uuid),
-            commandId, CreationPhase.wireKey(CreationPhase.Failed), 0L, 0L)
-          // cancelled queued work: audited, never claimable
       }
       jobs.result()
     }
@@ -3525,23 +3659,52 @@ class PgStore(val url: String, val user: String, val password: String,
           else
             outcome match
               case SettleOutcome.Confirmed =>
-                // Phase CAS pending -> confirmed: confirmation happens EXACTLY ONCE.
-                val updated = using(conn.prepareStatement(
-                  """UPDATE creations
-                    |SET phase = 'confirmed', dispatch_state = 'settled',
-                    |    settle_outcome = 'confirmed', settled_at = ?
-                    |WHERE uuid = ? AND forest_id = ? AND phase = 'pending'
-                    |  AND dispatch_state = 'dispatched' AND attempts = ?""".stripMargin)) { ps =>
-                  ps.setLong(1, nowMillis)
-                  ps.setString(2, uuid)
-                  ps.setString(3, forestId.value)
-                  ps.setLong(4, expectedAttempt)
-                  ps.executeUpdate()
-                }
-                if updated != 1 then SettleReply.Stale
-                else
-                  confirmCreationPG(conn, row, nowMillis)
-                  SettleReply.Settled(CreationPhase.Confirmed)
+                // [M9-LIVE-CREATE] opt-in confirmation gate (`verifiedBindings`): the persisted
+                // verified binding must EXIST and identify the persisted ORIGINAL requester
+                // (CreationGuard.evaluateConfirm — stable server-reserved uuid correlation; an
+                // identity is never substituted). A missing/mismatched binding is terminal
+                // Uncertain with a CLOSED reason code (never claimable, explicit review; the
+                // attempt CAS still admits exactly one terminal settle and every duplicate is
+                // Stale) — the conversation row is NEVER created. With the flag OFF the
+                // confirmation is the byte-identical legacy path.
+                val confirmVerdict =
+                  if !verifiedBindings then GuardVerdict.Allow
+                  else CreationGuard.evaluateConfirm(ConfirmGuardFacts(
+                    actor = row.actor,
+                    binding = readBindingPG(conn, forestId, uuid),
+                    expectedForest = forestId,
+                    expectedUuid = uuid,
+                  ))
+                confirmVerdict match
+                  case GuardVerdict.Denied(GuardDenial.MissingBinding) =>
+                    settleTerminalPG(conn, row, CreationPhase.Uncertain,
+                      Some(CreationGuard.BindingMissingReason), nowMillis)
+                  case GuardVerdict.Denied(_) =>
+                    settleTerminalPG(conn, row, CreationPhase.Uncertain,
+                      Some(CreationGuard.BindingMismatchReason), nowMillis)
+                  case GuardVerdict.Allow =>
+                    // Phase CAS pending -> confirmed: confirmation happens EXACTLY ONCE.
+                    // [M9] settle_reason is CLEARED on confirmation: a lookup-recovery path may
+                    // have recorded a non-terminal reason (e.g. 'lookupUnresolved') on the
+                    // still-pending row; a confirmed creation must never display a stale reason.
+                    // Legacy-safe: a pending legacy row never carries a reason (only terminal
+                    // settles write one), so this is a NULL-to-NULL no-op there.
+                    val updated = using(conn.prepareStatement(
+                      """UPDATE creations
+                        |SET phase = 'confirmed', dispatch_state = 'settled',
+                        |    settle_outcome = 'confirmed', settle_reason = NULL, settled_at = ?
+                        |WHERE uuid = ? AND forest_id = ? AND phase = 'pending'
+                        |  AND dispatch_state = 'dispatched' AND attempts = ?""".stripMargin)) { ps =>
+                      ps.setLong(1, nowMillis)
+                      ps.setString(2, uuid)
+                      ps.setString(3, forestId.value)
+                      ps.setLong(4, expectedAttempt)
+                      ps.executeUpdate()
+                    }
+                    if updated != 1 then SettleReply.Stale
+                    else
+                      confirmCreationPG(conn, row, nowMillis)
+                      SettleReply.Settled(CreationPhase.Confirmed)
               case SettleOutcome.Failed(reason) =>
                 settleTerminalPG(conn, row, CreationPhase.Failed, Some(reason), nowMillis)
               case SettleOutcome.Uncertain(reason) =>
@@ -3703,6 +3866,165 @@ class PgStore(val url: String, val user: String, val password: String,
       ()
     }
 
+  // ---- M9 live-create durable verified actor binding ([DF-M9-LIVE-CREATE]; core
+  // CreationBinding.scala / CreationGuard.scala) ------------------------------------------------
+  //
+  // OPT-IN (`verifiedBindings`): the binding is persisted BEFORE dispatch, correlated ONLY by
+  // the stable server-reserved uuid, and gated at BOTH effect boundaries — the dequeue (an
+  // unbound queued job is HELD, never dispatched, never cancelled) and the confirmation (a
+  // missing/mismatched binding is terminal Uncertain with a closed reason code; the
+  // conversation row is never created). Lock discipline is the creation-family one: forest
+  // topology lock -> creation row FOR UPDATE (same order as settle), and the dequeue gate
+  // reuses the plantAccessOK locked reads (workspaces FOR SHARE -> membership FOR UPDATE) in
+  // the SAME order, so serialization against committed revokes is unchanged.
+
+  private def requireVerifiedBindingsEnabled(): Unit =
+    if !verifiedBindings then
+      throw new IllegalStateException(
+        "verified actor bindings require the M9 live-create store (verifiedBindings)")
+
+  private def readBindingPG(
+      conn: Connection,
+      forestId: ForestId,
+      uuid: String,
+  ): Option[VerifiedActorBinding] =
+    queryOption(conn,
+      "SELECT actor_id, identity_ref, verified_at FROM creation_bindings WHERE forest_id = ? AND uuid = ?",
+      st => { st.setString(1, forestId.value); st.setString(2, uuid) }) { rs =>
+      VerifiedActorBinding(
+        forestId = forestId,
+        uuid = uuid,
+        actor = ActorId(rs.getString("actor_id")),
+        identityRef = rs.getString("identity_ref"),
+        verifiedAt = rs.getLong("verified_at"),
+      )
+    }
+
+  override def bindVerifiedActor(
+      forestId: ForestId,
+      uuid: String,
+      binding: VerifiedActorBinding,
+      nowMillis: Long,
+  ): BindReply =
+    requireVerifiedBindingsEnabled()
+    // Boundary validation BEFORE anything is read: canonical uuid (the ONE exact definition)
+    // + scope match + bounded control-character-free identity reference.
+    VerifiedActorBinding.validate(forestId, uuid, binding)
+    inTransaction { conn =>
+      // Creation-family lock order (spec m3-creation.md §2.7): topology lock, then the
+      // creation row lock — the same order settle uses.
+      lockTopology(conn, forestId)
+      val sql = s"SELECT $creationColumns FROM creations WHERE forest_id = ? AND uuid = ? FOR UPDATE"
+      queryOption(conn, sql, st => {
+        st.setString(1, forestId.value); st.setString(2, uuid)
+      })(rowToCreation) match
+        case None => BindReply.Unknown
+        case Some(row) =>
+          // STRICTLY before dispatch: the reservation must still be pending AND queued.
+          // A dispatched, settled or terminal lifecycle never re-binds (restart recovery
+          // re-binds nothing; it recovers via abandoned/reconcile/settle only).
+          if row.phase != CreationPhase.Pending || row.dispatchState != "queued" then BindReply.NotDispatchable
+          else if row.actor != binding.actor then
+            // An identity is NEVER substituted: the binding must be the persisted ORIGINAL
+            // requester. Nothing changes.
+            BindReply.ActorMismatch
+          else
+            // Idempotency: an identical binding replays (nothing new is durable; verifiedAt
+            // is informational — the FIRST persisted binding stands); a DIFFERENT binding is
+            // a conflict — an existing binding is never replaced.
+            queryOption(conn,
+              "SELECT identity_ref FROM creation_bindings WHERE forest_id = ? AND uuid = ?",
+              st => { st.setString(1, forestId.value); st.setString(2, uuid) })(
+              rs => rs.getString("identity_ref")) match
+              case Some(existingRef) =>
+                if existingRef == binding.identityRef then BindReply.Replayed else BindReply.Conflict
+              case None =>
+                // Grant + registration RECHECK at bind time (locked reads, serialized
+                // against committed revokes): the ACTUAL registered workspace/profile of
+                // the reservation — never a client label. Lost access is a retryable
+                // refusal (no row written).
+                if !plantAccessOK(conn, row.forestId, row.actor, row.workspaceId, row.profile,
+                    lockGrants = true)
+                then BindReply.GrantsLost
+                else
+                  using(conn.prepareStatement(
+                    "INSERT INTO creation_bindings (forest_id, uuid, actor_id, identity_ref, " +
+                      "verified_at) VALUES (?, ?, ?, ?, ?)")) { ps =>
+                    ps.setString(1, forestId.value)
+                    ps.setString(2, uuid)
+                    ps.setString(3, binding.actor.value)
+                    ps.setString(4, binding.identityRef)
+                    ps.setLong(5, binding.verifiedAt)
+                    ps.executeUpdate()
+                    ()
+                  }
+                  BindReply.Bound
+    }
+
+  override def verifiedBinding(forestId: ForestId, uuid: String): Option[VerifiedActorBinding] =
+    requireVerifiedBindingsEnabled()
+    inRead { conn => readBindingPG(conn, forestId, uuid) }
+
+  /** The M9 takeWork dequeue decision (opt-in `verifiedBindings` only). */
+  private enum TakeDecision:
+    /** Hand the job out (attempts CAS +1, dispatched). */
+    case Dispatch
+    /** Terminal cancel (grants/registration lost): Failed/accessRevoked, audited, never
+     *  claimable — the SAME outcome as the legacy plantAccessOK-false path. */
+    case Cancel
+    /** HOLD: a queued job WITHOUT a persisted verified binding is never dispatched and never
+     *  cancelled — no state change, no audit. The server binds after verification; the next
+     *  dequeue hands it out. */
+    case Hold
+
+  private def takeDecisionPG(
+      conn: Connection,
+      forestId: ForestId,
+      uuid: String,
+      actor: ActorId,
+      workspaceId: WorkspaceId,
+      profile: String,
+  ): TakeDecision =
+    if !verifiedBindings then
+      // Legacy dequeue: byte-identical behaviour.
+      if plantAccessOK(conn, forestId, actor, workspaceId, profile, lockGrants = true) then TakeDecision.Dispatch
+      else TakeDecision.Cancel
+    else
+      // M9 gate 1: the persisted verified binding (stable server-reserved uuid correlation).
+      readBindingPG(conn, forestId, uuid) match
+        case None => TakeDecision.Hold
+        case Some(b) =>
+          // M9 gate 2: ONE authoritative guard evaluation (CreationGuard.evaluateDispatch)
+          // with the SAME locked reads plantAccessOK uses, in the SAME order (workspaces
+          // FOR SHARE -> membership FOR UPDATE): serialization against committed revokes is
+          // unchanged. Config facts (registered workspace/profile, per-actor grant) are
+          // evaluated by the guard; the registration row is read only when the config
+          // admits it (short-circuit — same as plantAccessOK).
+          val workspaceRegistered =
+            plantConfig.registeredWorkspaces.contains(workspaceId) &&
+              queryOption(conn,
+                "SELECT 1 FROM workspaces WHERE forest_id = ? AND workspace_id = ? FOR SHARE",
+                st => { st.setString(1, forestId.value); st.setString(2, workspaceId.value) })(
+                _.getInt(1)).isDefined
+          val membership = loadMembershipForUpdate(conn, forestId, actor, workspaceId)
+          CreationGuard.evaluateDispatch(DispatchGuardFacts(
+            actor = actor,
+            binding = Some(b),
+            expectedForest = forestId,
+            expectedUuid = uuid,
+            membership = membership,
+            workspaceRegistered = workspaceRegistered,
+            profileRegistered = plantConfig.registeredProfiles.contains(profile),
+            profileGranted = plantConfig.profileGrants.get(actor).flatMap(_.get(workspaceId))
+              .exists(_.contains(profile)),
+          )) match
+            case GuardVerdict.Allow => TakeDecision.Dispatch
+            case GuardVerdict.Denied(GuardDenial.GrantsLost | GuardDenial.WorkspaceUnavailable |
+              GuardDenial.ProfileUnavailable) => TakeDecision.Cancel
+            // Defensive hold (binding presence/actor were pre-checked; unreachable by
+            // construction): never dispatch, never cancel on an identity doubt.
+            case GuardVerdict.Denied(_) => TakeDecision.Hold
+
   // ---- M3 ingest interpreter (tools/engine/m3-store.md) ---------------------------------
   //
   // `accept` runs in ONE transaction with the M1/M2 lock discipline, taking the forest
@@ -3805,7 +4127,10 @@ class PgStore(val url: String, val user: String, val password: String,
           val sourceOk = stagedRecordPGQuiet(conn, forestId, canvasNode).exists { rec =>
             IngestProjection.conversationText(rec).contains(uuid) &&
             IngestProjection.workspaceText(rec)
-              .flatMap(IngestProjection.workspaceFromRaw)
+              .flatMap { raw =>
+                if m9Live then Option.when(mirrorWorkspace.contains(raw))(PgStore.MirrorWorkspaceId)
+                else IngestProjection.workspaceFromRaw(raw)
+              }
               .exists { ws =>
                 ws == rowWs &&
                 queryOption(conn,
@@ -3843,8 +4168,19 @@ class PgStore(val url: String, val user: String, val password: String,
       }
       creation match
         case Some((cf, phase, ws)) if cf != forestId => None // foreign reservation: fail closed
-        case Some((_, phase, _)) if phase != CreationPhase.Confirmed => None
-        case Some((_, _, ws)) => Some(ws)
+        case Some((_, phase, ws)) =>
+          // [M9] reserved-root workspace agreement: a staged observation that DISAGREES with
+          // the reservation (raw workspace text != the configured mirror path) is rejected at
+          // EVERY phase — before AND after dispatch (fail closed: no materialization and no
+          // visibility while unconfirmed; a materialized row stays hidden via ensureRoot and
+          // the mirror reconcile's hidden facts). A record with NO workspace text carries no
+          // opinion (the reservation is authoritative). M8/legacy: byte-identical (no check).
+          val disagrees = m9Live &&
+            stagedRecordPG(conn, forestId, node).exists(rec =>
+              IngestProjection.workspaceText(rec).exists(raw => !mirrorWorkspace.contains(raw)))
+          if disagrees then None
+          else if phase != CreationPhase.Confirmed then None // unconfirmed: never materialized
+          else Some(ws)
         case None =>
           stagedRecordPG(conn, forestId, node).flatMap { rec =>
             if !IngestProjection.conversationText(rec).contains(uuid) then None
@@ -4575,36 +4911,74 @@ class PgStore(val url: String, val user: String, val password: String,
     // 3. Classify EVERY projected canvas node — bounded upward walks, cycle/depth checked
     //    BEFORE any write happens.
     val isCanonicalCanvas = (n: NodeId) => IngestProjection.canvasUuid(n).isDefined
+    // [M9] RESERVED-ROOT FACTS — ONE batched query (the C2 no-per-node-call rule): a projected
+    // canvas node whose uuid holds a creations row is a RESERVED root. Two corrections, both
+    // M9-only (M8/legacy keep the exact fail-closed verdicts below):
+    //   * a CONFIRMED reservation WITHOUT its own staged observation is a VALID TOP — the
+    //     reservation+confirmation are authoritative, so an unrelated batch arriving before the
+    //     creation's own staged observation must NEVER quarantine a just-confirmed creation;
+    //   * a reserved root is PARENTLESS by reservation: a staged PARENT edge is a parent
+    //     mismatch — rejected (quarantined) before AND after dispatch, fail closed. A confirmed
+    //     reservation is ALSO a valid nesting parent even without its own staged record.
+    val (confirmedRoots, reservedRoots): (Set[NodeId], Set[NodeId]) =
+      if !m9Live then (Set.empty, Set.empty)
+      else
+        val uuids = projected.toList.flatMap(IngestProjection.canvasUuid).distinct
+        if uuids.isEmpty then (Set.empty, Set.empty)
+        else
+          val phaseByUuid: Map[String, String] = queryList(conn,
+            "SELECT uuid, phase FROM creations WHERE forest_id = ? AND uuid = ANY(?)",
+            st => {
+              st.setString(1, forestId.value)
+              st.setArray(2, conn.createArrayOf("text",
+                uuids.toArray.asInstanceOf[Array[Object]]))
+            })(rs => (rs.getString(1), rs.getString(2))).toMap
+          val confirmed = projected.filter(n =>
+            IngestProjection.canvasUuid(n).exists(u => phaseByUuid.get(u).contains("confirmed")))
+          val reserved = projected.filter(n =>
+            IngestProjection.canvasUuid(n).exists(phaseByUuid.contains))
+          (confirmed.toSet, reserved.toSet)
     def classify(n: NodeId): MirrorVerdict =
       edges.get(n) match
-        case None => MirrorVerdict.Quarantined // missing/corrupt staging: fail closed
+        case None =>
+          // [M9] a confirmed reservation without its own staged observation is a valid top;
+          // every other missing-staging case stays quarantined (fail closed, unchanged).
+          if confirmedRoots.contains(n) then MirrorVerdict.Top else MirrorVerdict.Quarantined
         case Some(edge) =>
-          edge match
-            case None => MirrorVerdict.Top // parentless: the only Root case
-            case Some(p) =>
-              if !isCanonicalCanvas(p) then MirrorVerdict.Quarantined // non-canonical parent: bad
-              else if !edges.contains(p) || !projected.contains(p) then MirrorVerdict.Quarantined
-              else
-                // Bounded upward walk from p: every ancestor must be staged, projected and
-                // valid; a repeat (cycle) or the depth bound fails closed; reaching a
-                // parentless ancestor makes p a valid nesting parent.
-                val visited = mutable.Set.empty[NodeId]
-                var cur: Option[NodeId] = Some(p)
-                var depth = 1
-                var ok = true
-                var found = false
-                while ok && cur.isDefined && !found do
-                  val c = cur.get
-                  if visited.contains(c) then ok = false
-                  else if depth > MirrorMaxDepth then ok = false
-                  else
-                    visited += c
-                    if !edges.contains(c) || !projected.contains(c) then ok = false
+          // [M9] a reserved root with a staged parent edge is a parent mismatch: rejected.
+          if reservedRoots.contains(n) && edge.isDefined then MirrorVerdict.Quarantined
+          else
+            edge match
+              case None => MirrorVerdict.Top // parentless: the only Root case
+              case Some(p) =>
+                if !isCanonicalCanvas(p) then MirrorVerdict.Quarantined // non-canonical parent: bad
+                else if !(edges.contains(p) || confirmedRoots.contains(p)) || !projected.contains(p) then
+                  MirrorVerdict.Quarantined
+                else
+                  // Bounded upward walk from p: every ancestor must be staged, projected and
+                  // valid; a repeat (cycle) or the depth bound fails closed; reaching a
+                  // parentless ancestor makes p a valid nesting parent. [M9] a confirmed
+                  // reservation is a valid parentless ancestor even without its own staged
+                  // record (it is parentless by reservation).
+                  val visited = mutable.Set.empty[NodeId]
+                  var cur: Option[NodeId] = Some(p)
+                  var depth = 1
+                  var ok = true
+                  var found = false
+                  while ok && cur.isDefined && !found do
+                    val c = cur.get
+                    if visited.contains(c) then ok = false
+                    else if depth > MirrorMaxDepth then ok = false
                     else
-                      edges(c) match
-                        case None => found = true
-                        case Some(gp) => depth += 1; cur = Some(gp)
-                if ok && found then MirrorVerdict.Nested(p) else MirrorVerdict.Quarantined
+                      visited += c
+                      if !(edges.contains(c) || confirmedRoots.contains(c)) || !projected.contains(c) then ok = false
+                      else if confirmedRoots.contains(c) then
+                        if edges.get(c).flatten.isDefined then ok = false else found = true
+                      else
+                        edges(c) match
+                          case None => found = true
+                          case Some(gp) => depth += 1; cur = Some(gp)
+                  if ok && found then MirrorVerdict.Nested(p) else MirrorVerdict.Quarantined
 
     val verdicts: List[(NodeId, MirrorVerdict)] =
       projected.toList.sortBy(_.value).map(n => n -> classify(n))
@@ -4721,7 +5095,16 @@ class PgStore(val url: String, val user: String, val password: String,
           case None => false
           case Some(u) =>
             creationsMap.get(u) match
-              case Some((cf, phase, _)) => cf == forestId && phase == CreationPhase.Confirmed
+              case Some((cf, phase, _)) =>
+                // [M9] reserved-root workspace agreement (replicates canvasWorkspacePG): a
+                // staged observation that DISAGREES with the reservation (raw workspace text !=
+                // the configured mirror path) keeps the row HIDDEN — the fail-closed rejection
+                // survives this pass instead of being un-hidden by the valid write. A record
+                // with no workspace text carries no opinion. M8/legacy: byte-identical.
+                val agrees =
+                  !m9Live || !stagedRecMap.get(n).exists(rec =>
+                    IngestProjection.workspaceText(rec).exists(_ != configuredPath))
+                cf == forestId && phase == CreationPhase.Confirmed && agrees
               case None =>
                 stagedRecMap.get(n).exists { rec =>
                   IngestProjection.conversationText(rec).contains(u) &&
@@ -7055,5 +7438,37 @@ object PgStore:
       throw new IllegalArgumentException("mirror workspace must be a non-empty absolute path")
     val store = new PgStore(url, user, password, liveWindowLanes,
       mirrorWorkspace = Some(workspace))
+    store.ensureSchema()
+    store
+
+  /** OPT-IN M9 live-create factory ([DF-M9-LIVE-CREATE], lane store-reconcile): the DISTINCT
+   *  write-capable path — the M9 schema (V1–V9 PLUS the V10 `creation_bindings` addition, via
+   *  [[Migrations.M9LiveVersions]]) AND verified-binding enforcement ON (`verifiedBindings =
+   *  true`): the dequeue gate holds any queued job without a persisted verified actor binding,
+   *  and the confirmation gate refuses to confirm without a binding matching the persisted
+   *  original requester (core CreationGuard.scala / CreationBinding.scala).
+   *
+   *  DELIBERATELY ISOLATED from the M8 read-only store and every legacy route: the default
+   *  schema list STAYS exactly V1–V9 (the M8 readiness/mirror pin), [[createForMirror]] and the
+   *  other factories are UNCHANGED, and the M8 write fences are never removed or weakened here
+   *  (the readonly runtime keeps refusing mutations at ITS boundary — this factory is only for
+   *  the separately enabled M9 live path, wired by the server lane). NO seeding happens here
+   *  (seeding stays the explicit [[Seed.seed]]). The caller owns the lifecycle (`store.close()`
+   *  drains lanes). */
+  def createForLiveCreate(
+      url: String,
+      user: String,
+      password: String,
+      liveWindowLanes: Int = 0,
+      // [M9] EXPLICIT config REQUIRED — no synthetic default: the live path's registered
+      // workspaces/profiles/per-actor grants are a deployment fact the caller owns (wired from
+      // the authority tables), never a test-world fallback.
+      plantConfig: CreationConfig,
+  ): PgStore =
+    if liveWindowLanes < 0 || liveWindowLanes > LiveWindowLanes.MaxLanes then
+      throw new IllegalArgumentException(
+        s"liveWindowLanes must be 0 (standalone) or in 1..${LiveWindowLanes.MaxLanes}, got $liveWindowLanes")
+    val store = new PgStore(url, user, password, liveWindowLanes, plantConfig,
+      verifiedBindings = true)
     store.ensureSchema()
     store

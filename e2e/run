@@ -382,7 +382,8 @@ fi
 # Rewrite the raw capture to the single last classpath-looking line.
 CP_LINE="$(grep -E '\.jar|/classes' "$CLASSPATH_RAW" | tail -1)"
 printf '%s\n' "$CP_LINE" > "$CLASSPATH_RAW"
-[[ -f "$ROOT/browser/web/dist/main.js" ]] || die "browser/fullLinkJS did not emit browser/web/dist/main.js"
+WEB_ROOT="${M9_GUARDED_WEB:-$ROOT/browser/web}"
+[[ -f "$WEB_ROOT/dist/main.js" && -s "$WEB_ROOT/dist/main.js" && ! -L "$WEB_ROOT/dist/main.js" ]] || die "browser/fullLinkJS did not emit the requested bundle"
 
 # --- run each case on its own fresh disposable fixture --------------------------------
 declare -A CASE_RC
@@ -421,7 +422,7 @@ for c in "${RUN_CASES[@]}"; do
     --repo-root "$ROOT" \
     --classpath-file "$CLASSPATH_RAW" \
     --pg-env-file "$PG_ENV_FILE" \
-    --asset-root "$ROOT/browser/web"
+    --asset-root "$WEB_ROOT"
   rc=$?
   set -e
   CASE_RC[$c]=$rc

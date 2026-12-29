@@ -119,6 +119,15 @@ final class M3Session private (
     /** ONE-permit gate serializing purge-vs-emission (flag read + buffer offer / flag set +
      *  queued drop). Small, fast critical sections; NO database under the gate. */
     gate: cats.effect.std.Semaphore[IO],
+    /** M9 [DF-M9-LIVE-CREATE] plant sockets ONLY: the gateway session revalidation
+     *  (exact current actor + expiry equality) threaded from [[WsSession]] via
+     *  `ServerApp`. `None` is the frozen behavior (every other stack). When present it
+     *  runs AFTER the db permit acquisition and IMMEDIATELY before every store call below
+     *  — a revoked session NEVER spends the author's database nor performs any effect.
+     *  The revalidation takes NO db permit and NO gate (its gateway lookup rides its own
+     *  pool connection) — no pool recursion, no deadlock. ANY failure fails closed (the
+     *  `None` outcome: callers emit nothing / treat it as access lost). */
+    sessionRevalidate: Option[IO[Boolean]],
 ):
 
   // ------------------------------------------------------------------ negotiation
@@ -251,8 +260,11 @@ final class M3Session private (
   /**
    * LAZY gated blocking store call: the liveness gate runs BEFORE the bounded DB permit and
    * AGAIN after it is held (a termination/expiry racing the permit must never spend the
-   * author's database). `call` is a SYNCHRONOUS store expression evaluated on the blocking
-   * executor. `None` = the session is dead: the caller emits NOTHING.
+   * author's database). M9 plant sockets ONLY: the gateway session revalidation runs AFTER
+   * the permit acquisition and IMMEDIATELY before the store call — a revoked session never
+   * reaches the store (no effect, no read, no frame; the outbound gate cuts the socket).
+   * `call` is a SYNCHRONOUS store expression evaluated on the blocking executor. `None` =
+   * the session is dead/revoked: the caller emits NOTHING.
    */
   private def withLiveStore[A](call: => A): IO[Option[A]] =
     sessionLive.flatMap {
@@ -261,7 +273,16 @@ final class M3Session private (
         deps.dbPermits.permit.use(_ =>
           sessionLive.flatMap {
             case false => IO.pure(None) // post-permit recheck (closed-state incl. expiry)
-            case true  => IO.blocking(call).map(Some(_))
+            case true =>
+              sessionRevalidate match
+                case None => IO.blocking(call).map(Some(_))
+                case Some(revalidate) =>
+                  // M9: no pool recursion — the revalidation owns its own pool connection
+                  // and takes NO db permit/gate; ANY failure fails closed.
+                  revalidate.attempt.map(_.getOrElse(false)).flatMap {
+                    case false => IO.pure(None)
+                    case true  => IO.blocking(call).map(Some(_))
+                  }
           })
     }
 
@@ -435,10 +456,16 @@ final class M3Session private (
   // ------------------------------------------------------------------ logging (no untrusted payloads)
 
   private def logRejection(reason: String): IO[Unit] =
-    IO(Console.err.println(s"[darkforest m3 ws] conn=$connId actor=${actor.value} reject=$reason"))
+    IO(Console.err.println(s"[darkforest m3 ws] conn=$connId actor=$logActor reject=$reason"))
 
   private def logError(where: String, err: Throwable): IO[Unit] =
-    IO(Console.err.println(s"[darkforest m3 ws] conn=$connId actor=${actor.value} $where failed: ${err.getClass.getSimpleName}"))
+    IO(Console.err.println(s"[darkforest m3 ws] conn=$connId actor=$logActor $where failed: ${err.getClass.getSimpleName}"))
+
+  /** M9 private-path logging discipline (plant mode ONLY): the session actor is NEVER
+   *  rendered — no user data in logs on the M9 path; every other stack keeps the frozen
+   *  format byte-identical. */
+  private def logActor: String =
+    if deps.privateRuntime.exists(_.mode == PrivateMode.Plant) then "<redacted>" else actor.value
 
 /**
  * Explicit per-connection negotiation state (server/m3-session.md §1):
@@ -497,6 +524,10 @@ object M3Session:
       dropScopedQueued: IO[Unit],
       onM3Revoked: IO[Unit],
       onInternalError: IO[Unit],
+      // M9 [DF-M9-LIVE-CREATE]: the gateway session revalidation is threaded ONLY into
+      // plant-socket M3 sessions (WsSession passes it there); EVERY other construction
+      // site keeps the frozen `None` composition byte-identical.
+      sessionRevalidate: Option[IO[Boolean]] = None,
   ): IO[M3Session] =
     for
       negotiation <- Ref.of[IO, M3Negotiation](M3Negotiation.NotNegotiated)
@@ -507,4 +538,4 @@ object M3Session:
       gate <- cats.effect.std.Semaphore[IO](1)
     yield new M3Session(connId, actor, forestId, deps, creationStore, emitM3,
       sessionLive, dropScopedQueued, onM3Revoked, onInternalError,
-      negotiation, revoked, m2Purged, m3PendingClose, announced, gate)
+      negotiation, revoked, m2Purged, m3PendingClose, announced, gate, sessionRevalidate)

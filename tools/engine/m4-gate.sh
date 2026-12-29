@@ -106,6 +106,10 @@ mkdir -p "$VERIF"
 EVID="$VERIF/m4-gate-$SLUG"
 [[ ! -e "$EVID" && ! -L "$EVID" ]] || die "$EVID exists (or is a symlink) — refusing overwrite"
 mkdir "$EVID" || die "could not create $EVID"
+[[ ! -v M9_GUARDED_WEB ]] || die 'refusing external M9 output override'
+if [[ "$SLUG" == M9-* && "$VERB" == e2e ]]; then
+  source "$ROOT/tools/engine/m9-assets.sh"
+fi
 
 # --- pre/post allowlist manifests (same as m4-slot.sh; includes e2e, excludes
 # docs/milestones; only documented generated outputs pruned: all target/ trees,
@@ -117,6 +121,11 @@ snapshot() {
            characterization tools project docs; do
     [[ -d "$r" ]] && roots+=("$r")
   done
+  local -a native=()
+  if [[ "$SLUG" == M9-* ]]; then
+    roots+=(integrations/agent-canvas)
+    native=(-o -name '*.tsx' -o -name '*.patch' -o -name '*.diff' -o -name '*.editpatch.txt')
+  fi
   {
     for f in build.sbt verify dev package.json package-lock.json; do
       [[ -f "$f" && ! -L "$f" ]] && sha256sum "$f"
@@ -125,6 +134,7 @@ snapshot() {
       \( -name '*.scala' -o -name '*.sbt' -o -name '*.sh' -o -name '*.md' \
          -o -name '*.py'  -o -name '*.mjs' -o -name '*.cjs' -o -name '*.js' \
          -o -name '*.ts'  -o -name '*.json' -o -name '*.properties' \
+         "${native[@]}" \
          -o -name '*.html' -o -name '*.css' -o -name '*.conf' \
          -o -name '*.yml' -o -name '*.yaml' -o -name '*.sql' -o -name 'run' \) \
       -not -path '*/target/*'      -not -path '*/node_modules/*' \

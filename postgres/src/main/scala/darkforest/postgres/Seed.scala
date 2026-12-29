@@ -46,6 +46,11 @@ object Seed:
       // are cleared with the rest of the mutable state. The V9 management/explanation tables
       // (m4-management.md / m4-pg.md) carry no seeded rows either: every conversation starts
       // at the live baseline (no managed_state row), with no jobs, receipts or refusals.
+      // [M9-LIVE-CREATE] `creation_bindings` (V10) exists ONLY on the opt-in M9 live-create
+      // store: it is cleared when PRESENT (test-baseline isolation) and SKIPPED when absent,
+      // so V1–V9 seeding — including the M8 mirror baseline — stays byte-identical.
+      if tableExists(conn, "creation_bindings") then
+        using(conn.createStatement())(_.execute("DELETE FROM creation_bindings"))
       List(
         "DELETE FROM creations",
         "DELETE FROM creation_refusals",
@@ -170,6 +175,17 @@ object Seed:
       bind(ps)
       ps.executeUpdate()
       ()
+    }
+
+  /** [M9-LIVE-CREATE] existence probe for the opt-in V10 addition (schema-scoped): the reset
+   *  list must stay executable on V1–V9 databases (the table is simply absent there). */
+  private def tableExists(conn: Connection, table: String): Boolean =
+    using(conn.prepareStatement(
+      "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?")) { ps =>
+      ps.setString(1, table)
+      val rs = ps.executeQuery()
+      try rs.next()
+      finally rs.close()
     }
 
   private def using[A, B](resource: A)(f: A => B): B =

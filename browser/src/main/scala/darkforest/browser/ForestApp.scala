@@ -263,16 +263,28 @@ final class ForestApp(
         // M2: STRICTLY authorized — the LIVE row claim via the ACTUAL
         // projection API (State.rows: List[M2NodeRecord], keyed by `id`,
         // claim: Option[ClaimBadge]); never stale M1 for M2.
+        // M9 lane: the SAME live row supplies the resolve/row mismatch
+        // gate (M9PlantSurface.resolveMismatch) — a resolved conversation
+        // that is not the row's OWN fails the actions CLOSED (never a
+        // substituted cached badge or root); the explicit Refresh ladder
+        // stays. Undeclared surfaces: targetMismatch stays false — the
+        // frozen policy is byte-identical.
+        val selNow = m2Selection.now()
+        val liveRow = selNow.flatMap { case (id, _) =>
+          m2ProjectionVar.now().rows.find(_.id == id)
+        }
         M7ClaimPolicy.facts(
           model.now(),
-          m2Selection.now().flatMap { case (id, _) =>
-            m2ProjectionVar.now().rows.find(_.id == id).flatMap(_.claim)
-          },
-          m2Selection.now().exists { case (id, _) =>
+          liveRow.flatMap(_.claim),
+          selNow.exists { case (id, _) =>
             renderRowsCache.exists(_.id == id)
           },
           refreshGate.now().isDefined,
           m7PrimaryHidden,
+          M9PlantSurface.resolveMismatch(
+            m9PlantDeclared, liveRow,
+            model.now().selection.flatMap(_.conversationId),
+          ),
         )
       else
         // M1 fallback: the authorized legacy selection row (model.nodes —
@@ -416,7 +428,7 @@ final class ForestApp(
    *  (deep rows must NOT be excluded); every other surface keeps the frozen 32.
    *  A `def`, NOT a `val`: `m8Readonly` is a LATER-initialized member, so a
    *  `val` here would capture it before initialization. */
-  private def WindowDepth: Int = if m8Readonly then 64 else 32
+  private def WindowDepth: Int = if m8Readonly || m9PlantDeclared then 64 else 32
   private val BandRows = 40
   /** Rows within which the viewport counts as "near a window edge" (the
    *  hasMore-gated refetch trigger). */
@@ -476,6 +488,45 @@ final class ForestApp(
   // conversation" links are UNAFFECTED; the server remains the ONLY enforcement.
   private val m8Readonly: Boolean = M8ReadonlySurface.fromRoot(container)
 
+  // ------------------------------------------------------------------ M9 private plant declaration
+  // [DF-M9-LIVE-CREATE] lane: the read-once `data-m9-plant="true"`
+  // declaration (with the trusted `data-canvas-origin`) on
+  // `#dark-forest-root`, read EXACTLY ONCE before mount — NEVER
+  // simultaneous with `data-readonly` (a both-declared root fails closed
+  // toward the frozen M8 readonly surface: no M9 gate is derived).
+  // NO speculative protocol and NO parallel driver: the M9 private flow
+  // RIDES the existing families — `m2:m3:`-only negotiation (Main drops
+  // the `m4` segment), the FROZEN M3 creation frames/machine (real
+  // pending, real uncertainty, status-LOOKUP-only retry/reconnect, never
+  // a blind resubmission) and the standard M1 claims through the M7
+  // controls. Capability = the server's authorized `m3.choices` PLUS this
+  // declaration (M9PlantSurface.plantCapability); the server re-checks
+  // every guard per command. Absent/other-value surfaces (demo shell,
+  // synthetic dev/test stack, frozen runtimes) are byte-identical.
+  private val m9PlantDeclared: Boolean = M9PlantSurface.fromRoot(container)
+
+  /** M9 capability wiring (display-side; the server re-checks every guard
+   *  per command). The M9 flow RIDES the frozen M3 family — on a DECLARED
+   *  surface the form opens and a Plant frame rides ONLY under the full
+   *  capability (declaration + server `m3.choices` + the Plant seed
+   *  grant). Frozen (undeclared) surfaces short-circuit to the untouched
+   *  frozen M3 gates. */
+  private def m9PlantFormAllowed: Boolean =
+    !m9PlantDeclared ||
+      M9PlantSurface.plantCapability(
+        declared = true, readonly = m8Readonly,
+        plantGrant = model.now().canPlant,
+        choicesPresent = plantState.now().choices.nonEmpty,
+      )
+
+  /** The Plant-FRAME backstop: on a declared M9 surface a `m3.plant`
+   *  mutation rides ONLY under the full capability; status lookups (the
+   *  reconnect/uncertain retry path) are never blocked by it. */
+  private def m9PlantFrameAllowed(frame: M3ClientFrame): Boolean =
+    frame match
+      case _: M3ClientFrame.Plant => m9PlantFormAllowed
+      case _ => true
+
   // ------------------------------------------------------------------ M3 plant state (additive)
   // The M3 Plant flow on the SAME socket (browser/m3-contract.md): the typed
   // ToolbarControl.Plant translation (declared by the NAMED typed extension
@@ -491,7 +542,14 @@ final class ForestApp(
     // readonly runtime has NO plant algebra — an m3 frame is a protocol
     // violation). The plant controls are already hidden without authorized
     // choices; this wrapper is the fail-closed backstop (unreachable today).
-    send = frame => if !m8Readonly then connection.sendM3(frame),
+    // M9 lane: the declared private surface RIDES this same M3 path
+    // (M9PlantSurface.allowsM3 — the declaration never widens it, and the
+    // readonly drop above keeps priority). The M9 capability backstop drops
+    // a `m3.plant` mutation without the full capability; status lookups
+    // (reconnect / explicit uncertain recheck) always ride.
+    send = frame =>
+      if M9PlantSurface.allowsM3(m9PlantDeclared, m8Readonly) && m9PlantFrameAllowed(frame) then
+        connection.sendM3(frame),
     onState = s => {
       plantState.set(s)
       // B13: planner authorization / plant visibility flips firstRowY
@@ -548,7 +606,10 @@ final class ForestApp(
     // readonly runtime has NO manage/explain/my-claims algebra — an m4 frame
     // is a protocol violation). The panel gates are the primary surface; this
     // wrapper is the fail-closed backstop.
-    send = frame => if !m8Readonly then connection.sendM4(frame),
+    // M9 lane: a DECLARED private surface NEVER sends an `m4.*` frame either
+    // (NO M4 on M9 — Main already drops the negotiation segment; this is the
+    // defense-in-depth backstop, M9PlantSurface.allowsM4).
+    send = frame => if M9PlantSurface.allowsM4(m9PlantDeclared, m8Readonly) then connection.sendM4(frame),
     onState = s => m4JobsState.set(s),
     onAnnounce = (kind, text) => setM4JobsNotice(kind, text),
     commandIdFactory = () => nextCommandId(),
@@ -1170,11 +1231,20 @@ final class ForestApp(
             ),
             layoutInspector,
           ),
-          m4JobsPanel.view,
+          // M9 lane: a DECLARED private surface offers NO M4 jobs panel at
+          // all (NO M4 frames on M9 — the send wrapper above is the
+          // backstop). Undeclared surfaces render the panel byte-identically.
+          m4JobsPanelSlot,
         ),
       ),
     ),
   )
+
+  /** M9 lane: the M4 jobs panel slot — `Nil` on a declared private
+   *  surface, the frozen panel view everywhere else (the same
+   *  Seq[ChildNode.Base] insertion discipline as `m8ReadonlyStatus`). */
+  private def m4JobsPanelSlot: Seq[ChildNode.Base] =
+    if m9PlantDeclared then Nil else Seq(m4JobsPanel.view)
 
   /** M4 announcements (role=status; kinds per browser/m4-controls.md §5).
    *  Separate from the M2 notice area: filter/selection/marquee/palette/
@@ -1401,7 +1471,10 @@ final class ForestApp(
     // revoked — no dead control).
     hidden <-- plantState.signal
       .combineWith(m7PlannerOnScreen.signal)
-      .map { case (plant, onScreen) => m8Readonly || !plant.visible || onScreen },
+      .combineWith(model.signal)
+      .map { case (plant, onScreen, m) =>
+        m8Readonly || !plant.visible || onScreen || (m9PlantDeclared && !m.canPlant)
+      },
     "Plant",
     onClick --> ((_: dom.MouseEvent) => m6TogglePlantPanel()),
   )
@@ -1464,7 +1537,9 @@ final class ForestApp(
   private def m6PlannerFirstRowY(m: M6GraphLayout.Metrics): Double =
     // M8 lane E: a DECLARED read-only surface reserves NO planner tile space
     // (no plant affordance at any scale, even with stale plant state).
-    m6PlannerTop(m) + (if plantState.now().visible && !m8Readonly then
+    // M9 lane: a declared surface reserves it ONLY under the full
+    // capability (no Plant grant => no reservation, no tile).
+    m6PlannerTop(m) + (if plantState.now().visible && !m8Readonly && m9PlantFormAllowed then
       79.0 + (m.step - m.cardHeight - 3.0) / 2.0 + m.treeGap
     else 0.0)
 
@@ -1526,7 +1601,8 @@ final class ForestApp(
       .combineWith(m7PlannerOnScreen.signal)
       .combineWith(progressive.signal)
       .map { case (plant, graph, onScreen, active) =>
-        m8Readonly || !(active && plant.visible && graph && onScreen)
+        m8Readonly || !(active && plant.visible && graph && onScreen) ||
+          (m9PlantDeclared && !model.now().canPlant)
       },
     onFocus --> ((_: dom.FocusEvent) => m7PlannerFocus(true)),
     onBlur --> ((_: dom.FocusEvent) => m7PlannerFocus(false)),
@@ -1535,7 +1611,7 @@ final class ForestApp(
     // panel creates NO stored id.
     onClick --> ((_: dom.MouseEvent) =>
       if m6GraphDefault && progressive.now() &&
-        plantState.now().visible && m7PlannerOnScreen.now()
+        plantState.now().visible && m7PlannerOnScreen.now() && m9PlantFormAllowed
       then m6OpenPlantPanel()),
   )
 
@@ -2321,7 +2397,15 @@ final class ForestApp(
     // M8 lane E: a DECLARED read-only surface never shows the plant form
     // (fail closed even with stale state — the authorized-choices gate alone
     // is not the only defence).
-    hidden <-- plantState.signal.map(s => m8Readonly || !s.visible),
+    // M9 lane: on a DECLARED private surface the form ALSO requires the
+    // full capability (Plant seed grant + authorized choices — the choices
+    // half rides `visible`); no choices / no Plant grant => the form stays
+    // closed. Frozen surfaces: byte-identical.
+    hidden <-- plantState.signal
+      .combineWith(model.signal)
+      .map { case (s, m) =>
+        m8Readonly || !s.visible || (m9PlantDeclared && !m.canPlant)
+      },
     dataAttr("data-m3-workspace") <-- plantState.signal.map(_.workspace.getOrElse("")),
     dataAttr("data-m3-profile") <-- plantState.signal.map(_.profile.getOrElse("")),
     div(cls := "plant-title", "Plant a conversation"),
@@ -2344,7 +2428,10 @@ final class ForestApp(
       "Plant",
       disabled <-- plantState.signal.map(!_.canSubmit),
       // M8 lane E: a DECLARED read-only surface never submits a plant.
-      onClick --> ((_: dom.MouseEvent) => if !m8Readonly then m3Plant.submit()),
+      // M9 lane: a declared surface submits ONLY under the full capability
+      // (the send wrapper is the frame-level backstop).
+      onClick --> ((_: dom.MouseEvent) =>
+        if !m8Readonly && m9PlantFormAllowed then m3Plant.submit()),
     ),
     plantStatusPanel,
   )
@@ -2375,6 +2462,25 @@ final class ForestApp(
       div(cls := "plant-replayed",
         dataAttr("data-m3-replayed") <-- replayedSignal,
         child.text <-- replayedSignal),
+      // M9 lane [DF-M9-LIVE-CREATE]: the EXPLICIT recheck of an
+      // uncertain/failed outcome — a status LOOKUP (`m3.status`) with the
+      // SAME command id, NEVER a mutation and NEVER a replant (the M9
+      // worker settles the creation server-side when the lookup succeeds;
+      // the ordinary confirmed projection carries it). Rendered ONLY on a
+      // declared M9 surface with a terminal uncertain/failed outcome —
+      // every frozen surface stays byte-identical.
+      button(
+        cls := "plant-option",
+        dataAttr("data-action") := "m9-recheck-status",
+        ariaText("label") := "Recheck creation status",
+        title := "Look up this command's status (never resubmits)",
+        "Recheck status",
+        hidden <-- plantState.signal.map { s =>
+          !m9PlantDeclared || !s.settled.exists(t =>
+            t.phase == M3Phase.Uncertain || t.phase == M3Phase.Failed)
+        },
+        onClick --> ((_: dom.MouseEvent) => m3Plant.recheckStatus()),
+      ),
     )
 
   /** Workspace option controls: rebuilt ONLY when the choices set changes;
@@ -2782,15 +2888,19 @@ final class ForestApp(
           // direct-link target). The target is the server-authorized own
           // link / nearest authorized loaded ancestor ONLY (geometry-only
           // rows never source; fail closed where ambiguous).
+          // M9 lane: the DECLARED private surface PRESERVES the SAME exact
+          // direct links (trusted attribute only) at minimum zoom — a
+          // presentation feature, never a write gate.
+          val trustedLinksOnly = m8Readonly || m9PlantDeclared
           val resolved =
-            if m8Readonly then None
+            if trustedLinksOnly then None
             else if modelState.selection.exists(_.nodeId == id) then
               proj.resolves.valuesIterator
                 .find(o => o.nodeId == id && o.status == ResolveStatus.Resolved)
                 .flatMap(_.conversationId)
             else None
           val selectedSource =
-            if m8Readonly then
+            if trustedLinksOnly then
               M7ConversationSelection.readonlySource(id, proj.rows)
             else
               M7ConversationSelection.source(id, proj.rows, resolved)
@@ -2918,7 +3028,8 @@ final class ForestApp(
     // the camera the same starting stage so zooming back in restores details.
     val previousStage = savedCamera.flatMap(cam => ZoomStage.fromWire(cam.stage))
       .getOrElse(stageVar.now())
-    stageVar.set(ForestCameraInput.settledStage(cameraVar.now().scale, previousStage, m8Readonly))
+    stageVar.set(ForestCameraInput.settledStage(cameraVar.now().scale, previousStage,
+      m8Readonly || m9PlantDeclared))
     if savedFolds.nonEmpty then folds.set(savedFolds.take(64))
     // Fresh window activation (switch/profile): the graph bridge starts
     // clean — no stale geometry/rows/camera from a previous view.
@@ -2927,7 +3038,10 @@ final class ForestApp(
       element = progressiveRegionEl.getOrElse(container),
       initial = cameraVar.now(),
       initialStage = stageVar.now(),
-      keepIndividualNodes = m8Readonly,
+      // M9 lane: the DECLARED private surface PRESERVES the M8 retained
+      // individual nodes at minimum zoom (a presentation feature — not
+      // write gating).
+      keepIndividualNodes = m8Readonly || m9PlantDeclared,
       onCamera = cam => {
         cameraVar.set(cam)
         m7Zoom.syncFromScale(cam.scale)
@@ -3255,6 +3369,14 @@ final class ForestApp(
       else
         outcome.status match
           case ResolveStatus.Resolved =>
+            // M9 lane [DF-M9-LIVE-CREATE]: the AUTHORITATIVE M9 store
+            // exposes the exact child on resolve AND on the window; the
+            // client NEVER silently substitutes a cached row badge or a
+            // root for a different resolved conversation or a newer
+            // revision — the frozen resolve facts ride verbatim, and a
+            // resolve/row mismatch FAILS CLOSED in the claim policy
+            // (M9PlantSurface.resolveMismatch -> the M7 targetMismatch
+            // ladder) while the explicit Refresh ladder stays.
             val conversationId = outcome.conversationId.getOrElse(outcome.nodeId)
             val observed = outcome.observed
             // An EXPLICIT refresh advances the pin ONLY when strictly newer; a
@@ -4383,7 +4505,9 @@ final class ForestApp(
           // authorized applicable mode (this graph path; every other
           // context falls back to the toolbar open-plant button).
           // M8 lane E: a DECLARED read-only surface draws NO planner tile.
-          plannerEnabled = plantState.now().visible && !m8Readonly,
+          // M9 lane: a declared surface draws it ONLY under the full
+          // capability (Plant grant + authorized choices).
+          plannerEnabled = plantState.now().visible && !m8Readonly && m9PlantFormAllowed,
         )
         // M7 NEW-TREE-WEBGL: the planner intersection Var — updated ONLY
         // on change from the LAST painted frame's positive visible
@@ -4395,7 +4519,9 @@ final class ForestApp(
         m6Window.lastCamera.foreach { settled =>
           // On a single deep tree the upper left can contain only whitespace.
           // Start at its root once, without changing searches, restores or later navigation.
-          val initial = m8Readonly && firstLiveGraph && rows.nonEmpty &&
+          // M9 lane: the DECLARED private surface PRESERVES the M8 initial
+          // camera centering (a presentation feature — not write gating).
+          val initial = (m8Readonly || m9PlantDeclared) && firstLiveGraph && rows.nonEmpty &&
             m2ProjectionVar.now().phase == M2Projection.Phase.Live &&
             progressiveCanvasEl.exists { canvas =>
               val bounds = canvas.getBoundingClientRect()

@@ -2481,10 +2481,16 @@ final class M2Session private (
   // ------------------------------------------------------------------ logging (no untrusted payloads)
 
   private def logClose(reason: String): IO[Unit] =
-    IO(Console.err.println(s"[darkforest m2 ws] conn=$connId actor=${actor.value} close=$reason"))
+    IO(Console.err.println(s"[darkforest m2 ws] conn=$connId actor=$logActor close=$reason"))
 
   private def logError(where: String, err: Throwable): IO[Unit] =
-    IO(Console.err.println(s"[darkforest m2 ws] conn=$connId actor=${actor.value} $where failed: ${err.getClass.getSimpleName}"))
+    IO(Console.err.println(s"[darkforest m2 ws] conn=$connId actor=$logActor $where failed: ${err.getClass.getSimpleName}"))
+
+  /** M9 private-path logging discipline (plant mode ONLY): the session actor is NEVER
+   *  rendered — no user data in logs on the M9 path; every other stack keeps the frozen
+   *  format byte-identical. */
+  private def logActor: String =
+    if deps.privateRuntime.exists(_.mode == PrivateMode.Plant) then "<redacted>" else actor.value
 
 /**
  * Snapshot partitioning (coordinator: "partition list by stable absolute slot into

@@ -87,6 +87,13 @@ object M7ClaimPolicy:
        *  is filter-hidden. All three families gate; the visible
        *  hidden-selection alert (role=alert) is the surface. */
       hiddenPrimary: Boolean,
+      /** M9 lane [DF-M9-LIVE-CREATE] (ADDITIVE, default false — every
+       *  frozen caller and spec is byte-identical): the RESOLVED
+       *  conversation of the current selection does NOT match the loaded
+       *  row's OWN conversation. The client never substitutes a cached
+       *  badge or a root for a different resolved conversation: the
+       *  actions FAIL CLOSED and the explicit Refresh ladder stays. */
+      targetMismatch: Boolean = false,
   )
 
   /** The offered actions + honest readouts. `blockedClaim`/`blockedRelease`/
@@ -125,6 +132,7 @@ object M7ClaimPolicy:
       visible: Boolean,
       refreshing: Boolean,
       hiddenPrimary: Boolean,
+      targetMismatch: Boolean = false,
   ): Facts =
     val sel = s.selection
     val conv = sel.flatMap(_.conversationId)
@@ -140,6 +148,7 @@ object M7ClaimPolicy:
       visible = visible,
       refreshing = refreshing,
       hiddenPrimary = hiddenPrimary,
+      targetMismatch = targetMismatch,
       pending = conv.exists { cid =>
         s.pending.values.exists {
           case Model.PendingCommand(_, WireIntent.ClaimConversation(t)) =>
@@ -171,7 +180,7 @@ object M7ClaimPolicy:
     // (refresh gate, pending receipt for THIS conversation).
     val gatesPass =
       f.hasConversation && f.connected && f.grantClaim &&
-        !f.refreshing && !f.pending
+        !f.refreshing && !f.pending && !f.targetMismatch
 
     // Stale: the immutable pin does not match the live revision (or no pin
     // was captured) while the ownership would otherwise be actionable.
@@ -219,6 +228,8 @@ object M7ClaimPolicy:
         Some("a refresh-selection resolve is in flight for this selection")
       else if f.pending then
         Some("a claim/release receipt for this conversation is still pending")
+      else if f.targetMismatch then
+        Some("the resolved conversation does not match the selected row — Refresh selection first")
       else ownership match
         case Ownership.NoObservation =>
           Some("the selected row carries no live claim observation")

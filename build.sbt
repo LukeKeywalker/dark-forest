@@ -120,7 +120,20 @@ lazy val wireJS = project
   )
 
 // ------------------------------------------------------------------ browser (JS, Laminar)
-// B owns browser sources. A defines the project: depends on wireJS, Laminar, ES modules.
+// Private M9 links must never write the preview's dist or share its linker cache.
+// This is a guard-owned path under a fresh evidence directory, not an arbitrary
+// output override. Normal non-M9 development builds keep their original layout.
+def m9Web(base: File): Option[File] = sys.env.get("M9_GUARDED_WEB").map { raw =>
+  val web = file(raw)
+  val parent = web.getParentFile
+  require(web.isAbsolute && web.isDirectory && web.getCanonicalPath == raw &&
+    web.getName == "web" && parent.getName.matches("m4-(gate-)?M9-[a-zA-Z0-9._-]+") &&
+    parent.getParentFile == (base.getParentFile / "target" / "verification") &&
+    !java.nio.file.Files.isSymbolicLink((web / "dist").toPath) &&
+    !java.nio.file.Files.isSymbolicLink((parent / "browser-target").toPath), "invalid M9 asset root")
+  web
+}
+
 lazy val browser = project
   .in(file("browser"))
   .enablePlugins(ScalaJSPlugin)
@@ -137,9 +150,9 @@ lazy val browser = project
     libraryDependencies += ("org.scalameta" %%% "munit" % munitV % Test),
     Test / scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.CommonJSModule)),
     scalaJSLinkerConfig ~= (_.withModuleKind(ModuleKind.ESModule)),
-    // Vite serves browser/web; the Scala.js bundle is emitted for it to import.
-    Compile / fastLinkJS / scalaJSLinkerOutputDirectory := baseDirectory.value / "web" / "dist",
-    Compile / fullLinkJS / scalaJSLinkerOutputDirectory := baseDirectory.value / "web" / "dist",
+    target := m9Web(baseDirectory.value).map(_.getParentFile / "browser-target").getOrElse(baseDirectory.value) / "target",
+    Compile / fastLinkJS / scalaJSLinkerOutputDirectory := m9Web(baseDirectory.value).getOrElse(baseDirectory.value / "web") / "dist",
+    Compile / fullLinkJS / scalaJSLinkerOutputDirectory := m9Web(baseDirectory.value).getOrElse(baseDirectory.value / "web") / "dist",
   )
 
 // ------------------------------------------------------------------ memory (JVM)

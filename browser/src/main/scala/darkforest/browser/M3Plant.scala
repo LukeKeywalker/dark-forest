@@ -106,6 +106,16 @@ final class M3Plant(
       val (next, reply) = M3Session.frame(state, frame)
       apply(next, reply)
 
+  /** M9 only: an uncertain effect can still be established by the worker.
+   *  Reopen only this actor's status lookup, never issue a second Plant. */
+  def recheckStatus(): Unit =
+    if !disposed && state.sessionOpen && state.negotiated && state.pending.isEmpty && state.actor.nonEmpty then
+      state.settled.filter(_.phase == M3Phase.Uncertain).foreach { last =>
+        val id = last.commandId
+        apply(state.copy(pending = Some(id), pendingActor = state.actor, lookupSent = true,
+          settledIds = state.settledIds - id), M3Session.Reply(out = List(M3ClientFrame.Status(id))))
+      }
+
   def dispose(): Unit =
     if !disposed then
       stopPolling()
